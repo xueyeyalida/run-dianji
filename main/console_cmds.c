@@ -18,6 +18,7 @@ static const char *HELP_TEXT =
     "  zero                 [危险] 当前位置存零 (FF..FE)\n"
     "  clearerr             发送清错帧 (FF..FB)\n"
     "  setid <esc> <mst>    写 ESC_ID/MST_ID 并保存，要求电机当前失能且在线\n"
+    "  safespin              安全低速转动测试: 0.2 rad/s 运行3秒后自动停止失能\n"
     "说明: 未实现 scan（按 ID 扫描总线上的电机），建议用达妙官方上位机配置 ID。\n";
 
 static int cmd_help2(int argc, char **argv)
@@ -190,6 +191,39 @@ static int cmd_setid(int argc, char **argv)
     return ok ? 0 : 1;
 }
 
+static int cmd_safespin(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+
+    dm_motor_t m;
+    dm_link_get_status(&m);
+
+    printf("safespin: 检查中... online=%s ranges_ok=%s\n",
+           m.online ? "yes" : "no", m.ranges_ok ? "yes" : "no");
+
+    if (!m.ranges_ok || !m.online) {
+        printf("safespin 拒绝执行: 需要 online=yes 且 ranges_ok=yes。"
+               "请检查接线/供电/CAN总线，必要时重启主控重新探测。\n");
+        return 1;
+    }
+
+    if (m.enabled) {
+        printf("safespin: 电机当前已处于使能状态，将先自动 disable 复位，"
+               "再重新 enable 后开始测试。\n");
+    }
+
+    printf("safespin: 即将以 %.2f rad/s 恒速转动 %u ms（固定安全限速，"
+           "与全局 spin 限幅 %.2f rad/s 无关），结束后自动清零并失能。\n",
+           (double)SAFE_SPIN_MAX_RAD_S, (unsigned)SAFE_SPIN_DURATION_MS,
+           (double)dm_link_get_spin_limit());
+
+    char msg[160];
+    bool ok = dm_link_run_safe_spin_test(SAFE_SPIN_MAX_RAD_S, SAFE_SPIN_DURATION_MS,
+                                          msg, sizeof(msg));
+    printf("%s\n", msg);
+    return ok ? 0 : 1;
+}
+
 static void register_cmd(const char *name, const char *help, esp_console_cmd_func_t func)
 {
     const esp_console_cmd_t cmd = {
@@ -217,4 +251,6 @@ void console_cmds_register(void)
     register_cmd("zero", "[危险] 当前位置存零", &cmd_zero);
     register_cmd("clearerr", "发送清错帧", &cmd_clearerr);
     register_cmd("setid", "setid <esc> <mst> 改写ID并保存", &cmd_setid);
+    register_cmd("safespin", "安全低速转动测试(0.2rad/s, 3秒, 自动停)", &cmd_safespin);
 }
+

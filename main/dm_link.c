@@ -24,6 +24,11 @@ static SemaphoreHandle_t s_target_mutex;
 
 static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
 
+// ctrl_task 里 MIT 控制帧连续发送失败计数。用于 safespin 等安全测试判断
+// "发送持续失败"并提前中止；不影响原有限频日志逻辑。
+#define TX_FAIL_STREAK_ABORT_THRESHOLD 10 // 200Hz 下约 50ms 连续失败
+static volatile uint32_t s_ctrl_send_fail_streak = 0;
+
 // ---------------------------------------------------------------------
 // 0x7FF 寄存器事务：用 s_reg_mutex 把"发请求->等应答"整个过程串行化，
 // 避免并发的读/写/存互相干扰；s_reg_waiting/s_reg_wait_* 只在持有
@@ -203,11 +208,14 @@ static void ctrl_task(void *arg)
 
         esp_err_t err = twai_bus_send(esc_id, frame, 8, 2);
         if (err != ESP_OK) {
+            s_ctrl_send_fail_streak++;
             int64_t now = esp_timer_get_time();
             if (now - s_last_send_fail_log_us > 1000000) {
                 ESP_LOGW(TAG, "控制帧发送失败: %s", esp_err_to_name(err));
                 s_last_send_fail_log_us = now;
             }
+        } else {
+            s_ctrl_send_fail_streak = 0;
         }
 
         vTaskDelayUntil(&last_wake, period);
@@ -647,4 +655,107 @@ void dm_link_set_spin_limit(float max_abs_rad_s)
 float dm_link_get_spin_limit(void)
 {
     return s_spin_limit;
+}
+
+bool dm_link_tx_healthy(void)
+{
+    return s_ctrl_send_fail_streak < TX_FAIL_STREAK_ABORT_THRESHOLD;
+}
+
+bool dm_link_run_safe_spin_test(float speed_rad_s, uint32_t duration_ms,
+                                 char *msg, size_t msg_len)
+{
+    dm_motor_t m;
+    dm_link_get_status(&m);
+
+    if (!m.ranges_ok) {
+        snprintf(msg, msg_len,
+                 "拒绝: 量程/模式未确认(ranges_ok=false)，禁止执行安全转动测试");
+        return false;
+    }
+    if (!m.online) {
+        snprintf(msg, msg_len, "拒绝: 电机当前离线，禁止执行安全转动测试");
+        return false;
+    }
+
+    if (speed_rad_s < 0.0f) speed_rad_s = -speed_rad_s;
+    if (speed_rad_s > SAFE_SPIN_MAX_RAD_S) speed_rad_s = SAFE_SPIN_MAX_RAD_S;
+    if (duration_ms == 0) duration_ms = SAFE_SPIN_DURATION_MS;
+
+    // 若当前已使能，先自动 disable 复位目标，保证测试总是从已知的零目标状态开始，
+    // 而不是在未知残留目标上直接叠加新的速度指令。
+    if (m.enabled) {
+        ESP_LOGW(TAG, "safespin: 电机当前已使能，先自动 disable 复位后再重新 enable");
+        dm_link_disable();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    ESP_LOGI(TAG, "safespin: 准备以 %.3f rad/s 运行 %u ms（安全限速 %.3f rad/s）",
+             speed_rad_s, (unsigned)duration_ms, (double)SAFE_SPIN_MAX_RAD_S);
+
+    dm_link_enable();
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    dm_link_get_status(&m);
+    if (!m.enabled) {
+        snprintf(msg, msg_len, "安全转动测试中止: enable 未成功，电机仍为失能，未下发任何转速");
+        return false;
+    }
+
+    dm_link_set_target(0.0f, speed_rad_s, 0.0f, 0.5f, 0.0f);
+    ESP_LOGI(TAG, "safespin: 已使能，开始低速转动...");
+
+    const TickType_t step = pdMS_TO_TICKS(50);
+    uint32_t elapsed_ms = 0;
+    bool aborted = false;
+    char abort_reason[96] = {0};
+
+    while (elapsed_ms < duration_ms) {
+        vTaskDelay(step);
+        elapsed_ms += 50;
+
+        dm_link_get_status(&m);
+
+        if (!m.online) {
+            snprintf(abort_reason, sizeof(abort_reason), "电机离线");
+            aborted = true;
+            break;
+        }
+        if (!m.enabled) {
+            snprintf(abort_reason, sizeof(abort_reason),
+                     "电机已被强制标记失能(反馈超时或故障触发了安全停止)");
+            aborted = true;
+            break;
+        }
+        if (m.fb_err >= 5) {
+            snprintf(abort_reason, sizeof(abort_reason), "反馈故障码=0x%X", m.fb_err);
+            aborted = true;
+            break;
+        }
+        if (!dm_link_tx_healthy()) {
+            snprintf(abort_reason, sizeof(abort_reason), "控制帧连续发送失败");
+            aborted = true;
+            break;
+        }
+    }
+
+    // 无论正常跑满还是中途中止，统一：先清零目标，再发送失能帧。
+    dm_link_set_target(0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    dm_link_disable();
+
+    if (aborted) {
+        snprintf(msg, msg_len,
+                 "安全转动测试已中止: %s；已清零目标并失能，回到正常待机",
+                 abort_reason);
+        ESP_LOGE(TAG, "safespin: %s", msg);
+        return false;
+    }
+
+    snprintf(msg, msg_len,
+             "安全转动测试完成: 以 %.3f rad/s 运行 %u ms，期间未触发任何异常；"
+             "已清零目标并失能，回到正常待机",
+             speed_rad_s, (unsigned)duration_ms);
+    ESP_LOGI(TAG, "safespin: %s", msg);
+    return true;
 }

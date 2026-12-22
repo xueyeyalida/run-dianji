@@ -44,3 +44,35 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
 // 速度安全限幅
 void dm_link_set_spin_limit(float max_abs_rad_s);
 float dm_link_get_spin_limit(void);
+
+// ---------------------------------------------------------------------
+// 安全低速转动测试（"safespin"）。
+//
+// 行为（供 console_cmds.c 的 `safespin` 命令及可选的 AUTO_SPIN_TEST 调用）：
+//  1. 前置检查：ranges_ok==true 且电机 online==true，否则直接拒绝；
+//  2. 若调用时电机已处于使能状态，先自动 disable（清零目标、复位），
+//     再重新 enable，保证测试总是从"已知的零目标+刚确认过的使能"状态开始；
+//  3. enable 后校验本机 enabled 标志，若未成功使能则直接中止；
+//  4. 以 speed_rad_s（内部会先截断到 SAFE_SPIN_MAX_RAD_S 以内）、
+//     kp=0 kd=0.5 恒速转动，运行最多 duration_ms 毫秒；
+//  5. 期间每 50ms 轮询一次：电机离线 / 被看门狗强制失能(反馈超时或故障触发
+//     的安全停止) / 反馈故障码>=5 / ctrl_task 连续发送失败过多，
+//     任一条件满足立即中止循环；
+//  6. 无论正常跑满还是中途中止，结束时都先清零目标、再发送失能帧；
+//  7. 结果（成功或中止原因）写入 msg，返回 true 表示"全程 3 秒内无任何
+//     异常触发中止"，返回 false 表示被拒绝执行或中途中止。
+//
+// 本函数内部用 vTaskDelay 轮询，会阻塞调用它的任务（console 命令任务，
+// 或 app_main 在 AUTO_SPIN_TEST 下的初始化流程），但不会阻塞 rx_task/ctrl_task。
+// ---------------------------------------------------------------------
+#define SAFE_SPIN_MAX_RAD_S   0.2f
+#define SAFE_SPIN_DURATION_MS 3000u
+
+bool dm_link_run_safe_spin_test(float speed_rad_s, uint32_t duration_ms,
+                                 char *msg, size_t msg_len);
+
+// ctrl_task 内 MIT 控制帧的连续发送失败计数是否仍在可接受范围内。
+// safespin 测试期间用它判断"发送持续失败"并提前中止；正常使用（spin/pos
+// 等）不依赖该函数，仅用于安全测试的看门狗判断。
+bool dm_link_tx_healthy(void);
+

@@ -12,6 +12,15 @@
 #define CTRL_RATE_HZ   200
 #define DEFAULT_SPIN_LIMIT_RAD_S 0.5f
 
+// ---- 可选: 上电自动安全转动测试 ----
+// 默认必须为 0，保持"上电默认失能、需手动 enable"的行为不变。
+// 设为 1 时，在控制任务启动、量程/模式探测完成后，若 online && ranges_ok，
+// 会自动跑一次与串口 "safespin" 命令完全相同的 0.2 rad/s / 3 秒安全测试，
+// 结束后自动清零目标并失能，再进入正常待机（之后仍需手动 enable 才能再转）。
+#ifndef AUTO_SPIN_TEST
+#define AUTO_SPIN_TEST 0
+#endif
+
 static const char *TAG = "app_main";
 
 void app_main(void)
@@ -28,6 +37,26 @@ void app_main(void)
     dm_link_set_spin_limit(DEFAULT_SPIN_LIMIT_RAD_S);
     dm_link_start(CTRL_RATE_HZ);
 
+#if AUTO_SPIN_TEST
+    {
+        dm_motor_t m;
+        dm_link_get_status(&m);
+        if (m.online && m.ranges_ok) {
+            ESP_LOGW(TAG, "AUTO_SPIN_TEST=1: 满足 online&&ranges_ok，"
+                          "自动执行一次安全低速转动测试(%.2f rad/s, %u ms)",
+                     (double)SAFE_SPIN_MAX_RAD_S, (unsigned)SAFE_SPIN_DURATION_MS);
+            char msg[160];
+            bool ok = dm_link_run_safe_spin_test(SAFE_SPIN_MAX_RAD_S,
+                                                  SAFE_SPIN_DURATION_MS,
+                                                  msg, sizeof(msg));
+            ESP_LOGW(TAG, "AUTO_SPIN_TEST 结果(%s): %s", ok ? "成功" : "中止", msg);
+        } else {
+            ESP_LOGW(TAG, "AUTO_SPIN_TEST=1 但条件不满足(online=%s ranges_ok=%s)，跳过自动测试",
+                     m.online ? "yes" : "no", m.ranges_ok ? "yes" : "no");
+        }
+    }
+#endif
+
     // ---- USB Serial/JTAG 控制台 ----
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
@@ -43,5 +72,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
 
-    ESP_LOGW(TAG, "上电默认失能电机。输入 help 查看命令；enable 之后再 spin/pos。");
+    ESP_LOGW(TAG, "上电默认失能电机。输入 help 查看命令；enable 之后再 spin/pos，"
+                  "或输入 safespin 做一次 0.2rad/s/3秒的安全低速转动测试。");
 }
+
