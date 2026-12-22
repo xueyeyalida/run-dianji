@@ -1,0 +1,134 @@
+# T-0008 达妙 MIT 最小电机驱动（ESP32-C5）
+
+当前阶段目标：**让一台达妙电机转起来**。
+已用 **ESP-IDF v6.1.1 + esp32c5** 编译通过；**尚未接实物电机验证**。
+示教/回放、多机构、多总线、Flash 存轨迹、L12 等均未包含。
+
+## 谁写的 + 整合记录
+
+- **Claude**：ESP-IDF 工程结构、达妙协议编解码（`dm_motor.*`）、单电机链路与状态机（`dm_link.*`）、串口命令（`console_cmds.*`）。
+- **GPT**：新版 `esp_twai` 收发层（`twai_bus.*`）：RX 中断回调 + FreeRTOS 队列、TX 槽位生命周期管理、总线恢复；以及一份单文件简化版（见 `docs/ai_sources/gpt_compact_project.md`，未作为主工程）。
+- **整合时做的事**：
+  1. 两个模型初版都用 legacy `driver/twai.h`；ESP-IDF 6.1.1 在 ESP32-C5 上**不编入 legacy TWAI 库**（C5 支持 TWAI FD），链接会缺 `twai_*_v2` 符号。因此把 Claude 的 `twai_bus` 层替换为 GPT 用新 `esp_twai`/`esp_twai_onchip` API 写的版本。
+  2. 删掉 GPT 层里重复定义的 `twai_message_t`（`esp_twai.h` 已通过 `hal/twai_types.h` 提供该类型，否则编译冲突）。
+  3. `main/CMakeLists.txt` 改为依赖 `esp_driver_twai`，不再依赖 legacy 的 `driver` 组件。
+  4. 编译通过：`dm_mit_min.bin` 为 251,728 字节，1MB app 分区剩余 76%；合并镜像 317,264 字节。
+- 原始模型输出保存在 `docs/ai_sources/`（`claude_initial_project.md`、`gpt_compact_project.md`、`gpt_twai_new_api_layer.md` 等），便于对照。
+
+## 复核与修复（2026-12-22）
+
+GPT 和 Claude 分别复核了初版，以下是主工程已采用的修复（Claude 修复版，已重新编译）：
+
+- 寄存器读响应校验目标 CANID、`0x33`、RID、来源 MST_ID；读失败或 PMAX/VMAX/TMAX 非有限/非正数时**拒绝使能**，不再静默用默认值；CTRL_MODE=1 写后读回确认。
+- `setid` 写 ESC_ID 后用新 ID 继续写 MST_ID/保存并同步缓存；要求电机当前失能且在线；解决只写成功一半的问题。
+- 默认失能；`enable` 前清零目标并校验量程/模式；失能时控制任务强制发零增益帧；500ms 反馈超时在控制任务里独立检查，超时/故障清目标并需重新手动使能。
+- TWAI bus-off 恢复限流/检查返回值、TX 槽位归还、发送失败限频日志、经典 CAN 8 字节长度限制。
+- CLI 对 `spin/pos` 输入做 `strtof` 完整性/NaN/Inf 校验；`pos` 按 PMAX 限幅并提示无独立限速；资源创建/初始化失败有检查。
+- 复核与修复原文：`docs/ai_sources/review_gpt_2026-12-22.md`、`review_claude_2026-12-22.md`、`fix_claude_2026-12-22.md`、`fix_gpt_2026-12-22.md`。
+
+Claude 在本轮修复后又做了一次复核（2026-12-22）：发现寄存器**写/存**操作（`0x55`/`0xAA`）期间，电机可能返回的确认帧没有被 `s_reg_waiting` 窗口拦下，可能被当成普通 MIT 反馈解析（甚至误触发故障/停机）。已在 `dm_link.c` 里给写/存也加了 50ms 的等待窗口，把这类回包吸收掉；函数返回语义仍保持“CAN 发送成功”，不对未实测的写确认协议做强假设。复核原文见 `docs/ai_sources/recheck_claude_2026-12-22.md`。
+
+GPT 另给了自己的一版 dm_link/console 修复（对照用，已单独编译通过），没有并入本主工程；详见对照包。
+
+## 文件
+
+```
+CMakeLists.txt
+sdkconfig                已包含 target=esp32c5、4MB Flash 等配置
+sdkconfig.defaults       可重新生成配置
+main/
+  main.c                 板级引脚/默认 ID/200Hz 主入口
+  dm_motor.c/.h          达妙 MIT 帧与反馈的纯编解码
+  dm_link.c/.h           单电机链路：探测量程、200Hz 发送、反馈与在线状态
+  twai_bus.c/.h          GPT 的新 API TWAI 收发层（CAN1）
+  console_cmds.c/.h      USB Serial/JTAG 命令
+prebuilt/
+  dm_mit_min_merged.bin  可直接从 0x0 烧录的合并镜像
+  dm_mit_min.bin / bootloader.bin / partition-table.bin
+docs/ai_sources/         两个模型的原始输出
+README.md
+```
+
+## 硬件假设（按 ProDoc_Board1）
+
+- 主控：ESP32-C5-WROOM-1（模组具体 Flash/PSRAM 版本未知；本工程按 **4MB Flash、无 PSRAM** 配置）。
+- **只用 CAN1**：TWAI **TX = GPIO9，RX = GPIO10**，**1Mbps**，CAN 2.0 标准帧。
+- 收发器：板上 **U7 = SN65HVD230DR**（3.3V，非隔离），CAN 接口 **CN4**（GH1.25 2pin）。
+- 板上已焊接 **R26 120Ω** 终端。**电机端还需要一个 120Ω 终端**（总线两端各一个；如果电机/驱动器自带终端，以实际测量为准，不要重复并太多）。
+- 控制台：USB-C（GPIO13/14，原生 USB Serial/JTAG），不是 UART0。
+- 供电：控制板可用 USB-C；电机由 24V 电源单独供电。CAN 收发器非隔离，**控制板 GND 与电机/驱动器 GND 必须共地**。
+- **CAN2 未使用**：当前板子上 CAN2_RX=GPIO8，CAN2_TX 画在 GPIO28/BOOT0 网络上；后续要用双总线前需要先处理该启动脚问题。
+
+## 编译
+
+使用桌面快捷方式 **IDF_v6.1.1_Powershell** 打开 IDF 环境，然后：
+
+```powershell
+cd C:\Users\z'z'z\Documents\deepseek-harness\default-workspace\t0008_mit_min
+idf.py build
+```
+
+工程自带 `sdkconfig`（target 已是 esp32c5）。如果删掉了 `sdkconfig` 或换了环境，先执行：
+
+```powershell
+idf.py set-target esp32c5
+idf.py build
+```
+
+## 烧录
+
+### 方式 A：直接烧预编译镜像（最快）
+
+在 IDF 环境里：
+
+```powershell
+python -m esptool --chip esp32c5 -b 460800 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-size 4MB --flash-freq 80m 0x0 prebuilt\dm_mit_min_merged.bin
+```
+
+方式 A 烧完后，可以用任意串口终端（115200 8N1）看输出；如果走 IDF 环境，也可以先 `idf.py build`，再用 `idf.py -p COMx monitor`。串口提示符为 `dm>`。如果找不到串口或进不了下载模式：
+按住 **BOOT0（SW9）**，点按 **EN（SW5）**，释放 BOOT0，再试。  
+板子上 SW5 = EN，SW9 = BOOT0，SW1 = BOOT-JTAG。
+
+### 方式 B：编译后烧录
+
+```powershell
+idf.py build
+idf.py -p COMx flash monitor
+```
+
+## 电机 ID 与模式
+
+- 固件默认：**ESC_ID = 0x01，MST_ID = 0x00**（见 `main/main.c`）。
+- 电机当前 ID 不是 1 时，先用达妙上位机/调试器改成 1/0，或修改 `main.c` 的 `DEFAULT_ESC_ID/DEFAULT_MST_ID` 后重编译。
+- 上电流程：初始化 CAN1 → 读 PMAX/VMAX/TMAX（读不到会警告并用默认值）→ 发失能 → 写 `CTRL_MODE=1`（MIT）→ **保持失能**，等待你手动 `enable`。
+- `S3519/S2325` 是电机 + DM3520 驱动器；`J4340P/J6248P` 为集成驱动。J 系列手册明确列出 `FF..FC/FF..FD/FF..FE/FF..FB` 特殊帧；S 系列网页手册没有展开这一节，按同协议族实现，**首次上电需确认 S 系列是否接受这些使能/存零/清错帧**。
+
+## 首次台架测试
+
+1. 电机24V电源接好、CAN1 的 H/L 接到电机驱动器 CAN H/L、两端各 120Ω、控制板与电机电源共地。
+2. USB-C 接控制板，烧录后打开 monitor。
+3. 输入命令：
+
+```text
+dm> help
+dm> status
+dm> enable
+dm> spin 0.3
+dm> stop
+dm> disable
+```
+
+- `spin <rad/s>` 使用 MIT 恒速：`kp=0, kd=0.5, v_des=<值>`；**限幅 0.5 rad/s**。
+- `stop` 把速度目标归零并用 `kd=0.5` 阻尼保持，不发送失能帧。
+- `disable` 发送失能帧并清零目标；再次 `enable` 前目标保持为 0。
+- `status` 显示 ESC_ID/MST_ID、在线状态、反馈 ERR、位置/速度/力矩/温度，以及读到的 PMAX/VMAX/TMAX。
+- 还有 `pos <rad>`（kp=5.0）、`zero`（当前角度存零，危险）、`clearerr`、`setid <esc> <mst>`（写 ID 并保存；前提是当前 ID 已能和固件对上）。
+- `setid` 改完后固件里的默认 ID 不会自动变，需要改 `main.c` 重新编译，或后续版本做运行期重绑定。
+
+## 安全与已知限制
+
+- 上电默认失能，必须 `enable` 后才可能转；`spin` 限幅 0.5 rad/s。
+- **首次测试请空载、固定好电机/联轴器**，尤其 J4340P/J6248P 额定扭矩大；不要直接装在未完成的机构上试。
+- 本版本没有急停输入、没有多电机、没有示教/回放、没有轨迹 Flash、没有 CAN2、没有无线。
+- 板子状态：原理图/BOM 上 U9 写的是 ESP32-C5-WROOM-1，不是 -1U；Flash/PSRAM 大小未知，按 4MB 保守配置。后续接 1U 模组/外置天线需核对射频路径。
+- 本工程只做过编译验证；**没有实机验证**。第一次上电请先看 `status` 是否在线、反馈 ERR 是否正常，再 `enable` + 小速度 `spin`。

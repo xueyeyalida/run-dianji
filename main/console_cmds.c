@@ -1,0 +1,220 @@
+#include "console_cmds.h"
+#include "dm_link.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include "esp_console.h"
+#include "esp_timer.h"
+
+static const char *HELP_TEXT =
+    "可用命令(help 为 console 组件内置命令):\n"
+    "  status               打印电机最近反馈状态\n"
+    "  enable               发送使能帧（量程/模式未确认时会被拒绝）\n"
+    "  disable              发送失能帧（同时清零控制目标）\n"
+    "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
+    "  stop                 速度目标归零 + kd=0.5 阻尼保持（不发失能帧）\n"
+    "  pos <rad>            MIT 位置控制: kp=5.0 kd=0.5 p_des=<值>，按PMAX限幅\n"
+    "  zero                 [危险] 当前位置存零 (FF..FE)\n"
+    "  clearerr             发送清错帧 (FF..FB)\n"
+    "  setid <esc> <mst>    写 ESC_ID/MST_ID 并保存，要求电机当前失能且在线\n"
+    "说明: 未实现 scan（按 ID 扫描总线上的电机），建议用达妙官方上位机配置 ID。\n";
+
+static int cmd_help2(int argc, char **argv)
+{
+    // 额外提供更详细的中文帮助；真正的 "help" 命令由
+    // esp_console_register_help_command() 注册，这里改名避免重复注册冲突。
+    (void)argc; (void)argv;
+    printf("%s", HELP_TEXT);
+    return 0;
+}
+
+static bool parse_float_strict(const char *s, float *out)
+{
+    if (!s || !*s) {
+        return false;
+    }
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (end == s || *end != '\0') {
+        return false; // 空输入或存在尾随非法字符
+    }
+    if (!isfinite(v)) {
+        return false; // 拒绝 NaN / Inf
+    }
+    *out = v;
+    return true;
+}
+
+static int cmd_status(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    dm_motor_t m;
+    dm_link_get_status(&m);
+    int64_t now = esp_timer_get_time();
+
+    printf("ESC_ID=0x%02X MST_ID=0x%02X  online=%s  本机假设已使能=%s  量程/模式已确认=%s\n",
+           (unsigned)m.esc_id, (unsigned)m.mst_id,
+           m.online ? "yes" : "no", m.enabled ? "yes" : "no",
+           m.ranges_ok ? "yes" : "no");
+    printf("反馈: fb_id=%u  fb_err=%u (0=失能 1=使能 其余为故障码)\n",
+           m.fb_id, m.fb_err);
+    printf("pos=%.4f rad   vel=%.4f rad/s   torque=%.4f N*m\n",
+           m.pos, m.vel, m.torque);
+    printf("T_MOS=%u C   T_Rotor=%u C\n", m.t_mos, m.t_rotor);
+    if (m.last_fb_time_us > 0) {
+        printf("距最近一次反馈: %.3f s\n", (now - m.last_fb_time_us) / 1e6);
+    } else {
+        printf("距最近一次反馈: 尚未收到过反馈\n");
+    }
+    printf("量程: PMAX=%.3f VMAX=%.3f TMAX=%.3f   spin限幅=%.3f rad/s\n",
+           m.p_max, m.v_max, m.t_max, dm_link_get_spin_limit());
+    return 0;
+}
+
+static int cmd_enable(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    dm_link_enable();
+    return 0;
+}
+
+static int cmd_disable(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    dm_link_disable();
+    return 0;
+}
+
+static int cmd_spin(int argc, char **argv)
+{
+    if (argc != 2) { printf("用法: spin <rad/s>\n"); return 1; }
+
+    float v;
+    if (!parse_float_strict(argv[1], &v)) {
+        printf("参数非法: 必须是有限数字(不接受空输入/NaN/Inf/多余字符)\n");
+        return 1;
+    }
+
+    float limit = dm_link_get_spin_limit();
+    float clamped = v;
+    if (clamped > limit) clamped = limit;
+    if (clamped < -limit) clamped = -limit;
+
+    dm_link_set_target(0.0f, clamped, 0.0f, 0.5f, 0.0f);
+    printf("目标速度 = %.3f rad/s (请求 %.3f, 限幅 %.3f), kp=0 kd=0.5\n",
+           clamped, v, limit);
+    printf("提醒: 若电机未使能，该目标不会使其转动，请先执行 enable\n");
+    return 0;
+}
+
+static int cmd_stop(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    // 设计选择: stop 不发失能帧，只把速度目标归零并保持小阻尼(kd=0.5)，
+    // 这样电机以可控方式减速而不是突然失去所有电气阻尼；如需断电级安全，
+    // 请显式执行 disable。
+    dm_link_set_target(0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
+    printf("stop: 速度目标已归零，kd=0.5 阻尼保持。如需彻底断开控制请执行 disable\n");
+    return 0;
+}
+
+static int cmd_pos(int argc, char **argv)
+{
+    if (argc != 2) { printf("用法: pos <rad>\n"); return 1; }
+
+    float p;
+    if (!parse_float_strict(argv[1], &p)) {
+        printf("参数非法: 必须是有限数字(不接受空输入/NaN/Inf/多余字符)\n");
+        return 1;
+    }
+
+    dm_motor_t m;
+    dm_link_get_status(&m);
+    float limit = (m.p_max > 0.0f) ? m.p_max : 0.0f;
+    float clamped = p;
+    if (limit > 0.0f) {
+        if (clamped > limit) clamped = limit;
+        if (clamped < -limit) clamped = -limit;
+    }
+
+    printf("[风险提示] 位置控制没有独立限速，机构惯性/负载可能导致过冲，"
+           "请先空载、小幅度测试\n");
+    // kp=5.0 是一个保守的默认位置刚度，具体是否合适取决于电机/负载，必要时自行调整。
+    dm_link_set_target(clamped, 0.0f, 5.0f, 0.5f, 0.0f);
+    printf("目标位置 = %.3f rad (请求 %.3f, PMAX限幅 %.3f) kp=5.0 kd=0.5\n",
+           clamped, p, limit);
+    printf("提醒: 若电机未使能，该目标不会使其转动，请先执行 enable\n");
+    return 0;
+}
+
+static int cmd_zero(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    dm_link_zero_position();
+    return 0;
+}
+
+static int cmd_clearerr(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    dm_link_clear_error();
+    return 0;
+}
+
+static int cmd_setid(int argc, char **argv)
+{
+    if (argc != 3) {
+        printf("用法: setid <esc_id> <mst_id>  (十进制或 0x 前缀十六进制)\n");
+        return 1;
+    }
+
+    char *end1 = NULL, *end2 = NULL;
+    long esc = strtol(argv[1], &end1, 0);
+    long mst = strtol(argv[2], &end2, 0);
+    if (*end1 != '\0' || *end2 != '\0' || esc <= 0 || esc > 0x7FE || mst < 0 || mst > 0x7FE) {
+        printf("参数非法: esc_id 须为 1..0x7FE，mst_id 须为 0..0x7FE，且不能有多余字符\n");
+        return 1;
+    }
+
+    printf("准备写入 ESC_ID=0x%02lX MST_ID=0x%02lX 并保存，前提是电机当前已失能且在线。\n",
+           (unsigned long)esc, (unsigned long)mst);
+
+    char msg[160];
+    bool ok = dm_link_setid((uint32_t)esc, (uint32_t)mst, msg, sizeof(msg));
+    printf("%s\n", msg);
+    if (ok) {
+        printf("注意: 固件里配置的 DEFAULT_ESC_ID/DEFAULT_MST_ID 不会自动跟着变，"
+               "需要修改 main.c 重新编译烧录，或后续版本加入运行期重新绑定。\n");
+    }
+    return ok ? 0 : 1;
+}
+
+static void register_cmd(const char *name, const char *help, esp_console_cmd_func_t func)
+{
+    const esp_console_cmd_t cmd = {
+        .command = name,
+        .help = help,
+        .hint = NULL,
+        .func = func,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
+}
+
+void console_cmds_register(void)
+{
+    // console 组件自带 "help" 命令（列出所有已注册命令及其 help 字段），
+    // 不再手动注册同名命令，避免重复注册；详细中文说明放在 "cmdlist" 里。
+    ESP_ERROR_CHECK(esp_console_register_help_command());
+
+    register_cmd("cmdlist", "打印中文命令清单", &cmd_help2);
+    register_cmd("status", "打印电机状态", &cmd_status);
+    register_cmd("enable", "发送使能帧", &cmd_enable);
+    register_cmd("disable", "发送失能帧", &cmd_disable);
+    register_cmd("spin", "spin <rad/s> 恒速转动", &cmd_spin);
+    register_cmd("stop", "速度目标归零+阻尼保持", &cmd_stop);
+    register_cmd("pos", "pos <rad> 位置控制", &cmd_pos);
+    register_cmd("zero", "[危险] 当前位置存零", &cmd_zero);
+    register_cmd("clearerr", "发送清错帧", &cmd_clearerr);
+    register_cmd("setid", "setid <esc> <mst> 改写ID并保存", &cmd_setid);
+}

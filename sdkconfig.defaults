@@ -1,0 +1,14 @@
+# ---- 串口控制台：走 USB Serial/JTAG（板上 UART0 引脚被 SPI 占用，不能当控制台） ----
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# ---- Flash/PSRAM：保守按 4MB Flash、无 PSRAM 配置（ESP32-C5-WROOM-1 具体型号未知）----
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_SPIRAM=n
+
+# ---- FreeRTOS tick 调到 1kHz，保证 200Hz 控制任务周期稳定（5ms 粒度）----
+CONFIG_FREERTOS_HZ=1000
+
+# ---- 日志级别，调试期间给 INFO/WARN 即可看到探测结果 ----
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y

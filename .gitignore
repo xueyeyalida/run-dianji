@@ -1,0 +1,8 @@
+# ESP-IDF build output
+build/
+managed_components/
+sdkconfig.old
+*.log
+
+# VS Code
+.vscode/

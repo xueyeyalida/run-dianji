@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "dm_motor.c"
+        "twai_bus.c"
+        "dm_link.c"
+        "console_cmds.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        esp_driver_twai
+        console
+        esp_timer
+)
