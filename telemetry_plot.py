@@ -11,7 +11,8 @@ T-0008 达妙电机 200Hz 遥测曲线显示工具。
     python telemetry_plot.py --csv telemetry_20261223_120000.csv   # 只回放画图，不连串口
 
 行为:
-    - 连接后自动向固件发送 "log on\\n"，开始 200Hz 遥测；
+    - 连接后默认不开启遥测；需要调试时在终端输入 "log on" 才开始 200Hz 记录，
+      结束时输入 "log off" 或关闭窗口；CSV 记录会保留下来；
     - 把收到的 "TEL,..." 行解析、追加写入 CSV，并实时刷新曲线；
     - 其它行（"TELHDR,..."、固件的 ESP_LOGx 输出、命令回显等）会被忽略/原样打印到终端，
       不会污染曲线数据；
@@ -83,7 +84,7 @@ def find_serial_port():
 
 
 class SerialReader(threading.Thread):
-    """后台线程: 连接串口、发送 log on、持续读取并解析 TEL, 行，写入队列和 CSV。
+    """后台线程: 连接串口、持续读取并解析 TEL, 行，写入队列和 CSV。
 
     同时对外提供 send_cmd()，供主线程/命令输入线程把用户在终端里敲的固件命令
     通过同一个已打开的串口发出去，写串口用 write_lock 保护，线程安全。
@@ -113,15 +114,14 @@ class SerialReader(threading.Thread):
             self.csv_file.flush()
 
     def run(self):
-        self._open_csv()
         while not self.stop_flag.is_set():
             try:
                 self.ser = serial.Serial(self.port_name, self.baud, timeout=0.5)
                 self.connected = True
                 self.error_msg = None
-                print(f"[串口] 已连接 {self.port_name} @ {self.baud}，发送 'log on'")
+                print(f"[串口] 已连接 {self.port_name} @ {self.baud}；"
+                      "遥测默认关闭，在终端输入 log on 开始调试监测")
                 time.sleep(0.2)
-                self._write_raw(b"log on\n")
                 self._read_loop()
             except serial.SerialException as e:
                 self.connected = False
@@ -194,6 +194,9 @@ class SerialReader(threading.Thread):
                 return
             with self.lock:
                 self.data_queue.append(row)
+            # 只有真正开始遥测、收到第一帧数据后才创建 CSV，避免空记录。
+            if self.csv_writer is None:
+                self._open_csv()
             if self.csv_writer:
                 self.csv_writer.writerow(parts)
         elif line.startswith("TELHDR,"):
@@ -224,7 +227,9 @@ class SerialReader(threading.Thread):
             pass
         if self.csv_file:
             self.csv_file.close()
-        print("[串口] 已关闭，CSV 已保存:", self.csv_path)
+            print("[串口] 已关闭，CSV 已保存:", self.csv_path)
+        else:
+            print("[串口] 已关闭；没有收到遥测数据，未生成 CSV")
 
 
 class LivePlot:
@@ -265,8 +270,9 @@ class LivePlot:
         self.ax.grid(True, alpha=0.35)
         self.ax.tick_params(labelsize=9)
 
-        self.status_text = self.fig.text(0.30, 0.955, "", fontsize=9.5,
-                                         va="top", ha="left")
+        self.status_text = self.fig.text(0.30, 0.955,
+                                         "遥测未开启：在终端输入 log on 开始调试监测（关闭窗口时自动保存）",
+                                         fontsize=9.5, va="top", ha="left")
         self.txt_cur = self.ax.text(0.01, 0.96, "", transform=self.ax.transAxes,
                                     fontsize=9, va="top", ha="left",
                                     bbox=dict(boxstyle="round", facecolor="white",
@@ -456,13 +462,15 @@ def run_live(port, baud, csv_path):
     reader = SerialReader(port, baud, csv_path)
     reader.start()
 
+    print("提示: 默认不开启遥测；调试时在本终端输入 log on 开始，"
+          "结束时输入 log off 或直接关闭窗口（CSV 会保留）。")
     print("提示: 曲线窗口打开期间，可直接在本终端输入固件命令并回车发送，"
-          "例如 enable / spin 0.2 / pos 0.5 / safespin / log off 等。")
+          "例如 enable / spin 0.2 / pos 0.5 / safespin 等。")
 
     cmd_thread = threading.Thread(target=_stdin_cmd_loop, args=(reader,), daemon=True)
     cmd_thread.start()
 
-    plot = LivePlot(f"T-0008 实时遥测 (CSV: {csv_path})")
+    plot = LivePlot(f"T-0008 调试监测 (CSV: {csv_path})")
 
     def update(_frame):
         if reader.error_msg:
@@ -530,8 +538,9 @@ def main():
 
     csv_path = args.out or datetime.datetime.now().strftime("telemetry_%Y%m%d_%H%M%S.csv")
     print(f"串口: {port} @ {args.baud}，CSV: {csv_path}")
-    print("提示: 阶跃测试做法 -> 先在图上观察, 曲线窗口打开期间直接在本终端输入固件命令，"
-          "依次执行 enable，然后 pos <目标弧度> (或 spin <目标速度>) 作为阶跃输入；"
+    print("提示: 默认不开启遥测；调试时先在终端输入 log on，记录会写入 CSV。")
+    print("提示: 阶跃测试做法 -> 曲线窗口打开期间直接在本终端输入固件命令，"
+          "依次执行 log on、enable，然后 pos <目标弧度> (或 spin <目标速度>) 作为阶跃输入；"
           "p_des/v_des 曲线的跳变时刻即阶跃起点，对比 pos/vel 曲线即为阶跃响应。")
     run_live(port, args.baud, csv_path)
 
