@@ -53,6 +53,10 @@ except ImportError:
     print("缺少依赖 matplotlib，请先运行: pip install matplotlib")
     sys.exit(1)
 
+# Windows 自带的中文字体；避免窗口标题/坐标轴中文显示成方块和字体缺失警告。
+matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+matplotlib.rcParams["axes.unicode_minus"] = False
+
 
 FIELDS = ["t_us", "pos", "vel", "torque", "t_mos", "t_rotor",
           "fb_err", "online", "enabled", "p_des", "v_des", "kp", "kd", "t_ff"]

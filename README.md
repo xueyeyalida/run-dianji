@@ -12,7 +12,7 @@
   1. 两个模型初版都用 legacy `driver/twai.h`；ESP-IDF 6.1.1 在 ESP32-C5 上**不编入 legacy TWAI 库**（C5 支持 TWAI FD），链接会缺 `twai_*_v2` 符号。因此把 Claude 的 `twai_bus` 层替换为 GPT 用新 `esp_twai`/`esp_twai_onchip` API 写的版本。
   2. 删掉 GPT 层里重复定义的 `twai_message_t`（`esp_twai.h` 已通过 `hal/twai_types.h` 提供该类型，否则编译冲突）。
   3. `main/CMakeLists.txt` 改为依赖 `esp_driver_twai`，不再依赖 legacy 的 `driver` 组件。
-  4. 编译通过：`dm_mit_min.bin` 为 268,256 字节，1MB app 分区剩余 74%；合并镜像 333,792 字节。
+  4. 编译通过：`dm_mit_min.bin` 为 268,272 字节，1MB app 分区剩余 74%；合并镜像 333,808 字节。
 - 原始模型输出保存在 `docs/ai_sources/`（`claude_initial_project.md`、`gpt_compact_project.md`、`gpt_twai_new_api_layer.md` 等），便于对照。
 
 ## 复核与修复（2026-12-22）
@@ -124,7 +124,7 @@ dm> stop
 dm> disable
 ```
 
-- `safespin`：安全低速转动测试。只有在 `online=yes` 且 `ranges_ok=yes` 时才执行；如果调用时电机已处于使能状态，会先自动失能再重新使能；随后以 **0.2 rad/s** 恒速运行 **3 秒**，然后自动清零目标并失能。期间电机离线、反馈超时/故障码、控制帧连续发送失败都会立即中止。
+- `safespin`：安全低速转动测试。只有在 `online=yes` 且 `ranges_ok=yes` 时才执行；如果调用时电机已处于使能状态，会先自动失能再重新使能；随后以 **0.2 rad/s、kd=2.0** 恒速运行 **3 秒**，然后自动清零目标并失能。期间电机离线、反馈超时/故障码、控制帧连续发送失败都会立即中止。（kd 从 0.5 提高到 2.0，是为了让低速测试能克服静摩擦；理论力矩仍远低于 S2325 额定扭矩。）
 - `AUTO_SPIN_TEST`：定义在 `main/main.c`，默认 `0`（上电仍保持失能）。改成 `1` 重新编译后，上电初始化完成且满足 `online && ranges_ok` 时，会自动执行一次与 `safespin` 相同的 0.2 rad/s / 3 秒安全测试，然后回到待机。
 - `spin <rad/s>` 使用 MIT 恒速：`kp=0, kd=0.5, v_des=<值>`；**限幅 0.5 rad/s**。
 - `stop` 把速度目标归零并用 `kd=0.5` 阻尼保持，不发送失能帧。

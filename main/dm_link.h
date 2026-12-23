@@ -61,7 +61,7 @@ float dm_link_get_spin_limit(void);
 //     再重新 enable，保证测试总是从"已知的零目标+刚确认过的使能"状态开始；
 //  3. enable 后校验本机 enabled 标志，若未成功使能则直接中止；
 //  4. 以 speed_rad_s（内部会先截断到 SAFE_SPIN_MAX_RAD_S 以内）、
-//     kp=0 kd=0.5 恒速转动，运行最多 duration_ms 毫秒；
+//     kp=0 kd=SAFE_SPIN_KD 恒速转动，运行最多 duration_ms 毫秒；
 //  5. 期间每 50ms 轮询一次：电机离线 / 被看门狗强制失能(反馈超时或故障触发
 //     的安全停止) / 反馈故障码>=5 / ctrl_task 连续发送失败过多，
 //     任一条件满足立即中止循环；
@@ -74,6 +74,10 @@ float dm_link_get_spin_limit(void);
 // ---------------------------------------------------------------------
 #define SAFE_SPIN_MAX_RAD_S   0.2f
 #define SAFE_SPIN_DURATION_MS 3000u
+// safespin 的速度环增益。0.5 时实测只能产生约 0.07 Nm、无法克服静摩擦；
+// 提高到 2.0 时目标 0.2 rad/s 下的理论力矩约为原来的 4 倍，仍远低于
+// S2325 的 1.35 Nm 额定扭矩，但足以开始低速测试。
+#define SAFE_SPIN_KD         2.0f
 
 bool dm_link_run_safe_spin_test(float speed_rad_s, uint32_t duration_ms,
                                  char *msg, size_t msg_len);

@@ -743,7 +743,7 @@ bool dm_link_run_safe_spin_test(float speed_rad_s, uint32_t duration_ms,
         return false;
     }
 
-    dm_link_set_target(0.0f, speed_rad_s, 0.0f, 0.5f, 0.0f);
+    dm_link_set_target(0.0f, speed_rad_s, 0.0f, SAFE_SPIN_KD, 0.0f);
     ESP_LOGI(TAG, "safespin: 已使能，开始低速转动...");
 
     const TickType_t step = pdMS_TO_TICKS(50);
