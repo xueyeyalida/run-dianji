@@ -95,8 +95,10 @@ static void rx_task(void *arg)
         }
 
         uint32_t mst_id_snapshot;
+        uint32_t esc_id_snapshot;
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
         mst_id_snapshot = s_motor.mst_id;
+        esc_id_snapshot = s_motor.esc_id;
         xSemaphoreGive(s_motor_mutex);
 
         if (msg.identifier != mst_id_snapshot) {
@@ -129,10 +131,14 @@ static void rx_task(void *arg)
         }
 
         // 正常反馈帧
+        // 反馈帧 CAN 帧ID是 MST_ID，数据 D[0] 低4位是电机/驱动器自身的
+        // ESC_ID（手册："ID 表示控制器的ID"），不是 MST_ID。这里校验的是
+        // D[0] 低4位，所以要跟 ESC_ID 比；之前误比 MST_ID，会在 ESC_ID=1、
+        // MST_ID=0 这种正常配置下每个反馈周期都刷一条警告。
         uint8_t fb_id_nibble = msg.data[0] & 0x0F;
-        uint8_t expect_nibble = (uint8_t)(mst_id_snapshot & 0x0F);
+        uint8_t expect_nibble = (uint8_t)(esc_id_snapshot & 0x0F);
         if (fb_id_nibble != expect_nibble) {
-            ESP_LOGW(TAG, "反馈帧ID低4位(%u)与MST_ID低4位(%u)不符，仍按反馈处理",
+            ESP_LOGW(TAG, "反馈帧数据ID低4位(%u)与ESC_ID低4位(%u)不符，仍按反馈处理",
                      fb_id_nibble, expect_nibble);
         }
 
