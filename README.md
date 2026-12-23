@@ -172,7 +172,7 @@ pip install -r requirements.txt
 python telemetry_plot.py --port COM13
 ```
 
-它会自动发送 `log on`、边存 CSV 边画五个子图（位置、速度、力矩、温度、错误码）；窗口顶部显示在线/使能/错误/温度/当前增益和位置、速度、力矩的实时数值，每个子图左上角也显示当前值及目标值。程序运行期间，直接在启动它的同一个终端里输入固件命令并回车即可（例如 `enable`、`pos 0.5`、`spin 0.2`、`safespin`），无需再开一个终端占同一串口。关闭窗口或 Ctrl+C 会保存 CSV；之后可离线回放：
+它会自动发送 `log on`、边存 CSV 边画图；窗口顶部实时显示全部数值（在线/使能/错误/温度/kp/kd/t_ff，以及位置、目标、误差、速度、目标速度、力矩），左侧单选按钮切换 位置/速度/力矩/温度/错误码，只放大显示当前选中的那一路曲线。程序运行期间，直接在启动它的同一个终端里输入固件命令并回车即可（例如 `enable`、`pos 0.5`、`spin 0.2`、`safespin`），无需再开一个终端占同一串口。关闭窗口或 Ctrl+C 会保存 CSV；之后可离线回放：
 
 ```powershell
 python telemetry_plot.py --csv telemetry_20261223_120000.csv

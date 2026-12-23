@@ -22,9 +22,10 @@ T-0008 达妙电机 200Hz 遥测曲线显示工具。
       回车即可通过当前已打开的串口发送给固件，无需再开一个终端占用同一串口。
 
 曲线窗口:
-    - 五个子图：位置(pos vs p_des)、速度(vel vs v_des)、力矩(torque)、
-      温度(t_mos/t_rotor)、错误码(fb_err)；
-    - 左侧复选框可勾选显示/隐藏: 位置/速度/力矩/温度/错误码，以及目标值对比开关；
+    - 顶部实时显示全部数值：在线/使能/fb_err/温度/kp/kd/t_ff，以及位置、目标、
+      误差、速度、目标速度和力矩；
+    - 左侧单选按钮切换 位置/速度/力矩/温度/错误码，中间只放大显示当前选中的曲线；
+    - 位置和速度会自动叠加目标值，温度显示 MOS/线圈两条，错误码显示 fb_err；
     - fb_err 非零时终端会打印醒目警告（阈值可按需调整）。
 """
 
@@ -47,7 +48,7 @@ except ImportError:
 try:
     import matplotlib
     import matplotlib.pyplot as plt
-    from matplotlib.widgets import CheckButtons
+    from matplotlib.widgets import RadioButtons
     import matplotlib.animation as animation
 except ImportError:
     print("缺少依赖 matplotlib，请先运行: pip install matplotlib")
@@ -228,14 +229,12 @@ class SerialReader(threading.Thread):
 
 class LivePlot:
     def __init__(self, title):
-        self.fig, self.axes = plt.subplots(5, 1, sharex=True, figsize=(10, 8.0))
+        self.fig, self.ax = plt.subplots(figsize=(10, 7.2))
         try:
             self.fig.canvas.manager.set_window_title("T-0008 达妙电机曲线")
         except Exception:
             pass
         self.fig.suptitle(title, fontsize=10, y=0.995)
-        (self.ax_pos, self.ax_vel, self.ax_tor,
-         self.ax_temp, self.ax_err) = self.axes
 
         self.t = deque(maxlen=MAX_POINTS)
         self.pos = deque(maxlen=MAX_POINTS)
@@ -252,64 +251,128 @@ class LivePlot:
         self.kd = deque(maxlen=MAX_POINTS)
         self.t_ff = deque(maxlen=MAX_POINTS)
 
-        (self.l_pos,) = self.ax_pos.plot([], [], label="pos (rad)", linewidth=1.5)
-        (self.l_pdes,) = self.ax_pos.plot([], [], "--", label="p_des", linewidth=1.2)
-        (self.l_vel,) = self.ax_vel.plot([], [], label="vel (rad/s)", linewidth=1.5)
-        (self.l_vdes,) = self.ax_vel.plot([], [], "--", label="v_des", linewidth=1.2)
-        (self.l_tor,) = self.ax_tor.plot([], [], label="torque (N*m)", linewidth=1.5)
-        (self.l_tmos,) = self.ax_temp.plot([], [], label="t_mos (C)", linewidth=1.5)
-        (self.l_trotor,) = self.ax_temp.plot([], [], label="t_rotor (C)", linewidth=1.5)
-        (self.l_err,) = self.ax_err.plot([], [], label="fb_err", drawstyle="steps-post", linewidth=1.5)
+        # 所有曲线都建在同一张大图上；切换时只显示当前通道。
+        (self.l_pos,) = self.ax.plot([], [], label="pos (rad)", linewidth=1.6)
+        (self.l_pdes,) = self.ax.plot([], [], "--", label="p_des", linewidth=1.3)
+        (self.l_vel,) = self.ax.plot([], [], label="vel (rad/s)", linewidth=1.6)
+        (self.l_vdes,) = self.ax.plot([], [], "--", label="v_des", linewidth=1.3)
+        (self.l_tor,) = self.ax.plot([], [], label="torque (N·m)", linewidth=1.6)
+        (self.l_tmos,) = self.ax.plot([], [], label="t_mos (°C)", linewidth=1.6)
+        (self.l_trotor,) = self.ax.plot([], [], label="t_rotor (°C)", linewidth=1.6)
+        (self.l_err,) = self.ax.plot([], [], label="fb_err", drawstyle="steps-post", linewidth=1.6)
 
-        self.ax_pos.set_ylabel("位置 (rad)")
-        self.ax_vel.set_ylabel("速度 (rad/s)")
-        self.ax_tor.set_ylabel("力矩 (N·m)")
-        self.ax_temp.set_ylabel("温度 (°C)")
-        self.ax_err.set_ylabel("错误码")
-        self.ax_err.set_xlabel("time (s)")
+        self.ax.set_xlabel("time (s)")
+        self.ax.grid(True, alpha=0.35)
+        self.ax.tick_params(labelsize=9)
 
-        # 每个子图左上角放当前数值，方便不靠刻度猜数值。
-        def _val_text(ax):
-            return ax.text(0.01, 0.95, "", transform=ax.transAxes, fontsize=8,
-                           va="top", ha="left",
-                           bbox=dict(boxstyle="round", facecolor="white",
-                                     alpha=0.8, edgecolor="none", pad=1.5))
-        self.txt_pos = _val_text(self.ax_pos)
-        self.txt_vel = _val_text(self.ax_vel)
-        self.txt_tor = _val_text(self.ax_tor)
-        self.txt_temp = _val_text(self.ax_temp)
-        self.txt_err = _val_text(self.ax_err)
-
-        # 顶部的大号实时数值条：在线/使能/错误/温度 + 位置/速度/力矩。
-        self.status_text = self.fig.text(0.27, 0.945, "", fontsize=9.5,
+        self.status_text = self.fig.text(0.30, 0.955, "", fontsize=9.5,
                                          va="top", ha="left")
+        self.txt_cur = self.ax.text(0.01, 0.96, "", transform=self.ax.transAxes,
+                                    fontsize=9, va="top", ha="left",
+                                    bbox=dict(boxstyle="round", facecolor="white",
+                                              alpha=0.85, edgecolor="none", pad=2))
 
-        for ax in self.axes:
-            ax.legend(loc="upper right", fontsize=9)
-            ax.grid(True, alpha=0.35)
-            ax.tick_params(labelsize=9)
+        self.channels = {
+            "位置": {
+                "lines": [(self.l_pos, "pos (rad)"), (self.l_pdes, "p_des")],
+                "data": [self.pos, self.p_des],
+                "ylabel": "位置 (rad)",
+            },
+            "速度": {
+                "lines": [(self.l_vel, "vel (rad/s)"), (self.l_vdes, "v_des")],
+                "data": [self.vel, self.v_des],
+                "ylabel": "速度 (rad/s)",
+            },
+            "力矩": {
+                "lines": [(self.l_tor, "torque (N·m)")],
+                "data": [self.torque],
+                "ylabel": "力矩 (N·m)",
+            },
+            "温度": {
+                "lines": [(self.l_tmos, "t_mos (°C)"), (self.l_trotor, "t_rotor (°C)")],
+                "data": [self.t_mos, self.t_rotor],
+                "ylabel": "温度 (°C)",
+            },
+            "错误码": {
+                "lines": [(self.l_err, "fb_err")],
+                "data": [self.fb_err],
+                "ylabel": "错误码",
+            },
+        }
+        self.selected = "位置"
 
-        # 复选框：位置/速度/力矩/温度/错误码/目标值对比，全部默认勾选显示
-        self.fig.subplots_adjust(left=0.26, right=0.98, top=0.86, bottom=0.08, hspace=0.35)
-        check_ax = self.fig.add_axes([0.02, 0.35, 0.18, 0.3])
-        self.labels = ["位置 pos", "速度 vel", "力矩 torque",
-                        "温度 t_mos/t_rotor", "错误码 fb_err", "目标值对比"]
-        self.visible = {l: True for l in self.labels}
-        self.check = CheckButtons(check_ax, self.labels, [True] * len(self.labels))
-        self.check.on_clicked(self._on_check)
+        self.fig.subplots_adjust(left=0.31, right=0.98, top=0.80, bottom=0.12)
+        self.fig.text(0.03, 0.80, "选择曲线", fontsize=10)
+        radio_ax = self.fig.add_axes([0.03, 0.48, 0.18, 0.28])
+        self.radio = RadioButtons(radio_ax, list(self.channels.keys()))
+        self.radio.on_clicked(self._on_select)
 
+        self._apply_selection()
         self.t0 = None
 
-    def _on_check(self, label):
-        self.visible[label] = not self.visible[label]
-        self.ax_pos.set_visible(self.visible["位置 pos"])
-        self.ax_vel.set_visible(self.visible["速度 vel"])
-        self.ax_tor.set_visible(self.visible["力矩 torque"])
-        self.ax_temp.set_visible(self.visible["温度 t_mos/t_rotor"])
-        self.ax_err.set_visible(self.visible["错误码 fb_err"])
-        self.l_pdes.set_visible(self.visible["目标值对比"])
-        self.l_vdes.set_visible(self.visible["目标值对比"])
+    def _on_select(self, label):
+        self.selected = label
+        self._apply_selection()
         self.fig.canvas.draw_idle()
+
+    def _apply_selection(self):
+        ch = self.channels[self.selected]
+        chosen = {line for line, _label in ch["lines"]}
+        for cfg in self.channels.values():
+            for line, _label in cfg["lines"]:
+                line.set_visible(line in chosen)
+        self.ax.set_ylabel(ch["ylabel"])
+        self.ax.legend([line for line, _label in ch["lines"]],
+                       [label for _line, label in ch["lines"]],
+                       loc="upper right", fontsize=9)
+        self._update_current_text()
+        self._update_ylim()
+
+    def _update_current_text(self):
+        if not self.t:
+            self.txt_cur.set_text("等待数据...")
+            return
+        pos = self.pos[-1]
+        vel = self.vel[-1]
+        torque = self.torque[-1]
+        tmos = self.t_mos[-1]
+        trotor = self.t_rotor[-1]
+        err = self.fb_err[-1]
+        pdes = self.p_des[-1]
+        vdes = self.v_des[-1]
+        online = self.online[-1]
+        enabled = self.enabled[-1]
+        if self.selected == "位置":
+            self.txt_cur.set_text(f"pos {pos:+.4f}   p_des {pdes:+.4f} rad   误差 {pdes-pos:+.4f}")
+        elif self.selected == "速度":
+            self.txt_cur.set_text(f"vel {vel:+.4f}   v_des {vdes:+.4f} rad/s")
+        elif self.selected == "力矩":
+            self.txt_cur.set_text(f"torque {torque:+.4f} N·m")
+        elif self.selected == "温度":
+            self.txt_cur.set_text(f"MOS {tmos:.0f} / Rotor {trotor:.0f} °C")
+        else:
+            self.txt_cur.set_text(
+                f"fb_err {err:.0f} | online {'Y' if online else 'N'} | "
+                f"enabled {'Y' if enabled else 'N'}"
+            )
+
+    def _update_ylim(self):
+        if not self.t:
+            return
+        cfg = self.channels[self.selected]
+        vals = []
+        for dq in cfg["data"]:
+            vals.extend(list(dq))
+        if not vals:
+            return
+        lo = min(vals)
+        hi = max(vals)
+        span = hi - lo
+        if span < 1e-9:
+            pad = max(abs(hi) * 0.02, 0.01)
+        else:
+            pad = span * 0.08
+        self.ax.set_ylim(lo - pad, hi + pad)
 
     def append_rows(self, rows):
         for row in rows:
@@ -358,14 +421,6 @@ class LivePlot:
         online = self.online[-1]
         enabled = self.enabled[-1]
 
-        self.txt_pos.set_text(f"pos {pos:+.3f}   p_des {pdes:+.3f} rad")
-        self.txt_vel.set_text(f"vel {vel:+.3f}   v_des {vdes:+.3f} rad/s")
-        self.txt_tor.set_text(f"torque {torque:+.4f} N·m")
-        self.txt_temp.set_text(f"MOS {tmos:.0f} / Rotor {trotor:.0f} °C")
-        self.txt_err.set_text(
-            f"fb_err {err:.0f} | online {'Y' if online else 'N'} | "
-            f"enabled {'Y' if enabled else 'N'}"
-        )
         self.status_text.set_text(
             f"在线 {'YES' if online else 'NO'} | 使能 {'YES' if enabled else 'NO'} | "
             f"fb_err {err:.0f} | 温度 {tmos:.0f}/{trotor:.0f}°C | "
@@ -373,10 +428,9 @@ class LivePlot:
             f"位置 {pos:+.4f} (目标 {pdes:+.4f}, 误差 {pdes-pos:+.4f}) | "
             f"速度 {vel:+.4f} (目标 {vdes:+.4f}) | 力矩 {torque:+.4f} N·m"
         )
-
-        for ax in self.axes:
-            ax.relim()
-            ax.autoscale_view()
+        self._update_current_text()
+        self._update_ylim()
+        self.ax.set_xlim(max(0.0, t[0]), max(t[-1], t[0] + 0.1))
 
 
 def _stdin_cmd_loop(reader):
