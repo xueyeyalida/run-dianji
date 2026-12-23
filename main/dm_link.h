@@ -17,7 +17,8 @@ esp_err_t dm_link_init(int tx_gpio, int rx_gpio, uint32_t esc_id, uint32_t mst_i
 void dm_link_start(uint32_t ctrl_rate_hz);
 
 // 特殊命令帧
-// enable 会校验 ranges_ok（量程/模式已确认），不满足则拒绝并打印原因，不会发送使能帧。
+// enable 会校验 ranges_ok（量程/模式已确认），不满足则拒绝并打印原因，不会发送使能帧；
+// 发送后会等待反馈 fb_err==1（最多约 500ms），未确认则保持失能。
 void dm_link_enable(void);
 void dm_link_disable(void);     // 同时把控制目标清零
 void dm_link_zero_position(void);
@@ -76,6 +77,26 @@ float dm_link_get_spin_limit(void);
 
 bool dm_link_run_safe_spin_test(float speed_rad_s, uint32_t duration_ms,
                                  char *msg, size_t msg_len);
+
+// ---------------------------------------------------------------------
+// 安全位置正弦测试（"sine"）。
+//
+// 以当前电机位置为中心做 p_des = center + amp*sin(2*pi*f*t)，
+// 同时给 v_des = amp*2*pi*f*cos(2*pi*f*t) 作为速度前馈。
+// 仅在 online && ranges_ok 时允许；自动 enable，到时自动清零并失能。
+// 限制：amp<=SAFE_SINE_MAX_AMP_RAD，0.05<=f<=2Hz，
+//       峰值速度 amp*2*pi*f <= spin 限幅，center±amp 不超出 PMAX，
+//       500ms<=duration<=10000ms；运行期间离线/失能/故障/发送失败立即中止。
+// ---------------------------------------------------------------------
+#define SAFE_SINE_MAX_AMP_RAD    0.5f
+#define SAFE_SINE_MIN_FREQ_HZ    0.05f
+#define SAFE_SINE_MAX_FREQ_HZ    2.0f
+#define SAFE_SINE_MIN_DURATION_MS 500u
+#define SAFE_SINE_MAX_DURATION_MS 10000u
+
+bool dm_link_run_sine_test(float amplitude_rad, float frequency_hz,
+                           uint32_t duration_ms, float kp, float kd,
+                           float t_ff, char *msg, size_t msg_len);
 
 // ctrl_task 内 MIT 控制帧的连续发送失败计数是否仍在可接受范围内。
 // safespin 测试期间用它判断"发送持续失败"并提前中止；正常使用（spin/pos

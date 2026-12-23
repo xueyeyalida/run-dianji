@@ -21,8 +21,13 @@ static const char *HELP_TEXT =
     "  clearerr             发送清错帧 (FF..FB)\n"
     "  setid <esc> <mst>    写 ESC_ID/MST_ID 并保存，要求电机当前失能且在线\n"
     "  safespin              安全低速转动测试: 0.2 rad/s 运行3秒后自动停止失能\n"
+    "  mit <p> <v> <kp> <kd> <tff>  直接下发MIT目标，用于在线调增益/前馈\n"
+    "  gain <kp> <kd> [tff]  只改当前目标的增益/前馈，保留p/v\n"
+    "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff]\n"
+    "                       安全位置正弦测试；自动使能，结束自动清零失能\n"
+    "  estop                 立即失能（急停，等同 disable）\n"
     "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
-    "                       （阶跃测试：先 log on 再 enable + pos/spin 阶跃输入即可）\n"
+    "                       （阶跃/正弦测试：先 log on，再 enable + mit/sine）\n"
     "说明: 未实现 scan（按 ID 扫描总线上的电机），建议用达妙官方上位机配置 ID。\n";
 
 static int cmd_help2(int argc, char **argv)
@@ -58,7 +63,7 @@ static int cmd_status(int argc, char **argv)
     dm_link_get_status(&m);
     int64_t now = esp_timer_get_time();
 
-    printf("ESC_ID=0x%02X MST_ID=0x%02X  online=%s  本机假设已使能=%s  量程/模式已确认=%s\n",
+    printf("ESC_ID=0x%02X MST_ID=0x%02X  online=%s  已使能(反馈确认)=%s  量程/模式已确认=%s\n",
            (unsigned)m.esc_id, (unsigned)m.mst_id,
            m.online ? "yes" : "no", m.enabled ? "yes" : "no",
            m.ranges_ok ? "yes" : "no");
@@ -247,6 +252,161 @@ static int cmd_log(int argc, char **argv)
     return 0;
 }
 
+static int cmd_mit(int argc, char **argv)
+{
+    if (argc != 6) {
+        printf("用法: mit <p_des> <v_des> <kp> <kd> <t_ff>\n");
+        return 1;
+    }
+
+    float p, v, kp, kd, tff;
+    if (!parse_float_strict(argv[1], &p) ||
+        !parse_float_strict(argv[2], &v) ||
+        !parse_float_strict(argv[3], &kp) ||
+        !parse_float_strict(argv[4], &kd) ||
+        !parse_float_strict(argv[5], &tff)) {
+        printf("参数非法: 5 个参数都必须是有限数字(不接受空输入/NaN/Inf/多余字符)\n");
+        return 1;
+    }
+
+    dm_motor_t m;
+    dm_link_get_status(&m);
+
+    if (m.p_max <= 0.0f) {
+        printf("拒绝: PMAX 尚未确认(电机可能离线或未初始化)，不能设置位置目标\n");
+        return 1;
+    }
+    if (fabsf(p) > m.p_max) {
+        printf("拒绝: |p_des|=%.3f 超过 PMAX=%.3f\n", (double)fabsf(p), (double)m.p_max);
+        return 1;
+    }
+
+    float limit = dm_link_get_spin_limit();
+    float v_clamped = v;
+    if (v_clamped > limit) v_clamped = limit;
+    if (v_clamped < -limit) v_clamped = -limit;
+
+    if (kp < 0.0f || kp > 500.0f) {
+        printf("拒绝: kp 必须在 0~500 之间\n");
+        return 1;
+    }
+    if (kd < 0.0f || kd > 5.0f) {
+        printf("拒绝: kd 必须在 0~5 之间\n");
+        return 1;
+    }
+    if (fabsf(tff) > m.t_max) {
+        printf("拒绝: |t_ff|=%.3f 超过当前 TMAX=%.3f Nm\n",
+               (double)fabsf(tff), (double)m.t_max);
+        return 1;
+    }
+
+    dm_link_set_target(p, v_clamped, kp, kd, tff);
+    printf("MIT目标: p=%.3f rad, v=%.3f rad/s (请求 %.3f, 限幅 %.3f), "
+           "kp=%.3f, kd=%.3f, t_ff=%.3f Nm\n",
+           (double)p, (double)v_clamped, (double)v, (double)limit,
+           (double)kp, (double)kd, (double)tff);
+    if (!m.enabled) {
+        printf("提醒: 电机当前未使能，目标不会真正输出；enable 会清零目标，"
+               "请在 enable 后重新发送 mit\n");
+    }
+    return 0;
+}
+
+static int cmd_gain(int argc, char **argv)
+{
+    if (argc != 3 && argc != 4) {
+        printf("用法: gain <kp> <kd> [t_ff]\n");
+        return 1;
+    }
+
+    float kp, kd;
+    if (!parse_float_strict(argv[1], &kp) || !parse_float_strict(argv[2], &kd)) {
+        printf("参数非法: kp/kd 必须是有限数字\n");
+        return 1;
+    }
+
+    dm_target_t tgt;
+    dm_link_get_target(&tgt);
+    float tff = tgt.t_ff;
+    if (argc == 4 && !parse_float_strict(argv[3], &tff)) {
+        printf("参数非法: t_ff 必须是有限数字\n");
+        return 1;
+    }
+
+    dm_motor_t m;
+    dm_link_get_status(&m);
+    if (kp < 0.0f || kp > 500.0f) {
+        printf("拒绝: kp 必须在 0~500 之间\n");
+        return 1;
+    }
+    if (kd < 0.0f || kd > 5.0f) {
+        printf("拒绝: kd 必须在 0~5 之间\n");
+        return 1;
+    }
+    if (fabsf(tff) > m.t_max) {
+        printf("拒绝: |t_ff|=%.3f 超过当前 TMAX=%.3f Nm\n",
+               (double)fabsf(tff), (double)m.t_max);
+        return 1;
+    }
+
+    dm_link_set_target(tgt.p_des, tgt.v_des, kp, kd, tff);
+    printf("已更新当前目标的增益: p=%.3f, v=%.3f, kp=%.3f, kd=%.3f, t_ff=%.3f Nm\n",
+           (double)tgt.p_des, (double)tgt.v_des, (double)kp, (double)kd, (double)tff);
+    if (!m.enabled) {
+        printf("提醒: 电机当前未使能，增益不会真正输出\n");
+    }
+    return 0;
+}
+
+static int cmd_sine(int argc, char **argv)
+{
+    if (argc < 4 || argc > 7) {
+        printf("用法: sine <amp_rad> <freq_hz> <duration_s> [kp] [kd] [t_ff]\n");
+        return 1;
+    }
+
+    float amp, freq, duration_s;
+    if (!parse_float_strict(argv[1], &amp) ||
+        !parse_float_strict(argv[2], &freq) ||
+        !parse_float_strict(argv[3], &duration_s)) {
+        printf("参数非法: amp/freq/duration 必须是有限数字\n");
+        return 1;
+    }
+    if (duration_s < 0.5f || duration_s > 10.0f) {
+        printf("拒绝: duration_s 必须在 0.5~10 秒之间\n");
+        return 1;
+    }
+
+    float kp = 5.0f, kd = 0.5f, tff = 0.0f;
+    if (argc >= 5 && !parse_float_strict(argv[4], &kp)) {
+        printf("参数非法: kp 必须是有限数字\n");
+        return 1;
+    }
+    if (argc >= 6 && !parse_float_strict(argv[5], &kd)) {
+        printf("参数非法: kd 必须是有限数字\n");
+        return 1;
+    }
+    if (argc >= 7 && !parse_float_strict(argv[6], &tff)) {
+        printf("参数非法: t_ff 必须是有限数字\n");
+        return 1;
+    }
+
+    uint32_t duration_ms = (uint32_t)(duration_s * 1000.0f + 0.5f);
+    char msg[192];
+    bool ok = dm_link_run_sine_test(amp, freq, duration_ms, kp, kd, tff,
+                                    msg, sizeof(msg));
+    printf("%s\n", msg);
+    return ok ? 0 : 1;
+}
+
+static int cmd_estop(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    dm_link_disable();
+    printf("estop: 已立即失能并清零目标\n");
+    return 0;
+}
+
 static void register_cmd(const char *name, const char *help, esp_console_cmd_func_t func)
 {
     const esp_console_cmd_t cmd = {
@@ -275,5 +435,9 @@ void console_cmds_register(void)
     register_cmd("clearerr", "发送清错帧", &cmd_clearerr);
     register_cmd("setid", "setid <esc> <mst> 改写ID并保存", &cmd_setid);
     register_cmd("safespin", "安全低速转动测试(0.2rad/s, 3秒, 自动停)", &cmd_safespin);
+    register_cmd("mit", "mit <p> <v> <kp> <kd> <tff> 直接MIT目标", &cmd_mit);
+    register_cmd("gain", "gain <kp> <kd> [tff] 更新当前目标增益", &cmd_gain);
+    register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 安全位置正弦", &cmd_sine);
+    register_cmd("estop", "立即失能急停", &cmd_estop);
     register_cmd("log", "log on|off 开启/关闭200Hz遥测(前缀 TEL,)", &cmd_log);
 }

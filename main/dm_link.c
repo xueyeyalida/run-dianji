@@ -361,10 +361,32 @@ void dm_link_enable(void)
         return;
     }
 
+    // 不再乐观置位：等待反馈帧确认 fb_err==1（最多 500ms）。
+    // 期间保持本机 enabled=false，ctrl_task 只会发零增益帧；若反馈一直不回来，
+    // 说明电机没有真正进入使能/通信有问题，此时必须保持失能。
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    s_motor.enabled = true; // 乐观假设，真实状态以反馈帧 fb_err 为准
+    s_motor.enabled = false;
     xSemaphoreGive(s_motor_mutex);
-    ESP_LOGI(TAG, "已发送使能帧 (FF..FC)");
+
+    bool confirmed = false;
+    dm_motor_t m;
+    for (int i = 0; i < 50; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        dm_link_get_status(&m);
+        if (m.online && m.fb_err == 1) {
+            confirmed = true;
+            break;
+        }
+    }
+
+    if (confirmed) {
+        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+        s_motor.enabled = true;
+        xSemaphoreGive(s_motor_mutex);
+        ESP_LOGI(TAG, "已发送使能帧 (FF..FC)，反馈确认 fb_err=1");
+    } else {
+        ESP_LOGE(TAG, "使能未获反馈确认(fb_err!=1/离线)，保持失能；请检查 CAN/供电/ID");
+    }
 }
 
 void dm_link_disable(void)
@@ -770,5 +792,174 @@ bool dm_link_run_safe_spin_test(float speed_rad_s, uint32_t duration_ms,
              "已清零目标并失能，回到正常待机",
              speed_rad_s, (unsigned)duration_ms);
     ESP_LOGI(TAG, "safespin: %s", msg);
+    return true;
+}
+
+bool dm_link_run_sine_test(float amplitude_rad, float frequency_hz,
+                           uint32_t duration_ms, float kp, float kd,
+                           float t_ff, char *msg, size_t msg_len)
+{
+    dm_motor_t m;
+    dm_link_get_status(&m);
+
+    if (!m.ranges_ok) {
+        snprintf(msg, msg_len,
+                 "拒绝正弦测试: 量程/模式未确认(ranges_ok=false)");
+        return false;
+    }
+    if (!m.online) {
+        snprintf(msg, msg_len, "拒绝正弦测试: 电机当前离线");
+        return false;
+    }
+
+    if (!isfinite(amplitude_rad) || !isfinite(frequency_hz) ||
+        !isfinite(kp) || !isfinite(kd) || !isfinite(t_ff)) {
+        snprintf(msg, msg_len, "拒绝正弦测试: 参数不是有限数");
+        return false;
+    }
+    if (amplitude_rad < 0.0f) amplitude_rad = -amplitude_rad;
+    if (amplitude_rad <= 0.0f || amplitude_rad > SAFE_SINE_MAX_AMP_RAD) {
+        snprintf(msg, msg_len,
+                 "拒绝正弦测试: 幅值必须在 (0, %.2f] rad 之间",
+                 (double)SAFE_SINE_MAX_AMP_RAD);
+        return false;
+    }
+    if (frequency_hz < SAFE_SINE_MIN_FREQ_HZ ||
+        frequency_hz > SAFE_SINE_MAX_FREQ_HZ) {
+        snprintf(msg, msg_len,
+                 "拒绝正弦测试: 频率必须在 %.2f~%.2f Hz 之间",
+                 (double)SAFE_SINE_MIN_FREQ_HZ,
+                 (double)SAFE_SINE_MAX_FREQ_HZ);
+        return false;
+    }
+    if (duration_ms < SAFE_SINE_MIN_DURATION_MS ||
+        duration_ms > SAFE_SINE_MAX_DURATION_MS) {
+        snprintf(msg, msg_len,
+                 "拒绝正弦测试: 时长必须在 %u~%u ms 之间",
+                 (unsigned)SAFE_SINE_MIN_DURATION_MS,
+                 (unsigned)SAFE_SINE_MAX_DURATION_MS);
+        return false;
+    }
+    if (kp < 0.0f || kp > 500.0f) {
+        snprintf(msg, msg_len, "拒绝正弦测试: kp 必须在 0~500 之间");
+        return false;
+    }
+    if (kd < 0.0f || kd > 5.0f) {
+        snprintf(msg, msg_len, "拒绝正弦测试: kd 必须在 0~5 之间");
+        return false;
+    }
+    if (fabsf(t_ff) > m.t_max) {
+        snprintf(msg, msg_len,
+                 "拒绝正弦测试: |t_ff| 不能超过当前 TMAX=%.3f Nm",
+                 (double)m.t_max);
+        return false;
+    }
+
+    const float omega = 2.0f * 3.14159265358979323846f * frequency_hz;
+    const float peak_v = amplitude_rad * omega;
+    if (peak_v > dm_link_get_spin_limit()) {
+        snprintf(msg, msg_len,
+                 "拒绝正弦测试: 峰值速度 %.3f rad/s 超过 spin 限幅 %.3f rad/s；"
+                 "请降低幅值或频率",
+                 (double)peak_v, (double)dm_link_get_spin_limit());
+        return false;
+    }
+    if (fabsf(m.pos) + amplitude_rad > m.p_max) {
+        snprintf(msg, msg_len,
+                 "拒绝正弦测试: 当前中心位置 %.3f 与幅值 %.3f 会超过 PMAX=%.3f；"
+                 "请先回到中间位置或减小幅值",
+                 (double)m.pos, (double)amplitude_rad, (double)m.p_max);
+        return false;
+    }
+
+    if (m.enabled) {
+        ESP_LOGW(TAG, "sine: 电机当前已使能，先自动 disable 复位后再重新 enable");
+        dm_link_disable();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    dm_link_enable();
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    dm_link_get_status(&m);
+    if (!m.enabled) {
+        snprintf(msg, msg_len,
+                 "正弦测试中止: enable 未获得反馈确认，电机仍为失能，未下发任何目标");
+        return false;
+    }
+
+    const float center = m.pos;
+    if (fabsf(center) + amplitude_rad > m.p_max) {
+        dm_link_disable();
+        snprintf(msg, msg_len,
+                 "正弦测试中止: 使能后当前位置 %.3f 与幅值 %.3f 超出 PMAX=%.3f",
+                 (double)center, (double)amplitude_rad, (double)m.p_max);
+        return false;
+    }
+
+    ESP_LOGI(TAG, "sine: 幅值=%.3f rad, 频率=%.3f Hz, 峰值速度=%.3f rad/s, "
+                  "kp=%.3f kd=%.3f, 时长=%u ms, 中心=%.3f rad",
+             (double)amplitude_rad, (double)frequency_hz, (double)peak_v,
+             (double)kp, (double)kd, (unsigned)duration_ms, (double)center);
+
+    const int64_t start_us = esp_timer_get_time();
+    const int64_t end_us = start_us + (int64_t)duration_ms * 1000;
+    const TickType_t step = pdMS_TO_TICKS(5);
+    TickType_t last_wake = xTaskGetTickCount();
+    bool aborted = false;
+    char abort_reason[96] = {0};
+
+    while (esp_timer_get_time() < end_us) {
+        const float t = (float)(esp_timer_get_time() - start_us) * 1e-6f;
+        const float phase = omega * t;
+        const float p_des = center + amplitude_rad * sinf(phase);
+        const float v_des = amplitude_rad * omega * cosf(phase);
+
+        dm_link_set_target(p_des, v_des, kp, kd, t_ff);
+
+        dm_link_get_status(&m);
+        if (!m.online) {
+            snprintf(abort_reason, sizeof(abort_reason), "电机离线");
+            aborted = true;
+            break;
+        }
+        if (!m.enabled) {
+            snprintf(abort_reason, sizeof(abort_reason),
+                     "电机已被强制标记失能(反馈超时或故障触发了安全停止)");
+            aborted = true;
+            break;
+        }
+        if (m.fb_err >= 5) {
+            snprintf(abort_reason, sizeof(abort_reason), "反馈故障码=0x%X", m.fb_err);
+            aborted = true;
+            break;
+        }
+        if (!dm_link_tx_healthy()) {
+            snprintf(abort_reason, sizeof(abort_reason), "控制帧连续发送失败");
+            aborted = true;
+            break;
+        }
+
+        vTaskDelayUntil(&last_wake, step);
+    }
+
+    // 无论正常跑满还是中止，都先清零目标，再发送失能帧。
+    dm_link_set_target(0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    dm_link_disable();
+
+    if (aborted) {
+        snprintf(msg, msg_len,
+                 "正弦测试已中止: %s；已清零目标并失能，回到正常待机",
+                 abort_reason);
+        ESP_LOGE(TAG, "sine: %s", msg);
+        return false;
+    }
+
+    snprintf(msg, msg_len,
+             "正弦测试完成: 幅值=%.3f rad, 频率=%.3f Hz, 时长=%u ms；"
+             "已清零目标并失能，回到正常待机",
+             (double)amplitude_rad, (double)frequency_hz, (unsigned)duration_ms);
+    ESP_LOGI(TAG, "sine: %s", msg);
     return true;
 }

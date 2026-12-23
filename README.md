@@ -12,7 +12,7 @@
   1. 两个模型初版都用 legacy `driver/twai.h`；ESP-IDF 6.1.1 在 ESP32-C5 上**不编入 legacy TWAI 库**（C5 支持 TWAI FD），链接会缺 `twai_*_v2` 符号。因此把 Claude 的 `twai_bus` 层替换为 GPT 用新 `esp_twai`/`esp_twai_onchip` API 写的版本。
   2. 删掉 GPT 层里重复定义的 `twai_message_t`（`esp_twai.h` 已通过 `hal/twai_types.h` 提供该类型，否则编译冲突）。
   3. `main/CMakeLists.txt` 改为依赖 `esp_driver_twai`，不再依赖 legacy 的 `driver` 组件。
-  4. 编译通过：`dm_mit_min.bin` 为 255,920 字节，1MB app 分区剩余 76%；合并镜像 321,456 字节。
+  4. 编译通过：`dm_mit_min.bin` 为 268,256 字节，1MB app 分区剩余 74%；合并镜像 333,792 字节。
 - 原始模型输出保存在 `docs/ai_sources/`（`claude_initial_project.md`、`gpt_compact_project.md`、`gpt_twai_new_api_layer.md` 等），便于对照。
 
 ## 复核与修复（2026-12-22）
@@ -21,7 +21,7 @@ GPT 和 Claude 分别复核了初版，以下是主工程已采用的修复（Cl
 
 - 寄存器读响应校验目标 CANID、`0x33`、RID、来源 MST_ID；读失败或 PMAX/VMAX/TMAX 非有限/非正数时**拒绝使能**，不再静默用默认值；CTRL_MODE=1 写后读回确认。
 - `setid` 写 ESC_ID 后用新 ID 继续写 MST_ID/保存并同步缓存；要求电机当前失能且在线；解决只写成功一半的问题。
-- 默认失能；`enable` 前清零目标并校验量程/模式；失能时控制任务强制发零增益帧；500ms 反馈超时在控制任务里独立检查，超时/故障清目标并需重新手动使能。
+- 默认失能；`enable` 前清零目标并校验量程/模式；发送使能帧后等待反馈 `fb_err==1` 确认（最多 500ms，未确认保持失能）；失能时控制任务强制发零增益帧；500ms 反馈超时在控制任务里独立检查，超时/故障清目标并需重新手动使能。
 - TWAI bus-off 恢复限流/检查返回值、TX 槽位归还、发送失败限频日志、经典 CAN 8 字节长度限制。
 - CLI 对 `spin/pos` 输入做 `strtof` 完整性/NaN/Inf 校验；`pos` 按 PMAX 限幅并提示无独立限速；资源创建/初始化失败有检查。
 - 复核与修复原文：`docs/ai_sources/review_gpt_2026-12-22.md`、`review_claude_2026-12-22.md`、`fix_claude_2026-12-22.md`、`fix_gpt_2026-12-22.md`。
@@ -133,6 +133,23 @@ dm> disable
 - 还有 `pos <rad>`（kp=5.0）、`zero`（当前角度存零，危险）、`clearerr`、`setid <esc> <mst>`（写 ID 并保存；前提是当前 ID 已能和固件对上）。
 - `setid` 改完后固件里的默认 ID 不会自动变，需要改 `main.c` 重新编译，或后续版本做运行期重绑定。
 
+## 在线调参与正弦测试
+
+先 `enable`，确认 `status` 里 `已使能(反馈确认)=yes`，再下发目标：
+
+```text
+dm> mit 0.2 0 5 0.5 0
+dm> gain 8 0.8 0
+dm> sine 0.1 0.5 3 5 0.5 0
+dm> estop
+```
+
+- `mit <p> <v> <kp> <kd> <t_ff>`：直接下发一组 MIT 目标，用于在线调增益和前馈。`p` 受 PMAX 限制，`v` 截断到 0.5 rad/s，`kp` 范围 0..500，`kd` 范围 0..5，`|t_ff|` 不超过 TMAX。
+- `gain <kp> <kd> [t_ff]`：保留当前 `p_des/v_des`，只改增益/前馈。
+- `sine <amp_rad> <freq_hz> <duration_s> [kp] [kd] [t_ff]`：安全位置正弦测试。以当前位置为中心，自动使能；限制幅值 ≤0.5 rad、频率 0.05~2Hz、峰值速度 ≤0.5 rad/s、时长 0.5~10s，且不超出 PMAX；结束时自动清零并失能，离线/故障/连续发送失败会提前中止。
+- `estop`：立即发送失能帧并清零目标。注意它不会锁存，之后仍可手动 `enable`。
+- `sine` 测试会阻塞控制台任务最多 10 秒；遥测任务和 200Hz 控制任务继续运行。
+
 ## 200Hz 反馈记录与曲线
 
 固件支持把反馈按 200Hz 输出到 USB 串口，默认关闭：
@@ -161,12 +178,17 @@ python telemetry_plot.py --port COM13
 python telemetry_plot.py --csv telemetry_20261223_120000.csv
 ```
 
-阶跃测试做法：打开绘图程序后，在终端依次输入 `status`、`enable`，再输入 `pos 0.5`（或 `spin 0.2`）；`p_des/v_des` 跳变时刻之后的 `pos/vel` 曲线就是阶跃响应。当前固件还没有单独的正弦激励命令，正弦跟踪需要以后再加测试波形命令。
+阶跃测试做法：打开绘图程序后，在终端依次输入 `status`、`enable`、`mit 0.5 0 5 0.5 0`；`p_des/v_des` 跳变时刻之后的 `pos/vel` 曲线就是阶跃响应。
+
+正弦测试做法：保持绘图程序运行，在终端输入例如 `sine 0.1 0.5 3 5 0.5 0`。程序会自动使能、执行位置正弦、结束清零并失能；`p_des/pos` 和 `v_des/vel` 会同时出现在图上。
+
+注意：`enable` 现在会等待电机反馈 `fb_err=1` 确认，所以从输入命令到电机使能会有最多约 0.5 秒延迟；没有确认就会保持失能。
 
 ## 安全与已知限制
 
-- 上电默认失能，必须 `enable` 后才可能转；`spin` 限幅 0.5 rad/s。
+- 上电默认失能，必须 `enable` 后才可能转；`enable` 需要反馈 `fb_err=1` 确认；`spin` 限幅 0.5 rad/s。
 - **首次测试请空载、固定好电机/联轴器**，尤其 J4340P/J6248P 额定扭矩大；不要直接装在未完成的机构上试。
-- 本版本没有急停输入、没有多电机、没有示教/回放、没有轨迹 Flash、没有 CAN2、没有无线。
+- 本版本没有物理急停输入（只有 `estop/disable` 软件命令）、没有多电机、没有示教/回放、没有轨迹 Flash、没有 CAN2、没有无线。
+- 还没配置电机驱动器内部的 `TIMEOUT` 寄存器；目前断线保护依赖主控 200Hz 控制帧和 500ms 反馈看门狗。
 - 板子状态：原理图/BOM 上 U9 写的是 ESP32-C5-WROOM-1，不是 -1U；Flash/PSRAM 大小未知，按 4MB 保守配置。后续接 1U 模组/外置天线需核对射频路径。
 - 本工程只做过编译验证；**没有实机验证**。第一次上电请先看 `status` 是否在线、反馈 ERR 是否正常，再 `enable` + 小速度 `spin`。
