@@ -228,8 +228,12 @@ class SerialReader(threading.Thread):
 
 class LivePlot:
     def __init__(self, title):
-        self.fig, self.axes = plt.subplots(5, 1, sharex=True, figsize=(10, 11))
-        self.fig.suptitle(title)
+        self.fig, self.axes = plt.subplots(5, 1, sharex=True, figsize=(10, 8.0))
+        try:
+            self.fig.canvas.manager.set_window_title("T-0008 达妙电机曲线")
+        except Exception:
+            pass
+        self.fig.suptitle(title, fontsize=10, y=0.995)
         (self.ax_pos, self.ax_vel, self.ax_tor,
          self.ax_temp, self.ax_err) = self.axes
 
@@ -242,29 +246,51 @@ class LivePlot:
         self.fb_err = deque(maxlen=MAX_POINTS)
         self.p_des = deque(maxlen=MAX_POINTS)
         self.v_des = deque(maxlen=MAX_POINTS)
+        self.online = deque(maxlen=MAX_POINTS)
+        self.enabled = deque(maxlen=MAX_POINTS)
+        self.kp = deque(maxlen=MAX_POINTS)
+        self.kd = deque(maxlen=MAX_POINTS)
+        self.t_ff = deque(maxlen=MAX_POINTS)
 
-        (self.l_pos,) = self.ax_pos.plot([], [], label="pos (rad)")
-        (self.l_pdes,) = self.ax_pos.plot([], [], "--", label="p_des")
-        (self.l_vel,) = self.ax_vel.plot([], [], label="vel (rad/s)")
-        (self.l_vdes,) = self.ax_vel.plot([], [], "--", label="v_des")
-        (self.l_tor,) = self.ax_tor.plot([], [], label="torque (N*m)")
-        (self.l_tmos,) = self.ax_temp.plot([], [], label="t_mos (C)")
-        (self.l_trotor,) = self.ax_temp.plot([], [], label="t_rotor (C)")
-        (self.l_err,) = self.ax_err.plot([], [], label="fb_err", drawstyle="steps-post")
+        (self.l_pos,) = self.ax_pos.plot([], [], label="pos (rad)", linewidth=1.5)
+        (self.l_pdes,) = self.ax_pos.plot([], [], "--", label="p_des", linewidth=1.2)
+        (self.l_vel,) = self.ax_vel.plot([], [], label="vel (rad/s)", linewidth=1.5)
+        (self.l_vdes,) = self.ax_vel.plot([], [], "--", label="v_des", linewidth=1.2)
+        (self.l_tor,) = self.ax_tor.plot([], [], label="torque (N*m)", linewidth=1.5)
+        (self.l_tmos,) = self.ax_temp.plot([], [], label="t_mos (C)", linewidth=1.5)
+        (self.l_trotor,) = self.ax_temp.plot([], [], label="t_rotor (C)", linewidth=1.5)
+        (self.l_err,) = self.ax_err.plot([], [], label="fb_err", drawstyle="steps-post", linewidth=1.5)
 
-        self.ax_pos.set_ylabel("位置")
-        self.ax_vel.set_ylabel("速度")
-        self.ax_tor.set_ylabel("力矩")
-        self.ax_temp.set_ylabel("温度(C)")
+        self.ax_pos.set_ylabel("位置 (rad)")
+        self.ax_vel.set_ylabel("速度 (rad/s)")
+        self.ax_tor.set_ylabel("力矩 (N·m)")
+        self.ax_temp.set_ylabel("温度 (°C)")
         self.ax_err.set_ylabel("错误码")
         self.ax_err.set_xlabel("time (s)")
 
+        # 每个子图左上角放当前数值，方便不靠刻度猜数值。
+        def _val_text(ax):
+            return ax.text(0.01, 0.95, "", transform=ax.transAxes, fontsize=8,
+                           va="top", ha="left",
+                           bbox=dict(boxstyle="round", facecolor="white",
+                                     alpha=0.8, edgecolor="none", pad=1.5))
+        self.txt_pos = _val_text(self.ax_pos)
+        self.txt_vel = _val_text(self.ax_vel)
+        self.txt_tor = _val_text(self.ax_tor)
+        self.txt_temp = _val_text(self.ax_temp)
+        self.txt_err = _val_text(self.ax_err)
+
+        # 顶部的大号实时数值条：在线/使能/错误/温度 + 位置/速度/力矩。
+        self.status_text = self.fig.text(0.27, 0.945, "", fontsize=9.5,
+                                         va="top", ha="left")
+
         for ax in self.axes:
-            ax.legend(loc="upper right")
-            ax.grid(True)
+            ax.legend(loc="upper right", fontsize=9)
+            ax.grid(True, alpha=0.35)
+            ax.tick_params(labelsize=9)
 
         # 复选框：位置/速度/力矩/温度/错误码/目标值对比，全部默认勾选显示
-        self.fig.subplots_adjust(left=0.25)
+        self.fig.subplots_adjust(left=0.26, right=0.98, top=0.86, bottom=0.08, hspace=0.35)
         check_ax = self.fig.add_axes([0.02, 0.35, 0.18, 0.3])
         self.labels = ["位置 pos", "速度 vel", "力矩 torque",
                         "温度 t_mos/t_rotor", "错误码 fb_err", "目标值对比"]
@@ -300,6 +326,11 @@ class LivePlot:
             self.fb_err.append(d["fb_err"])
             self.p_des.append(d["p_des"])
             self.v_des.append(d["v_des"])
+            self.online.append(d["online"])
+            self.enabled.append(d["enabled"])
+            self.kp.append(d["kp"])
+            self.kd.append(d["kd"])
+            self.t_ff.append(d["t_ff"])
             if d["fb_err"] >= 5:
                 print(f"[警告] 反馈故障码 fb_err={d['fb_err']:.0f} @ t={tsec:.2f}s")
 
@@ -315,6 +346,34 @@ class LivePlot:
         self.l_tmos.set_data(t, list(self.t_mos))
         self.l_trotor.set_data(t, list(self.t_rotor))
         self.l_err.set_data(t, list(self.fb_err))
+
+        pos = self.pos[-1]
+        vel = self.vel[-1]
+        torque = self.torque[-1]
+        tmos = self.t_mos[-1]
+        trotor = self.t_rotor[-1]
+        err = self.fb_err[-1]
+        pdes = self.p_des[-1]
+        vdes = self.v_des[-1]
+        online = self.online[-1]
+        enabled = self.enabled[-1]
+
+        self.txt_pos.set_text(f"pos {pos:+.3f}   p_des {pdes:+.3f} rad")
+        self.txt_vel.set_text(f"vel {vel:+.3f}   v_des {vdes:+.3f} rad/s")
+        self.txt_tor.set_text(f"torque {torque:+.4f} N·m")
+        self.txt_temp.set_text(f"MOS {tmos:.0f} / Rotor {trotor:.0f} °C")
+        self.txt_err.set_text(
+            f"fb_err {err:.0f} | online {'Y' if online else 'N'} | "
+            f"enabled {'Y' if enabled else 'N'}"
+        )
+        self.status_text.set_text(
+            f"在线 {'YES' if online else 'NO'} | 使能 {'YES' if enabled else 'NO'} | "
+            f"fb_err {err:.0f} | 温度 {tmos:.0f}/{trotor:.0f}°C | "
+            f"kp {self.kp[-1]:.2f} kd {self.kd[-1]:.2f} tff {self.t_ff[-1]:.2f}\n"
+            f"位置 {pos:+.4f} (目标 {pdes:+.4f}, 误差 {pdes-pos:+.4f}) | "
+            f"速度 {vel:+.4f} (目标 {vdes:+.4f}) | 力矩 {torque:+.4f} N·m"
+        )
+
         for ax in self.axes:
             ax.relim()
             ax.autoscale_view()
