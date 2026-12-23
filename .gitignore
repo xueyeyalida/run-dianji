@@ -6,3 +6,8 @@ sdkconfig.old
 
 # VS Code
 .vscode/
+
+# Python / PC telemetry tool
+__pycache__/
+*.pyc
+telemetry_*.csv

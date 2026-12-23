@@ -5,6 +5,7 @@ idf_component_register(
         "twai_bus.c"
         "dm_link.c"
         "console_cmds.c"
+        "telemetry.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_driver_twai

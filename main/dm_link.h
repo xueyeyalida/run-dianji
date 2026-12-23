@@ -30,6 +30,12 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
 // 线程安全地拷贝一份当前电机状态
 void dm_link_get_status(dm_motor_t *out);
 
+// 当前 ctrl_task 正在使用的控制目标快照（只读，供遥测/调试使用，不在热路径里调用）。
+typedef struct {
+    float p_des, v_des, kp, kd, t_ff;
+} dm_target_t;
+void dm_link_get_target(dm_target_t *out);
+
 // 0x7FF 寄存器同步读写（阻塞，仅用于初始化/调试，不在 200Hz 热路径里调用）
 bool dm_link_reg_read_raw(uint8_t rid, uint8_t raw_out[4]);
 bool dm_link_reg_write_f32(uint8_t rid, float value);
@@ -75,4 +81,3 @@ bool dm_link_run_safe_spin_test(float speed_rad_s, uint32_t duration_ms,
 // safespin 测试期间用它判断"发送持续失败"并提前中止；正常使用（spin/pos
 // 等）不依赖该函数，仅用于安全测试的看门狗判断。
 bool dm_link_tx_healthy(void);
-

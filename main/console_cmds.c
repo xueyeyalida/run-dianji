@@ -1,8 +1,10 @@
 #include "console_cmds.h"
 #include "dm_link.h"
+#include "telemetry.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include "esp_console.h"
 #include "esp_timer.h"
@@ -19,6 +21,8 @@ static const char *HELP_TEXT =
     "  clearerr             发送清错帧 (FF..FB)\n"
     "  setid <esc> <mst>    写 ESC_ID/MST_ID 并保存，要求电机当前失能且在线\n"
     "  safespin              安全低速转动测试: 0.2 rad/s 运行3秒后自动停止失能\n"
+    "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
+    "                       （阶跃测试：先 log on 再 enable + pos/spin 阶跃输入即可）\n"
     "说明: 未实现 scan（按 ID 扫描总线上的电机），建议用达妙官方上位机配置 ID。\n";
 
 static int cmd_help2(int argc, char **argv)
@@ -70,6 +74,7 @@ static int cmd_status(int argc, char **argv)
     }
     printf("量程: PMAX=%.3f VMAX=%.3f TMAX=%.3f   spin限幅=%.3f rad/s\n",
            m.p_max, m.v_max, m.t_max, dm_link_get_spin_limit());
+    printf("遥测(log): %s\n", telemetry_is_enabled() ? "on (200Hz, 前缀 TEL,)" : "off");
     return 0;
 }
 
@@ -224,6 +229,24 @@ static int cmd_safespin(int argc, char **argv)
     return ok ? 0 : 1;
 }
 
+static int cmd_log(int argc, char **argv)
+{
+    if (argc != 2 || (strcmp(argv[1], "on") != 0 && strcmp(argv[1], "off") != 0)) {
+        printf("用法: log on | log off\n");
+        return 1;
+    }
+
+    bool on = (strcmp(argv[1], "on") == 0);
+    telemetry_set_enabled(on);
+    if (on) {
+        printf("遥测已开启: 200Hz，数据行前缀 \"TEL,\"，表头行前缀 \"TELHDR,\"。\n"
+               "注意: 此命令不会使能电机、不会让电机动；需要自行 enable。\n");
+    } else {
+        printf("遥测已关闭。\n");
+    }
+    return 0;
+}
+
 static void register_cmd(const char *name, const char *help, esp_console_cmd_func_t func)
 {
     const esp_console_cmd_t cmd = {
@@ -252,5 +275,5 @@ void console_cmds_register(void)
     register_cmd("clearerr", "发送清错帧", &cmd_clearerr);
     register_cmd("setid", "setid <esc> <mst> 改写ID并保存", &cmd_setid);
     register_cmd("safespin", "安全低速转动测试(0.2rad/s, 3秒, 自动停)", &cmd_safespin);
+    register_cmd("log", "log on|off 开启/关闭200Hz遥测(前缀 TEL,)", &cmd_log);
 }
-

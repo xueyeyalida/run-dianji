@@ -3,6 +3,7 @@
 #include "esp_console.h"
 #include "dm_link.h"
 #include "console_cmds.h"
+#include "telemetry.h"
 
 // ---- 硬件/协议默认配置 ----
 #define CAN1_TX_GPIO   9
@@ -36,6 +37,10 @@ void app_main(void)
 
     dm_link_set_spin_limit(DEFAULT_SPIN_LIMIT_RAD_S);
     dm_link_start(CTRL_RATE_HZ);
+
+    // 200Hz 反馈遥测任务：默认禁用，不自动开始记录，不影响控制/安全逻辑；
+    // 通过串口 "log on" / "log off" 控制。
+    telemetry_init();
 
 #if AUTO_SPIN_TEST
     {
@@ -73,6 +78,6 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
 
     ESP_LOGW(TAG, "上电默认失能电机。输入 help 查看命令；enable 之后再 spin/pos，"
-                  "或输入 safespin 做一次 0.2rad/s/3秒的安全低速转动测试。");
+                  "或输入 safespin 做一次 0.2rad/s/3秒的安全低速转动测试。"
+                  "输入 log on 可开启200Hz反馈遥测(默认关闭，不影响电机)。");
 }
-

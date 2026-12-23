@@ -12,7 +12,7 @@
   1. 两个模型初版都用 legacy `driver/twai.h`；ESP-IDF 6.1.1 在 ESP32-C5 上**不编入 legacy TWAI 库**（C5 支持 TWAI FD），链接会缺 `twai_*_v2` 符号。因此把 Claude 的 `twai_bus` 层替换为 GPT 用新 `esp_twai`/`esp_twai_onchip` API 写的版本。
   2. 删掉 GPT 层里重复定义的 `twai_message_t`（`esp_twai.h` 已通过 `hal/twai_types.h` 提供该类型，否则编译冲突）。
   3. `main/CMakeLists.txt` 改为依赖 `esp_driver_twai`，不再依赖 legacy 的 `driver` 组件。
-  4. 编译通过：`dm_mit_min.bin` 为 254,400 字节，1MB app 分区剩余 76%；合并镜像 319,936 字节。
+  4. 编译通过：`dm_mit_min.bin` 为 255,920 字节，1MB app 分区剩余 76%；合并镜像 321,456 字节。
 - 原始模型输出保存在 `docs/ai_sources/`（`claude_initial_project.md`、`gpt_compact_project.md`、`gpt_twai_new_api_layer.md` 等），便于对照。
 
 ## 复核与修复（2026-12-22）
@@ -132,6 +132,36 @@ dm> disable
 - `status` 显示 ESC_ID/MST_ID、在线状态、反馈 ERR、位置/速度/力矩/温度，以及读到的 PMAX/VMAX/TMAX。
 - 还有 `pos <rad>`（kp=5.0）、`zero`（当前角度存零，危险）、`clearerr`、`setid <esc> <mst>`（写 ID 并保存；前提是当前 ID 已能和固件对上）。
 - `setid` 改完后固件里的默认 ID 不会自动变，需要改 `main.c` 重新编译，或后续版本做运行期重绑定。
+
+## 200Hz 反馈记录与曲线
+
+固件支持把反馈按 200Hz 输出到 USB 串口，默认关闭：
+
+```text
+dm> log on
+dm> log off
+```
+
+输出行前缀是 `TEL,`（表头是 `TELHDR,`），字段顺序：
+
+```text
+t_us,pos,vel,torque,t_mos,t_rotor,fb_err,online,enabled,p_des,v_des,kp,kd,t_ff
+```
+
+电脑端绘图工具是 `telemetry_plot.py`，依赖 `pyserial` 和 `matplotlib`：
+
+```powershell
+pip install -r requirements.txt
+python telemetry_plot.py --port COM13
+```
+
+它会自动发送 `log on`、边存 CSV 边画五个子图（位置、速度、力矩、温度、错误码）；程序运行期间，直接在启动它的同一个终端里输入固件命令并回车即可（例如 `enable`、`pos 0.5`、`spin 0.2`、`safespin`），无需再开一个终端占同一串口。关闭窗口或 Ctrl+C 会保存 CSV；之后可离线回放：
+
+```powershell
+python telemetry_plot.py --csv telemetry_20261223_120000.csv
+```
+
+阶跃测试做法：打开绘图程序后，在终端依次输入 `status`、`enable`，再输入 `pos 0.5`（或 `spin 0.2`）；`p_des/v_des` 跳变时刻之后的 `pos/vel` 曲线就是阶跃响应。当前固件还没有单独的正弦激励命令，正弦跟踪需要以后再加测试波形命令。
 
 ## 安全与已知限制
 

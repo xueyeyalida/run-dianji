@@ -454,6 +454,19 @@ void dm_link_get_status(dm_motor_t *out)
     xSemaphoreGive(s_motor_mutex);
 }
 
+// 新增：供遥测/调试只读访问当前控制目标快照。与 ctrl_task 共用 s_target_mutex，
+// 不改变 s_target 的生产者/消费者关系，只是多一个只读读者，不影响 200Hz 热路径。
+void dm_link_get_target(dm_target_t *out)
+{
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    out->p_des = s_target.p_des;
+    out->v_des = s_target.v_des;
+    out->kp    = s_target.kp;
+    out->kd    = s_target.kd;
+    out->t_ff  = s_target.t_ff;
+    xSemaphoreGive(s_target_mutex);
+}
+
 bool dm_link_reg_read_raw(uint8_t rid, uint8_t raw_out[4])
 {
     uint8_t frame[8];
