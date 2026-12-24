@@ -969,3 +969,133 @@ bool dm_link_run_sine_test(float amplitude_rad, float frequency_hz,
     ESP_LOGI(TAG, "sine: %s", msg);
     return true;
 }
+
+bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
+                           char *msg, size_t msg_len)
+{
+    dm_motor_t m;
+    dm_link_get_status(&m);
+
+    if (!m.ranges_ok) {
+        snprintf(msg, msg_len, "拒绝多圈测试: 量程/模式未确认(ranges_ok=false)");
+        return false;
+    }
+    if (!m.online) {
+        snprintf(msg, msg_len, "拒绝多圈测试: 电机当前离线");
+        return false;
+    }
+    if (!isfinite(turns) || !isfinite(speed_rad_s)) {
+        snprintf(msg, msg_len, "拒绝多圈测试: 参数不是有限数");
+        return false;
+    }
+    if (turns < SAFE_TURN_MIN_TURNS || turns > SAFE_TURN_MAX_TURNS) {
+        snprintf(msg, msg_len, "拒绝多圈测试: 圈数必须在 %.1f~%.1f 之间",
+                 (double)SAFE_TURN_MIN_TURNS, (double)SAFE_TURN_MAX_TURNS);
+        return false;
+    }
+    if (speed_rad_s < 0.05f || speed_rad_s > dm_link_get_spin_limit()) {
+        snprintf(msg, msg_len,
+                 "拒绝多圈测试: 速度必须在 0.05~%.3f rad/s 之间",
+                 (double)dm_link_get_spin_limit());
+        return false;
+    }
+    if (timeout_ms < 1000u || timeout_ms > SAFE_TURN_MAX_DURATION_MS) {
+        snprintf(msg, msg_len, "拒绝多圈测试: 超时参数超出范围");
+        return false;
+    }
+
+    if (m.enabled) {
+        ESP_LOGW(TAG, "turns: 电机当前已使能，先自动 disable 复位后再重新 enable");
+        dm_link_disable();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    dm_link_enable();
+    vTaskDelay(pdMS_TO_TICKS(20));
+    dm_link_get_status(&m);
+    if (!m.enabled) {
+        snprintf(msg, msg_len,
+                 "多圈测试中止: enable 未获得反馈确认，电机仍为失能");
+        return false;
+    }
+
+    const float target_rad = turns * 2.0f * 3.14159265358979323846f;
+    const float p_span = 2.0f * m.p_max;
+    const int64_t start_us = esp_timer_get_time();
+    const int64_t timeout_us = (int64_t)timeout_ms * 1000;
+    const TickType_t step = pdMS_TO_TICKS(5);
+    TickType_t last_wake = xTaskGetTickCount();
+    float prev_pos = m.pos;
+    float total_rad = 0.0f;
+    bool aborted = false;
+    char abort_reason[96] = {0};
+
+    ESP_LOGI(TAG, "turns: 目标 %.3f 圈(%.3f rad), speed=%.3f rad/s, kd=%.3f",
+             (double)turns, (double)target_rad, (double)speed_rad_s,
+             (double)SAFE_SPIN_KD);
+
+    dm_link_set_target(0.0f, speed_rad_s, 0.0f, SAFE_SPIN_KD, 0.0f);
+
+    while (total_rad < target_rad) {
+        vTaskDelayUntil(&last_wake, step);
+        dm_link_get_status(&m);
+
+        if (!m.online) {
+            snprintf(abort_reason, sizeof(abort_reason), "电机离线");
+            aborted = true;
+            break;
+        }
+        if (!m.enabled) {
+            snprintf(abort_reason, sizeof(abort_reason),
+                     "电机已被强制标记失能(反馈超时或故障触发了安全停止)");
+            aborted = true;
+            break;
+        }
+        if (m.fb_err >= 5) {
+            snprintf(abort_reason, sizeof(abort_reason), "反馈故障码=0x%X", m.fb_err);
+            aborted = true;
+            break;
+        }
+        if (!dm_link_tx_healthy()) {
+            snprintf(abort_reason, sizeof(abort_reason), "控制帧连续发送失败");
+            aborted = true;
+            break;
+        }
+        if (esp_timer_get_time() - start_us > timeout_us) {
+            snprintf(abort_reason, sizeof(abort_reason), "超过最大测试时间");
+            aborted = true;
+            break;
+        }
+
+        // MIT 位置反馈映射范围是 [-PMAX, +PMAX]；多圈转动越过边界时
+        // 可能回绕。用相邻帧差分展开，累计真实转过的角度。
+        float dp = m.pos - prev_pos;
+        if (p_span > 0.0f) {
+            if (dp > m.p_max) dp -= p_span;
+            if (dp < -m.p_max) dp += p_span;
+        }
+        total_rad += dp;
+        prev_pos = m.pos;
+    }
+
+    dm_link_set_target(0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    dm_link_disable();
+
+    if (aborted) {
+        snprintf(msg, msg_len,
+                 "多圈测试已中止: %s；已清零目标并失能，回到正常待机",
+                 abort_reason);
+        ESP_LOGE(TAG, "turns: %s", msg);
+        return false;
+    }
+
+    snprintf(msg, msg_len,
+             "多圈测试完成: 目标 %.2f 圈，累计 %.2f 圈，速度 %.3f rad/s，"
+             "用时 %.2f 秒；已清零目标并失能",
+             (double)turns, (double)(total_rad / (2.0f * 3.14159265358979323846f)),
+             (double)speed_rad_s,
+             (double)((esp_timer_get_time() - start_us) / 1000000.0));
+    ESP_LOGI(TAG, "turns: %s", msg);
+    return true;
+}

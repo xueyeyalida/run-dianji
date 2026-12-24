@@ -12,7 +12,7 @@
   1. 两个模型初版都用 legacy `driver/twai.h`；ESP-IDF 6.1.1 在 ESP32-C5 上**不编入 legacy TWAI 库**（C5 支持 TWAI FD），链接会缺 `twai_*_v2` 符号。因此把 Claude 的 `twai_bus` 层替换为 GPT 用新 `esp_twai`/`esp_twai_onchip` API 写的版本。
   2. 删掉 GPT 层里重复定义的 `twai_message_t`（`esp_twai.h` 已通过 `hal/twai_types.h` 提供该类型，否则编译冲突）。
   3. `main/CMakeLists.txt` 改为依赖 `esp_driver_twai`，不再依赖 legacy 的 `driver` 组件。
-  4. 编译通过：`dm_mit_min.bin` 为 268,272 字节，1MB app 分区剩余 74%；合并镜像 333,808 字节。
+  4. 编译通过：`dm_mit_min.bin` 为 271,776 字节，1MB app 分区剩余 74%；合并镜像 337,312 字节。
 - 原始模型输出保存在 `docs/ai_sources/`（`claude_initial_project.md`、`gpt_compact_project.md`、`gpt_twai_new_api_layer.md` 等），便于对照。
 
 ## 复核与修复（2026-12-22）
@@ -147,6 +147,7 @@ dm> estop
 - `mit <p> <v> <kp> <kd> <t_ff>`：直接下发一组 MIT 目标，用于在线调增益和前馈。`p` 受 PMAX 限制，`v` 截断到 0.5 rad/s，`kp` 范围 0..500，`kd` 范围 0..5，`|t_ff|` 不超过 TMAX。
 - `gain <kp> <kd> [t_ff]`：保留当前 `p_des/v_des`，只改增益/前馈。
 - `sine <amp_rad> <freq_hz> <duration_s> [kp] [kd] [t_ff]`：安全位置正弦测试。以当前位置为中心，自动使能；限制幅值 ≤0.5 rad、频率 0.05~2Hz、峰值速度 ≤0.5 rad/s、时长 0.5~10s，且不超出 PMAX；结束时自动清零并失能，离线/故障/连续发送失败会提前中止。
+- `turns <n> [speed]`：安全多圈速度测试，`kp=0`、`kd=2.0`，默认速度 0.3 rad/s，允许 0.1~5 圈、0.05~0.5 rad/s；自动累计反馈位置（处理 PMAX 回绕），达到目标或超时/离线/故障后清零并失能。该命令会阻塞控制台任务，最长 180 秒。
 - `estop`：立即发送失能帧并清零目标。注意它不会锁存，之后仍可手动 `enable`。
 - `sine` 测试会阻塞控制台任务最多 10 秒；遥测任务和 200Hz 控制任务继续运行。
 
@@ -192,3 +193,4 @@ python telemetry_plot.py --csv telemetry_20261223_120000.csv
 - 还没配置电机驱动器内部的 `TIMEOUT` 寄存器；目前断线保护依赖主控 200Hz 控制帧和 500ms 反馈看门狗。
 - 板子状态：原理图/BOM 上 U9 写的是 ESP32-C5-WROOM-1，不是 -1U；Flash/PSRAM 大小未知，按 4MB 保守配置。后续接 1U 模组/外置天线需核对射频路径。
 - 本工程只做过编译验证；**没有实机验证**。第一次上电请先看 `status` 是否在线、反馈 ERR 是否正常，再 `enable` + 小速度 `spin`。
+

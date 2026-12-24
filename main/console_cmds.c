@@ -25,6 +25,7 @@ static const char *HELP_TEXT =
     "  gain <kp> <kd> [tff]  只改当前目标的增益/前馈，保留p/v\n"
     "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff]\n"
     "                       安全位置正弦测试；自动使能，结束自动清零失能\n"
+    "  turns <n> [speed]    以速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
     "  estop                 立即失能（急停，等同 disable）\n"
     "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
     "                       （阶跃/正弦测试：先 log on，再 enable + mit/sine）\n"
@@ -399,6 +400,49 @@ static int cmd_sine(int argc, char **argv)
     return ok ? 0 : 1;
 }
 
+static int cmd_turns(int argc, char **argv)
+{
+    if (argc < 2 || argc > 3) {
+        printf("用法: turns <圈数> [速度 rad/s]\n");
+        return 1;
+    }
+
+    float turns, speed = SAFE_TURN_DEFAULT_SPEED;
+    if (!parse_float_strict(argv[1], &turns)) {
+        printf("参数非法: 圈数必须是有限数字\n");
+        return 1;
+    }
+    if (argc == 3 && !parse_float_strict(argv[2], &speed)) {
+        printf("参数非法: 速度必须是有限数字\n");
+        return 1;
+    }
+    if (turns < SAFE_TURN_MIN_TURNS || turns > SAFE_TURN_MAX_TURNS) {
+        printf("拒绝: 圈数必须在 %.1f~%.1f 之间\n",
+               (double)SAFE_TURN_MIN_TURNS, (double)SAFE_TURN_MAX_TURNS);
+        return 1;
+    }
+    if (speed < 0.05f || speed > dm_link_get_spin_limit()) {
+        printf("拒绝: 速度必须在 0.05~%.3f rad/s 之间\n",
+               (double)dm_link_get_spin_limit());
+        return 1;
+    }
+
+    float est_s = turns * 6.2831853f / speed;
+    float timeout_s = est_s * 3.0f + 5.0f;
+    if (timeout_s > (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f) {
+        timeout_s = (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f;
+    }
+    uint32_t timeout_ms = (uint32_t)(timeout_s * 1000.0f + 0.5f);
+    printf("准备以 %.3f rad/s 转 %.2f 圈（最小速度增益 kd=%.1f），"
+           "最多等 %.0f 秒；期间出现离线/故障会立即中止。\n",
+           (double)speed, (double)turns, (double)SAFE_SPIN_KD, (double)timeout_s);
+
+    char msg[192];
+    bool ok = dm_link_run_turn_test(turns, speed, timeout_ms, msg, sizeof(msg));
+    printf("%s\n", msg);
+    return ok ? 0 : 1;
+}
+
 static int cmd_estop(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -438,6 +482,7 @@ void console_cmds_register(void)
     register_cmd("mit", "mit <p> <v> <kp> <kd> <tff> 直接MIT目标", &cmd_mit);
     register_cmd("gain", "gain <kp> <kd> [tff] 更新当前目标增益", &cmd_gain);
     register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 安全位置正弦", &cmd_sine);
+    register_cmd("turns", "turns <n> [speed] 安全多圈速度测试", &cmd_turns);
     register_cmd("estop", "立即失能急停", &cmd_estop);
     register_cmd("log", "log on|off 开启/关闭200Hz遥测(前缀 TEL,)", &cmd_log);
 }

@@ -102,6 +102,23 @@ bool dm_link_run_sine_test(float amplitude_rad, float frequency_hz,
                            uint32_t duration_ms, float kp, float kd,
                            float t_ff, char *msg, size_t msg_len);
 
+// ---------------------------------------------------------------------
+// 安全多圈速度测试（"turns"）。
+//
+// 以 kp=0、kd=SAFE_SPIN_KD、v_des=speed_rad_s 连续转动，自动累计反馈位置，
+// 达到 turns 圈（2*pi*turns rad，支持位置反馈跨 PMAX 回绕）后自动清零并失能。
+// 只允许 online && ranges_ok；turns 0.1~5，speed 0.05~spin 限幅。
+// 运行期间离线/失能/故障/发送失败/超时都会立即停止；结束时统一清零并失能。
+// 本函数会阻塞调用它的控制台任务，但不阻塞 200Hz 控制/接收任务。
+// ---------------------------------------------------------------------
+#define SAFE_TURN_MIN_TURNS       0.1f
+#define SAFE_TURN_MAX_TURNS       5.0f
+#define SAFE_TURN_DEFAULT_SPEED   0.3f
+#define SAFE_TURN_MAX_DURATION_MS 180000u
+
+bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
+                           char *msg, size_t msg_len);
+
 // ctrl_task 内 MIT 控制帧的连续发送失败计数是否仍在可接受范围内。
 // safespin 测试期间用它判断"发送持续失败"并提前中止；正常使用（spin/pos
 // 等）不依赖该函数，仅用于安全测试的看门狗判断。
