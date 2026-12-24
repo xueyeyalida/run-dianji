@@ -28,6 +28,7 @@ static SemaphoreHandle_t s_motor_mutex;    // 保护 s_axes[].motor、s_active_a
 static SemaphoreHandle_t s_target_mutex;   // 保护 s_axes[].target
 static SemaphoreHandle_t s_axis_mutex;     // 递归锁：串行化“选轴+多步操作”，防止多步操作中途换轴
 static bool s_ctrl_started = false;        // 由 s_motor_mutex 保护
+static volatile bool s_estop_latched = false; // 全轴急停锁存；只有显式 clear 才解除
 
 static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
 
@@ -352,6 +353,7 @@ static void dm_link_cleanup_partial(void)
     s_axis_count = 0;
     s_active_axis = 0;
     s_ctrl_started = false;
+    s_estop_latched = false;
     s_reg_waiting = false;
     s_reg_grace_active = false;
 }
@@ -590,6 +592,13 @@ void dm_link_enable(void)
     axis_lock();
     uint8_t axis = snapshot_active_axis();
 
+    if (s_estop_latched) {
+        ESP_LOGE(TAG, "轴%u 拒绝使能: 全轴急停仍处于锁存状态，请先执行 estop clear",
+                 (unsigned)axis);
+        axis_unlock();
+        return;
+    }
+
     bool ranges_ok;
     uint32_t esc_id;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
@@ -628,6 +637,10 @@ void dm_link_enable(void)
     bool confirmed = false;
     dm_motor_t m;
     for (int i = 0; i < 50; i++) {
+        if (s_estop_latched) {
+            ESP_LOGE(TAG, "轴%u 使能确认被急停打断", (unsigned)axis);
+            break;
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
         dm_link_get_status_axis(axis, &m);
         if (m.online && m.fb_err == 1) {
@@ -638,11 +651,19 @@ void dm_link_enable(void)
 
     if (confirmed) {
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        s_axes[axis].motor.enabled = true;
+        if (s_estop_latched) {
+            confirmed = false;
+            s_axes[axis].motor.enabled = false;
+        } else {
+            s_axes[axis].motor.enabled = true;
+        }
         xSemaphoreGive(s_motor_mutex);
-        ESP_LOGI(TAG, "轴%u 已发送使能帧 (FF..FC)，反馈确认 fb_err=1", (unsigned)axis);
-    } else {
-        ESP_LOGE(TAG, "轴%u 使能未获反馈确认(fb_err!=1/离线)，保持失能；请检查 CAN/供电/ID",
+        if (confirmed) {
+            ESP_LOGI(TAG, "轴%u 已发送使能帧 (FF..FC)，反馈确认 fb_err=1", (unsigned)axis);
+        }
+    }
+    if (!confirmed) {
+        ESP_LOGE(TAG, "轴%u 使能未获反馈确认(fb_err!=1/离线或急停锁存)，保持失能；请检查 CAN/供电/ID",
                  (unsigned)axis);
     }
     axis_unlock();
@@ -677,6 +698,63 @@ void dm_link_disable(void)
         ESP_LOGI(TAG, "轴%u 已发送失能帧 (FF..FD)，控制目标已清零", (unsigned)axis);
     }
     axis_unlock();
+}
+
+void dm_link_estop_all(void)
+{
+    s_estop_latched = true;
+    if (!link_ready()) {
+        ESP_LOGW(TAG, "全轴急停已锁存（dm_link 尚未初始化）");
+        return;
+    }
+
+    axis_lock();
+    uint8_t frame[8];
+    dm_motor_build_disable(frame);
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        uint32_t esc_id;
+        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+        s_axes[axis].motor.enabled = false;
+        esc_id = s_axes[axis].motor.esc_id;
+        xSemaphoreGive(s_motor_mutex);
+
+        xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+        memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+        xSemaphoreGive(s_target_mutex);
+
+        esp_err_t err = twai_bus_send(esc_id, frame, 8, 20);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "轴%u 急停失能帧发送失败: %s", (unsigned)axis, esp_err_to_name(err));
+        }
+    }
+    axis_unlock();
+    ESP_LOGW(TAG, "estop: 全轴急停已锁存，所有轴目标清零并保持失能；输入 estop clear 才能解除");
+}
+
+bool dm_link_clear_estop(void)
+{
+    if (!link_ready()) {
+        return false;
+    }
+    axis_lock();
+    bool any_enabled = false;
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+        if (s_axes[axis].motor.enabled) {
+            any_enabled = true;
+        }
+        xSemaphoreGive(s_motor_mutex);
+    }
+    if (!any_enabled) {
+        s_estop_latched = false;
+    }
+    axis_unlock();
+    return !any_enabled;
+}
+
+bool dm_link_is_estopped(void)
+{
+    return s_estop_latched;
 }
 
 void dm_link_zero_position(void)

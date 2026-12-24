@@ -49,6 +49,12 @@ void dm_link_start(uint32_t ctrl_rate_hz);
 // 发送后会等待反馈 fb_err==1（最多约 500ms），未确认则保持失能。
 void dm_link_enable(void);
 void dm_link_disable(void);     // 同时把控制目标清零
+
+// 全轴急停：锁存急停状态，把所有已配置轴清零并发送失能帧。
+// 锁存期间 enable 一律拒绝；必须显式 dm_link_clear_estop()。
+void dm_link_estop_all(void);
+bool dm_link_clear_estop(void); // 仅当所有轴都已失能时允许清除锁存
+bool dm_link_is_estopped(void);
 void dm_link_zero_position(void);
 void dm_link_clear_error(void);
 

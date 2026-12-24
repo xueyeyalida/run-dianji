@@ -8,6 +8,8 @@
 #include <math.h>
 #include "esp_console.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *HELP_TEXT =
     "可用命令(help 为 console 组件内置命令):\n"
@@ -21,13 +23,14 @@ static const char *HELP_TEXT =
     "  zero                 [危险] 当前位置存零 (FF..FE)\n"
     "  clearerr             发送清错帧 (FF..FB)\n"
     "  setid <esc> <mst>    写 ESC_ID/MST_ID 并保存，要求电机当前失能且在线\n"
-    "  safespin              安全低速转动测试: 0.2 rad/s 运行3秒后自动停止失能\n"
+    "  safespin              异步安全低速转动测试: 0.2 rad/s 运行3秒后自动停止失能\n"
+    "  job                   查看运动测试是否运行及最近一次结果\n"
     "  mit <p> <v> <kp> <kd> <tff>  直接下发MIT目标，用于在线调增益/前馈\n"
     "  gain <kp> <kd> [tff]  只改当前目标的增益/前馈，保留p/v\n"
     "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff]\n"
-    "                       安全位置正弦测试；自动使能，结束自动清零失能\n"
-    "  turns <n> [speed]    以速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
-    "  estop                 立即失能（急停，等同 disable）\n"
+    "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
+    "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
+    "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
     "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
     "                       （阶跃/正弦测试：先 log on，再 enable + mit/sine）\n"
     "说明: 未实现 scan（按 ID 扫描总线上的电机），建议用达妙官方上位机配置 ID。\n";
@@ -58,11 +61,119 @@ static bool parse_float_strict(const char *s, float *out)
     return true;
 }
 
+// ---------------------------------------------------------------------
+// 运动测试作业：safespin/sine/turns 在 worker task 中执行，console 立即返回，
+// 因此测试期间仍可输入 estop；所有轴的失能/急停锁存在 dm_link 中完成。
+// ---------------------------------------------------------------------
+typedef enum {
+    JOB_NONE = 0,
+    JOB_SAFESPIN,
+    JOB_SINE,
+    JOB_TURNS,
+} motion_job_kind_t;
+
+typedef struct {
+    motion_job_kind_t kind;
+    float f1, f2, f3, f4, f5, f6;
+    uint32_t duration_ms;
+    char result[192];
+} motion_job_t;
+
+static motion_job_t s_job;
+static volatile bool s_job_busy = false;
+
+static const char *motion_job_name(motion_job_kind_t kind)
+{
+    switch (kind) {
+    case JOB_SAFESPIN: return "safespin";
+    case JOB_SINE: return "sine";
+    case JOB_TURNS: return "turns";
+    default: return "none";
+    }
+}
+
+static bool motion_reject_if_busy(void)
+{
+    if (s_job_busy) {
+        printf("拒绝: 上一个运动测试仍在运行；输入 estop 可立即停止，输入 job 查看状态\n");
+        return true;
+    }
+    return false;
+}
+
+static void motion_task(void *arg)
+{
+    (void)arg;
+    bool ok = false;
+    switch (s_job.kind) {
+    case JOB_SAFESPIN:
+        ok = dm_link_run_safe_spin_test(s_job.f1, s_job.duration_ms,
+                                        s_job.result, sizeof(s_job.result));
+        break;
+    case JOB_SINE:
+        ok = dm_link_run_sine_test(s_job.f1, s_job.f2, s_job.duration_ms,
+                                   s_job.f3, s_job.f4, s_job.f5,
+                                   s_job.result, sizeof(s_job.result));
+        break;
+    case JOB_TURNS:
+        ok = dm_link_run_turn_test(s_job.f1, s_job.f2, s_job.duration_ms,
+                                   s_job.result, sizeof(s_job.result));
+        break;
+    default:
+        snprintf(s_job.result, sizeof(s_job.result), "未知运动任务");
+        break;
+    }
+    printf("%s%s\n", ok ? "[运动测试完成] " : "[运动测试中止] ", s_job.result);
+    s_job_busy = false;
+    vTaskDelete(NULL);
+}
+
+static bool motion_job_start(motion_job_kind_t kind)
+{
+    if (s_job_busy) {
+        motion_reject_if_busy();
+        return false;
+    }
+    if (dm_link_is_estopped()) {
+        printf("拒绝: 全轴急停处于锁存状态，请先执行 estop clear\n");
+        return false;
+    }
+    s_job.kind = kind;
+    s_job.result[0] = '\0';
+    s_job_busy = true;
+    if (xTaskCreate(motion_task, "motion", 4096, NULL, 5, NULL) != pdPASS) {
+        s_job_busy = false;
+        s_job.kind = JOB_NONE;
+        printf("启动运动任务失败（内存不足）\n");
+        return false;
+    }
+    return true;
+}
+
+static int cmd_job(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    printf("运动任务: %s", s_job_busy ? "运行中" : "空闲");
+    if (s_job_busy) {
+        printf(" (%s)", motion_job_name(s_job.kind));
+    }
+    printf("\n");
+    if (!s_job_busy && s_job.result[0] != '\0') {
+        printf("最近结果: %s\n", s_job.result);
+    }
+    printf("轴急停锁存: %s%s\n", dm_link_is_estopped() ? "ON" : "OFF",
+           dm_link_is_estopped() ? "（输入 estop clear 解除）" : "");
+    return 0;
+}
+
 static int cmd_axis(int argc, char **argv)
 {
     uint8_t count = dm_link_get_axis_count();
     if (count == 0) {
         printf("dm_link 尚未初始化（轴数量=0），请检查初始化日志\n");
+        return 1;
+    }
+    if (motion_reject_if_busy()) {
         return 1;
     }
     if (argc == 1) {
@@ -120,12 +231,18 @@ static int cmd_status(int argc, char **argv)
     printf("量程: PMAX=%.3f VMAX=%.3f TMAX=%.3f   spin限幅=%.3f rad/s\n",
            m.p_max, m.v_max, m.t_max, dm_link_get_spin_limit());
     printf("遥测(log): %s\n", telemetry_is_enabled() ? "on (200Hz, 前缀 TEL,)" : "off");
+    printf("急停锁存: %s\n", dm_link_is_estopped() ? "ON（estop clear 解除）" : "OFF");
+    printf("运动任务: %s%s\n", s_job_busy ? "RUNNING " : "IDLE",
+           s_job_busy ? motion_job_name(s_job.kind) : "");
     return 0;
 }
 
 static int cmd_enable(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     dm_link_enable();
     return 0;
 }
@@ -139,6 +256,9 @@ static int cmd_disable(int argc, char **argv)
 
 static int cmd_spin(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     if (argc != 2) { printf("用法: spin <rad/s>\n"); return 1; }
 
     float v;
@@ -162,6 +282,9 @@ static int cmd_spin(int argc, char **argv)
 static int cmd_stop(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     // 设计选择: stop 不发失能帧，只把速度目标归零并保持小阻尼(kd=0.5)，
     // 这样电机以可控方式减速而不是突然失去所有电气阻尼；如需断电级安全，
     // 请显式执行 disable。
@@ -172,6 +295,9 @@ static int cmd_stop(int argc, char **argv)
 
 static int cmd_pos(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     if (argc != 2) { printf("用法: pos <rad>\n"); return 1; }
 
     float p;
@@ -202,6 +328,9 @@ static int cmd_pos(int argc, char **argv)
 static int cmd_zero(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     dm_link_zero_position();
     return 0;
 }
@@ -209,12 +338,18 @@ static int cmd_zero(int argc, char **argv)
 static int cmd_clearerr(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     dm_link_clear_error();
     return 0;
 }
 
 static int cmd_setid(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     if (argc != 3) {
         printf("用法: setid <esc_id> <mst_id>  (十进制或 0x 前缀十六进制)\n");
         return 1;
@@ -244,6 +379,9 @@ static int cmd_setid(int argc, char **argv)
 static int cmd_safespin(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
 
     dm_motor_t m;
     dm_link_get_status(&m);
@@ -262,16 +400,13 @@ static int cmd_safespin(int argc, char **argv)
                "再重新 enable 后开始测试。\n");
     }
 
-    printf("safespin: 即将以 %.2f rad/s 恒速转动 %u ms（固定安全限速，"
-           "与全局 spin 限幅 %.2f rad/s 无关），结束后自动清零并失能。\n",
-           (double)SAFE_SPIN_MAX_RAD_S, (unsigned)SAFE_SPIN_DURATION_MS,
-           (double)dm_link_get_spin_limit());
+    printf("safespin: 启动异步安全转动测试（%.2f rad/s, %u ms）；"
+           "输入 job 查看结果，输入 estop 可随时急停。\n",
+           (double)SAFE_SPIN_MAX_RAD_S, (unsigned)SAFE_SPIN_DURATION_MS);
 
-    char msg[160];
-    bool ok = dm_link_run_safe_spin_test(SAFE_SPIN_MAX_RAD_S, SAFE_SPIN_DURATION_MS,
-                                          msg, sizeof(msg));
-    printf("%s\n", msg);
-    return ok ? 0 : 1;
+    s_job.f1 = SAFE_SPIN_MAX_RAD_S;
+    s_job.duration_ms = SAFE_SPIN_DURATION_MS;
+    return motion_job_start(JOB_SAFESPIN) ? 0 : 1;
 }
 
 static int cmd_log(int argc, char **argv)
@@ -294,6 +429,9 @@ static int cmd_log(int argc, char **argv)
 
 static int cmd_mit(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     if (argc != 6) {
         printf("用法: mit <p_des> <v_des> <kp> <kd> <t_ff>\n");
         return 1;
@@ -354,6 +492,9 @@ static int cmd_mit(int argc, char **argv)
 
 static int cmd_gain(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     if (argc != 3 && argc != 4) {
         printf("用法: gain <kp> <kd> [t_ff]\n");
         return 1;
@@ -400,6 +541,9 @@ static int cmd_gain(int argc, char **argv)
 
 static int cmd_sine(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     if (argc < 4 || argc > 7) {
         printf("用法: sine <amp_rad> <freq_hz> <duration_s> [kp] [kd] [t_ff]\n");
         return 1;
@@ -432,15 +576,21 @@ static int cmd_sine(int argc, char **argv)
     }
 
     uint32_t duration_ms = (uint32_t)(duration_s * 1000.0f + 0.5f);
-    char msg[192];
-    bool ok = dm_link_run_sine_test(amp, freq, duration_ms, kp, kd, tff,
-                                    msg, sizeof(msg));
-    printf("%s\n", msg);
-    return ok ? 0 : 1;
+    s_job.f1 = amp;
+    s_job.f2 = freq;
+    s_job.duration_ms = duration_ms;
+    s_job.f3 = kp;
+    s_job.f4 = kd;
+    s_job.f5 = tff;
+    printf("sine: 启动异步正弦测试；输入 job 查看结果，输入 estop 可随时急停。\n");
+    return motion_job_start(JOB_SINE) ? 0 : 1;
 }
 
 static int cmd_turns(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
     if (argc < 2 || argc > 3) {
         printf("用法: turns <圈数> [速度 rad/s]\n");
         return 1;
@@ -472,21 +622,34 @@ static int cmd_turns(int argc, char **argv)
         timeout_s = (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f;
     }
     uint32_t timeout_ms = (uint32_t)(timeout_s * 1000.0f + 0.5f);
-    printf("准备以 %.3f rad/s 转 %.2f 圈（最小速度增益 kd=%.1f），"
-           "最多等 %.0f 秒；期间出现离线/故障会立即中止。\n",
-           (double)speed, (double)turns, (double)SAFE_SPIN_KD, (double)timeout_s);
-
-    char msg[192];
-    bool ok = dm_link_run_turn_test(turns, speed, timeout_ms, msg, sizeof(msg));
-    printf("%s\n", msg);
-    return ok ? 0 : 1;
+    s_job.f1 = turns;
+    s_job.f2 = speed;
+    s_job.duration_ms = timeout_ms;
+    printf("turns: 启动异步多圈测试（%.2f 圈, %.3f rad/s, 超时 %.0f 秒）；"
+           "输入 job 查看结果，输入 estop 可随时急停。\n",
+           (double)turns, (double)speed, (double)timeout_s);
+    return motion_job_start(JOB_TURNS) ? 0 : 1;
 }
 
 static int cmd_estop(int argc, char **argv)
 {
-    (void)argc; (void)argv;
-    dm_link_disable();
-    printf("estop: 已立即失能并清零目标\n");
+    if (argc == 2 && strcmp(argv[1], "clear") == 0) {
+        if (motion_reject_if_busy()) {
+            return 1;
+        }
+        if (!dm_link_clear_estop()) {
+            printf("无法清除急停: 仍有轴处于使能状态；请先 disable，等待运动任务结束\n");
+            return 1;
+        }
+        printf("急停锁存已清除，可以重新 enable\n");
+        return 0;
+    }
+    if (argc != 1) {
+        printf("用法: estop | estop clear\n");
+        return 1;
+    }
+    dm_link_estop_all();
+    printf("estop: 全轴急停已锁存，所有轴目标清零并保持失能；输入 estop clear 才能解除\n");
     return 0;
 }
 
@@ -518,11 +681,12 @@ void console_cmds_register(void)
     register_cmd("zero", "[危险] 当前位置存零", &cmd_zero);
     register_cmd("clearerr", "发送清错帧", &cmd_clearerr);
     register_cmd("setid", "setid <esc> <mst> 改写ID并保存", &cmd_setid);
-    register_cmd("safespin", "安全低速转动测试(0.2rad/s, 3秒, 自动停)", &cmd_safespin);
+    register_cmd("job", "查看异步运动测试状态/最近结果", &cmd_job);
+    register_cmd("safespin", "异步安全低速转动测试(0.2rad/s, 3秒, 自动停)", &cmd_safespin);
     register_cmd("mit", "mit <p> <v> <kp> <kd> <tff> 直接MIT目标", &cmd_mit);
     register_cmd("gain", "gain <kp> <kd> [tff] 更新当前目标增益", &cmd_gain);
-    register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 安全位置正弦", &cmd_sine);
-    register_cmd("turns", "turns <n> [speed] 安全多圈速度测试", &cmd_turns);
-    register_cmd("estop", "立即失能急停", &cmd_estop);
+    register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 异步安全位置正弦", &cmd_sine);
+    register_cmd("turns", "turns <n> [speed] 异步安全多圈速度测试", &cmd_turns);
+    register_cmd("estop", "estop [clear] 全轴急停锁存/清除", &cmd_estop);
     register_cmd("log", "log on|off 开启/关闭200Hz遥测(前缀 TEL,)", &cmd_log);
 }
