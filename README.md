@@ -173,11 +173,22 @@ pip install -r requirements.txt
 python telemetry_plot.py --port COM13
 ```
 
-它连接串口后**默认不开启遥测**，适合平时放着不记录；只有在调试时在终端输入 `log on` 才开始按 200Hz 记录，输入 `log off` 或关闭窗口停止。只有真正收到 `TEL` 数据后才会创建 CSV 文件，测试记录会保留在工程目录；窗口顶部实时显示全部数值（在线/使能/错误/温度/kp/kd/t_ff，以及位置、目标、误差、速度、目标速度、力矩），左侧单选按钮切换 位置/速度/力矩/温度/错误码，只放大显示当前选中的那一路曲线。调试时直接在启动它的同一个终端里输入固件命令并回车即可（例如 `enable`、`pos 0.5`、`spin 0.2`、`safespin`），无需再开一个终端占同一串口。关闭窗口或 Ctrl+C 会 `log off` 并保存 CSV；之后可离线回放：
+桌面快捷方式默认启动无终端的 **GUI 模式**（`telemetry_gui_launch.bat` → `telemetry_plot.py --gui --port COM13`）：直接在曲线窗口底部命令框输入固件命令并回车，例如 `log on`、`status`、`turns 2`、`enable`，不需要另开终端。关闭窗口才会退出；命令日志显示在命令框上方。终端模式仍可用：
 
 ```powershell
-python telemetry_plot.py --csv telemetry_20261223_120000.csv
+python telemetry_plot.py --port COM13
 ```
+
+它连接串口后**默认不开启遥测**，适合平时放着不记录；只有在调试时输入 `log on` 才开始按 200Hz 记录，输入 `log off` 或关闭窗口停止。只有真正收到 `TEL` 数据后才会创建 CSV 文件，测试记录会保留在工程目录；窗口顶部实时显示全部数值（在线/使能/错误/温度/kp/kd/t_ff，以及位置、目标、误差、速度、目标速度、力矩），左侧单选按钮切换 位置/速度/力矩/温度/错误码，只放大显示当前选中的那一路曲线。关闭窗口会 `log off` 并保存 CSV；之后可离线回放：
+
+```powershell
+python telemetry_plot.py --csv telemetry_20261224_171445_turns2.csv
+python telemetry_plot.py --history        # 弹窗选择历史 CSV
+```
+
+曲线窗口左侧有 **“历史数据”** 按钮，可不关实时监测直接选择 CSV，另开一个线图窗口查看；历史窗口是独立进程，关闭实时窗口不会影响它。桌面另有“达妙历史曲线”快捷方式（Ctrl+Alt+H），直接选择历史 CSV 打开线图。历史数据最多抽稀显示 20000 个点，避免 33MB 大记录卡死，原始 CSV 不变。
+
+实时曲线窗口增加了异常保护：单帧刷新异常不会退出；如果绘图窗口被意外销毁，会保留串口/遥测线程并自动重开，只有手动关闭窗口才真正退出。GUI 模式没有终端窗口；`--gui` 的命令输入和日志都在曲线窗口内。
 
 阶跃测试做法：打开绘图程序后，在终端依次输入 `log on`、`status`、`enable`、`mit 0.5 0 5 0.5 0`；`p_des/v_des` 跳变时刻之后的 `pos/vel` 曲线就是阶跃响应。
 

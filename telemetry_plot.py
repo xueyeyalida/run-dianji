@@ -9,6 +9,7 @@ T-0008 达妙电机 200Hz 遥测曲线显示工具。
     python telemetry_plot.py --port COM5          # 指定串口
     python telemetry_plot.py --port COM5 --baud 115200 --out my_run.csv
     python telemetry_plot.py --csv telemetry_20261223_120000.csv   # 只回放画图，不连串口
+    python telemetry_plot.py --history          # 弹窗选择历史 CSV 回放
 
 行为:
     - 连接后默认不开启遥测；需要调试时在终端输入 "log on" 才开始 200Hz 记录，
@@ -26,17 +27,23 @@ T-0008 达妙电机 200Hz 遥测曲线显示工具。
     - 顶部实时显示全部数值：在线/使能/fb_err/温度/kp/kd/t_ff，以及位置、目标、
       误差、速度、目标速度和力矩；
     - 左侧单选按钮切换 位置/速度/力矩/温度/错误码，中间只放大显示当前选中的曲线；
+    - 左侧“历史数据”按钮可选择一个测试 CSV，独立打开线图回放窗口；
     - 位置和速度会自动叠加目标值，温度显示 MOS/线圈两条，错误码显示 fb_err；
     - fb_err 非零时终端会打印醒目警告（阈值可按需调整）。
+    - 曲线窗口收到异常刷新不会退出；如果绘图窗口被意外销毁会自动重开，
+      只有用户手动关闭才退出。终端窗口仍用于输入固件命令，请保持打开。
 """
 
 import argparse
 import csv
+import ctypes
 import datetime
 import os
+import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 
 try:
@@ -49,11 +56,24 @@ except ImportError:
 try:
     import matplotlib
     import matplotlib.pyplot as plt
-    from matplotlib.widgets import RadioButtons
+    from matplotlib.widgets import RadioButtons, Button, TextBox
     import matplotlib.animation as animation
 except ImportError:
     print("缺少依赖 matplotlib，请先运行: pip install matplotlib")
     sys.exit(1)
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog
+except ImportError:
+    tk = None
+    filedialog = None
+
+# pythonw 没有控制台，sys.stdout/sys.stderr 可能是 None；避免 print 抛异常。
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # Windows 自带的中文字体；避免窗口标题/坐标轴中文显示成方块和字体缺失警告。
 matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
@@ -64,6 +84,7 @@ FIELDS = ["t_us", "pos", "vel", "torque", "t_mos", "t_rotor",
           "fb_err", "online", "enabled", "p_des", "v_des", "kp", "kd", "t_ff"]
 
 MAX_POINTS = 2000  # 实时窗口里最多保留的点数（约10秒@200Hz），CSV里不受此限制
+MAX_HISTORY_POINTS = 20000  # 历史回放最多显示的点数；CSV 文件本身不受限制
 
 
 def find_serial_port():
@@ -83,6 +104,112 @@ def find_serial_port():
     return None
 
 
+def fit_matplotlib_window(fig, width=1000, height=700):
+    """把 Tk 窗口放进屏幕内，避免底部命令框被屏幕边缘裁掉。
+
+    Windows 高 DPI 下 Tk 自己的 geometry 位置可能和实际物理窗口不一致，
+    因此同时用 Win32 MoveWindow 以物理像素定位。
+    """
+    try:
+        win = fig.canvas.get_tk_widget().winfo_toplevel()
+        sw = int(win.winfo_screenwidth())
+        sh = int(win.winfo_screenheight())
+        w = min(width, max(640, sw - 60))
+        h = min(height, max(480, sh - 100))
+        # 放在左上固定位置；某些高 DPI 环境下 screen metrics 和 Tk 坐标不一致，
+        # 用居中计算反而会把窗口放到屏幕外。
+        x = 40
+        y = 40
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        try:
+            ps_w = int(ctypes.windll.user32.GetSystemMetrics(0))
+            ps_h = int(ctypes.windll.user32.GetSystemMetrics(1))
+            pw = min(width, max(640, ps_w - 80))
+            ph = min(height, max(480, ps_h - 120))
+            px = 40
+            py = 40
+            # Tk 的 winfo_id 可能是客户区子窗口，向上找到真正带标题栏的顶层窗口。
+            hwnd = int(win.winfo_id())
+            user32 = ctypes.windll.user32
+            desktop = user32.GetDesktopWindow()
+            parent = user32.GetParent(hwnd)
+            while parent and parent != desktop:
+                hwnd = parent
+                parent = user32.GetParent(hwnd)
+            user32.MoveWindow(hwnd, px, py, pw, ph, True)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def choose_history_csv(parent=None):
+    """弹出文件选择框，返回选中的历史测试 CSV；取消则返回 None。"""
+    if tk is None or filedialog is None:
+        print("当前 Python 没有 tkinter，无法弹出历史数据选择框。")
+        return None
+    root = None
+    try:
+        if parent is None:
+            root = tk.Tk()
+            root.withdraw()
+            parent = root
+        return filedialog.askopenfilename(
+            parent=parent,
+            title="选择历史测试数据",
+            initialdir=os.path.dirname(os.path.abspath(__file__)),
+            filetypes=[("遥测 CSV", "telemetry_*.csv"),
+                       ("CSV 文件", "*.csv"),
+                       ("所有文件", "*.*")],
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"打不开历史数据选择框: {exc}")
+        return None
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def launch_history_window(csv_path):
+    """用独立进程打开历史回放窗口；即使主监测窗口关闭，历史窗口也保持不变。"""
+    script = os.path.abspath(__file__)
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    exe = pythonw if os.path.exists(pythonw) else sys.executable
+    try:
+        subprocess.Popen([exe, script, "--csv", csv_path],
+                         cwd=os.path.dirname(script),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"历史数据窗口启动失败: {exc}")
+        return False
+
+
+def load_csv_rows(csv_path, max_points=None):
+    """读入历史 CSV；点太多时按等间隔抽稀，保留整体波形。"""
+    rows = []
+    with open(csv_path, "r", encoding="utf-8-sig") as f:
+        r = csv.reader(f)
+        next(r, None)
+        for line in r:
+            if len(line) != len(FIELDS):
+                continue
+            try:
+                rows.append([float(x) for x in line])
+            except ValueError:
+                continue
+    if max_points and len(rows) > max_points:
+        stride = (len(rows) + max_points - 1) // max_points
+        sampled = rows[::stride]
+        if rows and rows[-1] not in sampled:
+            sampled.append(rows[-1])
+        rows = sampled
+    return rows
+
+
 class SerialReader(threading.Thread):
     """后台线程: 连接串口、持续读取并解析 TEL, 行，写入队列和 CSV。
 
@@ -96,6 +223,7 @@ class SerialReader(threading.Thread):
         self.baud = baud
         self.csv_path = csv_path
         self.data_queue = deque()
+        self.log_queue = deque(maxlen=200)
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
         self.stop_flag = threading.Event()
@@ -155,6 +283,8 @@ class SerialReader(threading.Thread):
             return False
         try:
             self._write_raw((text + "\n").encode())
+            with self.lock:
+                self.log_queue.append(f"[命令] 已发送: {text}")
             print(f"[命令] 已发送: {text}")
             return True
         except serial.SerialException as e:
@@ -203,6 +333,8 @@ class SerialReader(threading.Thread):
             pass  # 表头仅供人工核对列顺序，列顺序已在 FIELDS 里固定对应
         else:
             # 固件的普通日志/命令回显，原样打印，不进入曲线数据
+            with self.lock:
+                self.log_queue.append(f"[fw] {line}")
             print(f"[fw] {line}")
 
     def pop_all(self):
@@ -210,6 +342,12 @@ class SerialReader(threading.Thread):
             rows = list(self.data_queue)
             self.data_queue.clear()
         return rows
+
+    def pop_logs(self):
+        with self.lock:
+            logs = list(self.log_queue)
+            self.log_queue.clear()
+        return logs
 
     def stop(self):
         self.stop_flag.set()
@@ -233,28 +371,28 @@ class SerialReader(threading.Thread):
 
 
 class LivePlot:
-    def __init__(self, title):
-        self.fig, self.ax = plt.subplots(figsize=(10, 7.2))
+    def __init__(self, title, max_points=MAX_POINTS):
+        self.fig, self.ax = plt.subplots(figsize=(10, 6.0))
         try:
             self.fig.canvas.manager.set_window_title("T-0008 达妙电机曲线")
         except Exception:
             pass
         self.fig.suptitle(title, fontsize=10, y=0.995)
 
-        self.t = deque(maxlen=MAX_POINTS)
-        self.pos = deque(maxlen=MAX_POINTS)
-        self.vel = deque(maxlen=MAX_POINTS)
-        self.torque = deque(maxlen=MAX_POINTS)
-        self.t_mos = deque(maxlen=MAX_POINTS)
-        self.t_rotor = deque(maxlen=MAX_POINTS)
-        self.fb_err = deque(maxlen=MAX_POINTS)
-        self.p_des = deque(maxlen=MAX_POINTS)
-        self.v_des = deque(maxlen=MAX_POINTS)
-        self.online = deque(maxlen=MAX_POINTS)
-        self.enabled = deque(maxlen=MAX_POINTS)
-        self.kp = deque(maxlen=MAX_POINTS)
-        self.kd = deque(maxlen=MAX_POINTS)
-        self.t_ff = deque(maxlen=MAX_POINTS)
+        self.t = deque(maxlen=max_points)
+        self.pos = deque(maxlen=max_points)
+        self.vel = deque(maxlen=max_points)
+        self.torque = deque(maxlen=max_points)
+        self.t_mos = deque(maxlen=max_points)
+        self.t_rotor = deque(maxlen=max_points)
+        self.fb_err = deque(maxlen=max_points)
+        self.p_des = deque(maxlen=max_points)
+        self.v_des = deque(maxlen=max_points)
+        self.online = deque(maxlen=max_points)
+        self.enabled = deque(maxlen=max_points)
+        self.kp = deque(maxlen=max_points)
+        self.kd = deque(maxlen=max_points)
+        self.t_ff = deque(maxlen=max_points)
 
         # 所有曲线都建在同一张大图上；切换时只显示当前通道。
         (self.l_pos,) = self.ax.plot([], [], label="pos (rad)", linewidth=1.6)
@@ -313,13 +451,28 @@ class LivePlot:
         self.radio = RadioButtons(radio_ax, list(self.channels.keys()))
         self.radio.on_clicked(self._on_select)
 
+        history_ax = self.fig.add_axes([0.03, 0.38, 0.18, 0.065])
+        self.history_btn = Button(history_ax, "历史数据")
+        self.history_btn.on_clicked(self._pick_history)
+
         self._apply_selection()
         self.t0 = None
+        fit_matplotlib_window(self.fig)
 
     def _on_select(self, label):
         self.selected = label
         self._apply_selection()
         self.fig.canvas.draw_idle()
+
+    def _pick_history(self, _event=None):
+        parent = None
+        try:
+            parent = self.fig.canvas.get_tk_widget().winfo_toplevel()
+        except Exception:  # noqa: BLE001
+            parent = None
+        path = choose_history_csv(parent)
+        if path:
+            launch_history_window(path)
 
     def _apply_selection(self):
         ch = self.channels[self.selected]
@@ -458,40 +611,93 @@ def _stdin_cmd_loop(reader):
         reader.send_cmd(line)
 
 
-def run_live(port, baud, csv_path):
+def run_live(port, baud, csv_path, gui_mode=False):
     reader = SerialReader(port, baud, csv_path)
     reader.start()
 
-    print("提示: 默认不开启遥测；调试时在本终端输入 log on 开始，"
-          "结束时输入 log off 或直接关闭窗口（CSV 会保留）。")
-    print("提示: 曲线窗口打开期间，可直接在本终端输入固件命令并回车发送，"
-          "例如 enable / spin 0.2 / pos 0.5 / safespin 等。")
+    if gui_mode:
+        print("提示: GUI 模式；在曲线窗口底部输入固件命令（例如 log on / status / turns 2）并回车。")
+    else:
+        print("提示: 默认不开启遥测；调试时在本终端输入 log on 开始，"
+              "结束时输入 log off 或直接关闭窗口（CSV 会保留）。")
+        print("提示: 曲线窗口打开期间，可直接在本终端输入固件命令并回车发送，"
+              "例如 enable / spin 0.2 / pos 0.5 / safespin 等。")
+        print("提示: 曲线窗口还提供“历史数据”按钮，可直接选择 CSV 用线图回放；"
+              "终端窗口请保持打开，只关闭曲线窗口即可退出。")
 
-    cmd_thread = threading.Thread(target=_stdin_cmd_loop, args=(reader,), daemon=True)
-    cmd_thread.start()
+    if not gui_mode:
+        cmd_thread = threading.Thread(target=_stdin_cmd_loop, args=(reader,), daemon=True)
+        cmd_thread.start()
 
-    plot = LivePlot(f"T-0008 调试监测 (CSV: {csv_path})")
-
-    def update(_frame):
-        if reader.error_msg:
-            plot.fig.suptitle(f"[连接异常] {reader.error_msg}（自动重试中...）")
-        rows = reader.pop_all()
-        if rows:
-            plot.append_rows(rows)
-            plot.redraw()
-        return []
-
-    ani = animation.FuncAnimation(plot.fig, update, interval=100, cache_frame_data=False)
-
-    def on_close(_evt):
-        reader.stop()
-
-    plot.fig.canvas.mpl_connect("close_event", on_close)
-
+    user_closed = False
     try:
-        plt.show()
-    except KeyboardInterrupt:
-        pass
+        while not user_closed:
+            plot = LivePlot(f"T-0008 调试监测 (CSV: {csv_path})")
+
+            if gui_mode:
+                # 给底部命令区和日志区留出空间。
+                plot.status_text.set_text(
+                    "遥测未开启：在下方命令框输入 log on 开始调试监测（关闭窗口时自动保存）")
+                # GUI 模式保留命令框所需的下方空间。
+                plot.fig.set_size_inches(9.5, 4.8, forward=True)
+                plot.fig.subplots_adjust(bottom=0.28)
+                cmd_ax = plot.fig.add_axes([0.31, 0.06, 0.55, 0.05])
+                cmd_box = TextBox(cmd_ax, "命令（回车发送）", initial="")
+                plot.cmd_box = cmd_box
+                plot.log_text = plot.fig.text(
+                    0.31, 0.135, "", fontsize=7.5, va="bottom", ha="left")
+
+                def on_submit(text, reader=reader, box=cmd_box):
+                    if not text.strip():
+                        return
+                    reader.send_cmd(text)
+                    box.set_val("")
+
+                cmd_box.on_submit(on_submit)
+
+            def update(_frame):
+                try:
+                    if reader.error_msg:
+                        plot.fig.suptitle(f"[连接异常] {reader.error_msg}（自动重试中...）")
+                    rows = reader.pop_all()
+                    if rows:
+                        plot.append_rows(rows)
+                        plot.redraw()
+                    if gui_mode:
+                        logs = reader.pop_logs()
+                        if logs and getattr(plot, "log_text", None) is not None:
+                            plot.log_text.set_text("\n".join(logs[-4:]))
+                            plot.fig.canvas.draw_idle()
+                except Exception:  # noqa: BLE001
+                    # 单帧刷新出错不应该让整个监视器退出；打印到终端并继续运行。
+                    print("[监视器] 曲线刷新异常（窗口保持打开）:")
+                    traceback.print_exc()
+                return []
+
+            ani = animation.FuncAnimation(
+                plot.fig, update, interval=100, cache_frame_data=False)
+            # 保存引用，避免 FuncAnimation 被提前回收。
+            plot.ani = ani
+
+            def on_close(_evt):
+                nonlocal user_closed
+                user_closed = True
+                reader.stop()
+
+            plot.fig.canvas.mpl_connect("close_event", on_close)
+
+            try:
+                plt.show(block=True)
+            except KeyboardInterrupt:
+                user_closed = True
+                break
+            if user_closed:
+                break
+            # 正常情况下 plt.show 不会返回；如果窗口被非正常情况下销毁，
+            # 保留串口/遥测线程并自动重开，只有用户关闭窗口才真正退出。
+            print("[提示] 曲线窗口意外关闭，正在自动重开；"
+                  "如需退出请手动关闭窗口。")
+            plt.close(plot.fig)
     finally:
         reader.stop()
         reader.join(timeout=2)
@@ -499,20 +705,12 @@ def run_live(port, baud, csv_path):
 
 
 def run_csv_replay(csv_path):
-    plot = LivePlot(f"T-0008 回放: {csv_path}")
-    rows = []
-    with open(csv_path, "r", encoding="utf-8") as f:
-        r = csv.reader(f)
-        header = next(r, None)
-        for line in r:
-            if len(line) != len(FIELDS):
-                continue
-            try:
-                rows.append([float(x) for x in line])
-            except ValueError:
-                continue
+    plot = LivePlot(f"T-0008 回放: {os.path.basename(csv_path)}",
+                    max_points=MAX_HISTORY_POINTS)
+    rows = load_csv_rows(csv_path, max_points=MAX_HISTORY_POINTS)
     plot.append_rows(rows)
     plot.redraw()
+    print(f"历史回放: {csv_path}，显示 {len(rows)} 个点")
     plt.show()
 
 
@@ -522,7 +720,18 @@ def main():
     ap.add_argument("--baud", type=int, default=115200, help="波特率，默认 115200")
     ap.add_argument("--out", default=None, help="记录保存的 CSV 路径，默认按时间戳命名")
     ap.add_argument("--csv", default=None, help="只回放已有 CSV 文件画图，不连接串口")
+    ap.add_argument("--history", action="store_true",
+                    help="弹出历史 CSV 选择框并回放，不连接串口")
+    ap.add_argument("--gui", action="store_true",
+                    help="无终端 GUI 模式：命令输入和日志显示在曲线窗口内")
     args = ap.parse_args()
+
+    if args.history:
+        csv_path = choose_history_csv(None)
+        if not csv_path:
+            return
+        run_csv_replay(csv_path)
+        return
 
     if args.csv:
         if not os.path.exists(args.csv):
@@ -542,7 +751,7 @@ def main():
     print("提示: 阶跃测试做法 -> 曲线窗口打开期间直接在本终端输入固件命令，"
           "依次执行 log on、enable，然后 pos <目标弧度> (或 spin <目标速度>) 作为阶跃输入；"
           "p_des/v_des 曲线的跳变时刻即阶跃起点，对比 pos/vel 曲线即为阶跃响应。")
-    run_live(port, args.baud, csv_path)
+    run_live(port, args.baud, csv_path, gui_mode=args.gui)
 
 
 if __name__ == "__main__":
