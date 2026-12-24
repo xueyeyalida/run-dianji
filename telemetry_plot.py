@@ -383,10 +383,11 @@ class SerialReader(threading.Thread):
 
 
 class LivePlot:
-    def __init__(self, title, max_points=MAX_POINTS):
+    def __init__(self, title, max_points=MAX_POINTS, window_title=None):
         self.fig, self.ax = plt.subplots(figsize=(10, 6.0))
         try:
-            self.fig.canvas.manager.set_window_title("T-0008 达妙电机曲线")
+            self.fig.canvas.manager.set_window_title(
+                window_title or "T-0008 达妙电机曲线")
         except Exception:
             pass
         self.fig.suptitle(title, fontsize=10, y=0.995)
@@ -415,6 +416,8 @@ class LivePlot:
         (self.l_tmos,) = self.ax.plot([], [], label="t_mos (°C)", linewidth=1.6)
         (self.l_trotor,) = self.ax.plot([], [], label="t_rotor (°C)", linewidth=1.6)
         (self.l_err,) = self.ax.plot([], [], label="fb_err", drawstyle="steps-post", linewidth=1.6)
+        (self.l_kp,) = self.ax.plot([], [], label="kp", linewidth=1.6)
+        (self.l_kd,) = self.ax.plot([], [], label="kd", linewidth=1.6)
 
         self.ax.set_xlabel("time (s)")
         self.ax.grid(True, alpha=0.35)
@@ -453,6 +456,11 @@ class LivePlot:
                 "lines": [(self.l_err, "fb_err")],
                 "data": [self.fb_err],
                 "ylabel": "错误码",
+            },
+            "增益": {
+                "lines": [(self.l_kp, "kp"), (self.l_kd, "kd")],
+                "data": [self.kp, self.kd],
+                "ylabel": "kp / kd",
             },
         }
         self.selected = "位置"
@@ -521,6 +529,10 @@ class LivePlot:
             self.txt_cur.set_text(f"torque {torque:+.4f} N·m")
         elif self.selected == "温度":
             self.txt_cur.set_text(f"MOS {tmos:.0f} / Rotor {trotor:.0f} °C")
+        elif self.selected == "增益":
+            self.txt_cur.set_text(
+                f"kp {self.kp[-1]:.3f}   kd {self.kd[-1]:.3f}   "
+                f"t_ff {self.t_ff[-1]:.3f} N·m")
         else:
             self.txt_cur.set_text(
                 f"fb_err {err:.0f} | online {'Y' if online else 'N'} | "
@@ -580,6 +592,8 @@ class LivePlot:
         self.l_tmos.set_data(t, list(self.t_mos))
         self.l_trotor.set_data(t, list(self.t_rotor))
         self.l_err.set_data(t, list(self.fb_err))
+        self.l_kp.set_data(t, list(self.kp))
+        self.l_kd.set_data(t, list(self.kd))
 
         pos = self.pos[-1]
         vel = self.vel[-1]
@@ -595,7 +609,7 @@ class LivePlot:
         self.status_text.set_text(
             f"在线 {'YES' if online else 'NO'} | 使能 {'YES' if enabled else 'NO'} | "
             f"fb_err {err:.0f} | 温度 {tmos:.0f}/{trotor:.0f}°C | "
-            f"kp {self.kp[-1]:.2f} kd {self.kd[-1]:.2f} tff {self.t_ff[-1]:.2f}\n"
+            f"目标 kp {self.kp[-1]:.2f} kd {self.kd[-1]:.2f} tff {self.t_ff[-1]:.2f}\n"
             f"位置 {pos:+.4f} (目标 {pdes:+.4f}, 误差 {pdes-pos:+.4f}) | "
             f"速度 {vel:+.4f} (目标 {vdes:+.4f}) | 力矩 {torque:+.4f} N·m"
         )
@@ -779,7 +793,8 @@ def run_live(port, baud, csv_path, gui_mode=False):
 
 def run_csv_replay(csv_path):
     plot = LivePlot(f"T-0008 回放: {os.path.basename(csv_path)}",
-                    max_points=MAX_HISTORY_POINTS)
+                    max_points=MAX_HISTORY_POINTS,
+                    window_title=f"T-0008 历史回放 - {os.path.basename(csv_path)}")
     rows = load_csv_rows(csv_path, max_points=MAX_HISTORY_POINTS)
     plot.append_rows(rows)
     plot.redraw()
