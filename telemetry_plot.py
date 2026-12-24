@@ -38,6 +38,7 @@ import argparse
 import csv
 import ctypes
 import datetime
+import math
 import os
 import queue
 import subprocess
@@ -462,18 +463,45 @@ class LivePlot:
                 "data": [self.kp, self.kd],
                 "ylabel": "kp / kd",
             },
+            "表盘": {
+                "lines": [],
+                "data": [],
+                "ylabel": "位置",
+            },
         }
         self.selected = "位置"
 
         self.fig.subplots_adjust(left=0.31, right=0.98, top=0.80, bottom=0.12)
         self.fig.text(0.03, 0.80, "选择曲线", fontsize=10)
-        radio_ax = self.fig.add_axes([0.03, 0.48, 0.18, 0.28])
+        radio_ax = self.fig.add_axes([0.03, 0.45, 0.18, 0.31])
         self.radio = RadioButtons(radio_ax, list(self.channels.keys()))
+        for label in self.radio.labels:
+            label.set_fontsize(8.5)
         self.radio.on_clicked(self._on_select)
 
         history_ax = self.fig.add_axes([0.03, 0.38, 0.18, 0.065])
         self.history_btn = Button(history_ax, "历史数据")
         self.history_btn.on_clicked(self._pick_history)
+
+        # 类钟表位置表盘：12 点方向为 0°，顺时针为正。
+        self.dial_ax = self.fig.add_axes(
+            [0.31, 0.12, 0.52, 0.52], projection="polar", label="position-dial")
+        self.dial_ax.set_visible(False)
+        self.dial_ax.set_theta_zero_location("N")
+        self.dial_ax.set_theta_direction(-1)
+        self.dial_ax.set_ylim(0, 1)
+        self.dial_ax.set_yticks([])
+        self.dial_ax.set_xticks([math.radians(d) for d in range(0, 360, 30)])
+        self.dial_ax.set_xticklabels(
+            ["0°" if d == 0 else "90°" if d == 90 else "180°" if d == 180
+             else "270°" if d == 270 else "" for d in range(0, 360, 30)])
+        self.dial_ax.tick_params(labelsize=8)
+        self.dial_ax.grid(True, alpha=0.35)
+        self.dial_ax.set_facecolor("white")
+        (self.dial_needle,) = self.dial_ax.plot(
+            [], [], color="#e53935", linewidth=2.8, solid_capstyle="round", zorder=4)
+        self.dial_ax.plot([0], [0], "o", color="black", markersize=4, zorder=5)
+        self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）", fontsize=9)
 
         self._apply_selection()
         self.t0 = None
@@ -494,7 +522,40 @@ class LivePlot:
         if path:
             launch_history_window(path)
 
+    def _position_dial(self):
+        """把表盘放在当前主图区域内，保持圆形。"""
+        p = self.ax.get_position()
+        side = min(p.width, p.height)
+        x = p.x0 + (p.width - side) / 2.0
+        y = p.y0 + (p.height - side) / 2.0
+        self.dial_ax.set_position([x, y, side, side])
+
+    def _update_dial(self):
+        if not self.t:
+            self.dial_needle.set_data([], [])
+            self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）\n等待数据...",
+                                   fontsize=9)
+            return
+        deg = math.degrees(self.pos[-1])
+        theta = math.radians(deg % 360.0)
+        # r 从 0 到 0.9，角度为相对 12 点方向顺时针的角度。
+        self.dial_needle.set_data([theta, theta], [0.0, 0.9])
+        self.dial_ax.set_title(
+            "位置表盘（12 点 = 0°，顺时针为正）\n"
+            f"累计 {deg:+.1f}° / {deg / 360.0:+.2f} 圈",
+            fontsize=9)
+
     def _apply_selection(self):
+        if self.selected == "表盘":
+            self.ax.set_visible(False)
+            self.dial_ax.set_visible(True)
+            self._position_dial()
+            self._update_dial()
+            self.fig.canvas.draw_idle()
+            return
+
+        self.ax.set_visible(True)
+        self.dial_ax.set_visible(False)
         ch = self.channels[self.selected]
         chosen = {line for line, _label in ch["lines"]}
         for cfg in self.channels.values():
@@ -508,6 +569,8 @@ class LivePlot:
         self._update_ylim()
 
     def _update_current_text(self):
+        if self.selected == "表盘":
+            return
         if not self.t:
             self.txt_cur.set_text("等待数据...")
             return
@@ -614,6 +677,7 @@ class LivePlot:
             f"速度 {vel:+.4f} (目标 {vdes:+.4f}) | 力矩 {torque:+.4f} N·m"
         )
         self._update_current_text()
+        self._update_dial()
         self._update_ylim()
         self.ax.set_xlim(max(0.0, t[0]), max(t[-1], t[0] + 0.1))
 
