@@ -68,10 +68,11 @@ except ImportError:
 
 try:
     import tkinter as tk
-    from tkinter import filedialog
+    from tkinter import filedialog, messagebox
 except ImportError:
     tk = None
     filedialog = None
+    messagebox = None
 
 # pythonw 没有控制台，sys.stdout/sys.stderr 可能是 None；避免 print 抛异常。
 if sys.stdout is None:
@@ -898,7 +899,19 @@ def main():
 
     port = args.port or find_serial_port()
     if not port:
-        print("未能确定串口，请用 --port 指定，例如: python telemetry_plot.py --port COM5")
+        msg = ("未能确定串口。请连接控制板后重启监测；"
+               "如果仍有多个串口，请在启动脚本里把 PORT 改成设备管理器中的 COM 号，"
+               "或用命令行 --port COMx 指定。")
+        if args.gui and tk is not None and messagebox is not None:
+            try:
+                root = tk.Tk()
+                root.withdraw()
+                messagebox.showerror("串口未选择", msg)
+                root.destroy()
+            except Exception:  # noqa: BLE001
+                print(msg)
+        else:
+            print(msg)
         sys.exit(1)
 
     csv_path = args.out or datetime.datetime.now().strftime("telemetry_%Y%m%d_%H%M%S.csv")
