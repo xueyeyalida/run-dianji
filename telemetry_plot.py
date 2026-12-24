@@ -85,6 +85,95 @@ matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu S
 matplotlib.rcParams["axes.unicode_minus"] = False
 
 
+def _install_chinese_toolbar():
+    """把 Matplotlib 自带工具栏的提示和“保存图像”对话框改成中文。"""
+    global _toolbar_localized
+    if _toolbar_localized or tk is None or filedialog is None or messagebox is None:
+        return
+    try:
+        from matplotlib.backend_bases import NavigationToolbar2
+        from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk
+    except Exception:  # noqa: BLE001
+        return
+
+    # Matplotlib 的工具栏默认提示是英文；图标保持不变，只换掉文字。
+    NavigationToolbar2.toolitems = (
+        ("主页", "恢复初始视图", "home", "home"),
+        ("后退", "返回上一个视图", "back", "back"),
+        ("前进", "前进到下一个视图", "forward", "forward"),
+        (None, None, None, None),
+        ("平移", "左键平移，右键缩放\nx/y 锁定轴，CTRL 锁定纵横比", "move", "pan"),
+        ("缩放", "框选区域缩放\nx/y 锁定轴", "zoom_to_rect", "zoom"),
+        ("布局", "调整子图边距/布局", "subplots", "configure_subplots"),
+        (None, None, None, None),
+        ("保存", "保存图像", "filesave", "save_figure"),
+    )
+
+    name_map = {
+        "Encapsulated Postscript": "EPS 矢量图",
+        "Graphics Interchange Format": "GIF 图片",
+        "Joint Photographic Experts Group": "JPEG 图片",
+        "Portable Document Format": "PDF 文档",
+        "PGF code for LaTeX": "PGF (LaTeX)",
+        "Portable Network Graphics": "PNG 图片",
+        "Postscript": "PS 文件",
+        "Raw RGBA bitmap": "RAW 位图",
+        "Scalable Vector Graphics": "SVG 矢量图",
+        "Tagged Image File Format": "TIFF 图片",
+        "WebP Image Format": "WebP 图片",
+        "AV1 Image File Format": "AVIF 图片",
+    }
+
+    def save_figure_chinese(self, *args):
+        filetypes = self.canvas.get_supported_filetypes_grouped()
+        label_to_ext = {}
+        tk_filetypes = []
+        for name, exts in sorted(filetypes.items()):
+            label = name_map.get(name, name)
+            label_to_ext[label] = exts
+            tk_filetypes.append((label, " ".join(f"*.{ext}" for ext in exts)))
+
+        default_extension = self.canvas.get_default_filetype()
+        default_name = self.canvas.get_supported_filetypes()[default_extension]
+        default_label = name_map.get(default_name, default_name)
+        filetype_variable = tk.StringVar(self.canvas.get_tk_widget(), default_label)
+
+        initialdir = os.path.expanduser(matplotlib.rcParams["savefig.directory"])
+        initialfile = os.path.splitext(os.path.basename(
+            self.canvas.get_default_filename()))[0]
+        fname = filedialog.asksaveasfilename(
+            master=self.canvas.get_tk_widget().master,
+            title="保存图像",
+            filetypes=tk_filetypes,
+            defaultextension="",
+            initialdir=initialdir,
+            initialfile=initialfile,
+            typevariable=filetype_variable,
+        )
+        if fname in ["", ()]:
+            return None
+        if initialdir != "":
+            matplotlib.rcParams["savefig.directory"] = os.path.dirname(str(fname))
+
+        if os.path.splitext(fname)[1][1:] != "":
+            extension = None
+        else:
+            extension = label_to_ext.get(
+                filetype_variable.get(), [default_extension])[0]
+        try:
+            self.canvas.figure.savefig(fname, format=extension)
+            return fname
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("保存图像失败", str(exc))
+
+    NavigationToolbar2Tk.save_figure = save_figure_chinese
+    _toolbar_localized = True
+
+
+_toolbar_localized = False
+_install_chinese_toolbar()
+
+
 FIELDS = ["t_us", "pos", "vel", "torque", "t_mos", "t_rotor",
           "fb_err", "online", "enabled", "p_des", "v_des", "kp", "kd", "t_ff"]
 
