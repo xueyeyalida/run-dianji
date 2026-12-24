@@ -12,22 +12,27 @@
 
 static const char *TAG = "dm_link";
 
-static dm_motor_t s_motor;
-static SemaphoreHandle_t s_motor_mutex;
-
 typedef struct {
     float p_des, v_des, kp, kd, t_ff;
 } ctrl_target_t;
 
-static ctrl_target_t s_target;
-static SemaphoreHandle_t s_target_mutex;
+typedef struct {
+    dm_motor_t motor;
+    ctrl_target_t target;
+} dm_axis_state_t;
+
+static dm_axis_state_t s_axes[DM_LINK_MAX_AXES];
+static uint8_t s_axis_count = 0;
+static uint8_t s_active_axis = 0;
+static SemaphoreHandle_t s_motor_mutex;  // 保护 s_axes[].motor
+static SemaphoreHandle_t s_target_mutex; // 保护 s_axes[].target
 
 static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
 
-// ctrl_task 里 MIT 控制帧连续发送失败计数。用于 safespin 等安全测试判断
-// "发送持续失败"并提前中止；不影响原有限频日志逻辑。
+// ctrl_task 里每个轴的 MIT 控制帧连续发送失败计数。用于 safespin 等安全测试
+// 判断"发送持续失败"并提前中止；不影响原有限频日志逻辑。
 #define TX_FAIL_STREAK_ABORT_THRESHOLD 10 // 200Hz 下约 50ms 连续失败
-static volatile uint32_t s_ctrl_send_fail_streak = 0;
+static volatile uint32_t s_tx_fail_streak[DM_LINK_MAX_AXES];
 
 // ---------------------------------------------------------------------
 // 0x7FF 寄存器事务：用 s_reg_mutex 把"发请求->等应答"整个过程串行化，
@@ -49,6 +54,7 @@ static SemaphoreHandle_t s_reg_sem;
 static volatile bool s_reg_waiting = false;
 static volatile uint32_t s_reg_wait_target = 0;
 static volatile uint8_t s_reg_wait_rid = 0;
+static volatile uint8_t s_reg_wait_axis = 0;
 static uint8_t s_reg_resp[4];
 
 static int64_t s_last_send_fail_log_us = 0;
@@ -57,20 +63,22 @@ static int64_t s_last_send_fail_log_us = 0;
 // 强制安全停止：清零目标 + 标记失能（本机侧）。用于反馈超时/故障码触发，
 // 要求用户显式重新 enable 才能恢复运动，不会在通信恢复后自动继续运动。
 // ---------------------------------------------------------------------
-static void force_safe_stop(const char *reason)
+static void force_safe_stop(uint8_t axis, const char *reason)
 {
+    if (axis >= s_axis_count) return;
     bool was_enabled;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    was_enabled = s_motor.enabled;
-    s_motor.enabled = false;
+    was_enabled = s_axes[axis].motor.enabled;
+    s_axes[axis].motor.enabled = false;
     xSemaphoreGive(s_motor_mutex);
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
-    memset(&s_target, 0, sizeof(s_target));
+    memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     xSemaphoreGive(s_target_mutex);
 
     if (was_enabled) {
-        ESP_LOGE(TAG, "%s，已强制清零目标并标记失能，需重新手动 enable 才能继续运动", reason);
+        ESP_LOGE(TAG, "轴%u: %s，已强制清零目标并标记失能，需重新手动 enable 才能继续运动",
+                 (unsigned)axis, reason);
     }
 }
 
@@ -94,19 +102,24 @@ static void rx_task(void *arg)
             continue;
         }
 
-        uint32_t mst_id_snapshot;
-        uint32_t esc_id_snapshot;
+        // 按 CAN 帧 ID 找对应轴；没有匹配的帧（其它设备）直接忽略。
+        int axis = -1;
+        uint32_t esc_id_snapshot = 0;
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        mst_id_snapshot = s_motor.mst_id;
-        esc_id_snapshot = s_motor.esc_id;
+        for (uint8_t i = 0; i < s_axis_count; i++) {
+            if (msg.identifier == s_axes[i].motor.mst_id) {
+                axis = (int)i;
+                esc_id_snapshot = s_axes[i].motor.esc_id;
+                break;
+            }
+        }
         xSemaphoreGive(s_motor_mutex);
-
-        if (msg.identifier != mst_id_snapshot) {
-            continue; // 其他 ID（总线上其它设备）忽略
+        if (axis < 0) {
+            continue;
         }
 
         bool is_reg_resp = false;
-        if (s_reg_waiting) {
+        if (s_reg_waiting && (uint8_t)axis == s_reg_wait_axis) {
             uint32_t resp_target = (uint32_t)msg.data[0] | ((uint32_t)msg.data[1] << 8);
             if (msg.data[2] == 0x33 &&
                 msg.data[3] == s_reg_wait_rid &&
@@ -122,41 +135,38 @@ static void rx_task(void *arg)
             continue;
         }
 
-        // s_reg_waiting==true 但帧内容不匹配时，仍有可能是寄存器通道上的
-        // 其它杂项回包（例如写操作的确认帧格式与预期不完全一致）。为避免
-        // 把这类帧误当成电机运动反馈解析，这里统一吞掉、不进入下面的反馈
-        // 处理分支；真正的电机反馈在没有寄存器事务进行时不会被影响。
-        if (s_reg_waiting) {
+        // s_reg_waiting==true 但帧内容不匹配时，对“正在做寄存器事务的那个轴”
+        // 仍有可能是写操作的确认帧/回包，统一吞掉，避免误当成运动反馈。
+        // 其它轴的正常反馈继续走下面的路径，避免在 setid/探测期间丢反馈。
+        if (s_reg_waiting && (uint8_t)axis == s_reg_wait_axis) {
             continue;
         }
 
         // 正常反馈帧
         // 反馈帧 CAN 帧ID是 MST_ID，数据 D[0] 低4位是电机/驱动器自身的
-        // ESC_ID（手册："ID 表示控制器的ID"），不是 MST_ID。这里校验的是
-        // D[0] 低4位，所以要跟 ESC_ID 比；之前误比 MST_ID，会在 ESC_ID=1、
-        // MST_ID=0 这种正常配置下每个反馈周期都刷一条警告。
+        // ESC_ID（手册："ID 表示控制器的ID"），不是 MST_ID。
         uint8_t fb_id_nibble = msg.data[0] & 0x0F;
         uint8_t expect_nibble = (uint8_t)(esc_id_snapshot & 0x0F);
         if (fb_id_nibble != expect_nibble) {
-            ESP_LOGW(TAG, "反馈帧数据ID低4位(%u)与ESC_ID低4位(%u)不符，仍按反馈处理",
-                     fb_id_nibble, expect_nibble);
+            ESP_LOGW(TAG, "轴%d: 反馈帧数据ID低4位(%u)与ESC_ID低4位(%u)不符，仍按反馈处理",
+                     axis, fb_id_nibble, expect_nibble);
         }
 
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        dm_motor_unpack_fb(&s_motor, msg.data);
-        bool was_offline = !s_motor.online;
-        s_motor.online = true;
-        s_motor.last_fb_time_us = esp_timer_get_time();
-        uint8_t err_code = s_motor.fb_err;
+        dm_motor_unpack_fb(&s_axes[axis].motor, msg.data);
+        bool was_offline = !s_axes[axis].motor.online;
+        s_axes[axis].motor.online = true;
+        s_axes[axis].motor.last_fb_time_us = esp_timer_get_time();
+        uint8_t err_code = s_axes[axis].motor.fb_err;
         xSemaphoreGive(s_motor_mutex);
 
         if (was_offline) {
-            ESP_LOGI(TAG, "收到电机反馈，标记为在线");
+            ESP_LOGI(TAG, "轴%d: 收到电机反馈，标记为在线", axis);
         }
         if (err_code >= 5) {
             char reason[64];
             snprintf(reason, sizeof(reason), "电机反馈故障码=0x%X", err_code);
-            force_safe_stop(reason);
+            force_safe_stop((uint8_t)axis, reason);
         }
     }
 }
@@ -173,79 +183,111 @@ static void ctrl_task(void *arg)
     TickType_t last_wake = xTaskGetTickCount();
 
     for (;;) {
-        // 反馈超时看门狗
-        bool was_online;
-        int64_t last_fb;
-        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        was_online = s_motor.online;
-        last_fb = s_motor.last_fb_time_us;
-        xSemaphoreGive(s_motor_mutex);
-
-        if (was_online && last_fb != 0 &&
-            (esp_timer_get_time() - last_fb) > 500000) {
+        // 每个轴独立检查反馈超时，并发送自己的 MIT 帧；一个轴离线不阻断其它轴。
+        for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+            bool was_online;
+            int64_t last_fb;
             xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-            s_motor.online = false;
+            was_online = s_axes[axis].motor.online;
+            last_fb = s_axes[axis].motor.last_fb_time_us;
             xSemaphoreGive(s_motor_mutex);
-            force_safe_stop("电机反馈超时(>500ms)");
-        }
 
-        bool enabled;
-        uint32_t esc_id;
-        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        enabled = s_motor.enabled;
-        esc_id = s_motor.esc_id;
-        xSemaphoreGive(s_motor_mutex);
-
-        float p, v, kp, kd, tff;
-        if (enabled) {
-            xSemaphoreTake(s_target_mutex, portMAX_DELAY);
-            p = s_target.p_des; v = s_target.v_des;
-            kp = s_target.kp;   kd = s_target.kd; tff = s_target.t_ff;
-            xSemaphoreGive(s_target_mutex);
-        } else {
-            // 失能时绝不发送非零运动目标：无论目标是否被清干净，这里强制归零。
-            p = v = kp = kd = tff = 0.0f;
-        }
-
-        uint8_t frame[8];
-        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        dm_motor_pack_mit(&s_motor, p, v, kp, kd, tff, frame);
-        xSemaphoreGive(s_motor_mutex);
-
-        esp_err_t err = twai_bus_send(esc_id, frame, 8, 2);
-        if (err != ESP_OK) {
-            s_ctrl_send_fail_streak++;
-            int64_t now = esp_timer_get_time();
-            if (now - s_last_send_fail_log_us > 1000000) {
-                ESP_LOGW(TAG, "控制帧发送失败: %s", esp_err_to_name(err));
-                s_last_send_fail_log_us = now;
+            if (was_online && last_fb != 0 &&
+                (esp_timer_get_time() - last_fb) > 500000) {
+                xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+                s_axes[axis].motor.online = false;
+                xSemaphoreGive(s_motor_mutex);
+                force_safe_stop(axis, "电机反馈超时(>500ms)");
             }
-        } else {
-            s_ctrl_send_fail_streak = 0;
+
+            bool enabled;
+            uint32_t esc_id;
+            xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+            enabled = s_axes[axis].motor.enabled;
+            esc_id = s_axes[axis].motor.esc_id;
+            xSemaphoreGive(s_motor_mutex);
+
+            float p, v, kp, kd, tff;
+            if (enabled) {
+                xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+                p = s_axes[axis].target.p_des; v = s_axes[axis].target.v_des;
+                kp = s_axes[axis].target.kp;   kd = s_axes[axis].target.kd;
+                tff = s_axes[axis].target.t_ff;
+                xSemaphoreGive(s_target_mutex);
+            } else {
+                // 失能时绝不发送非零运动目标：无论目标是否被清干净，这里强制归零。
+                p = v = kp = kd = tff = 0.0f;
+            }
+
+            uint8_t frame[8];
+            xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+            dm_motor_pack_mit(&s_axes[axis].motor, p, v, kp, kd, tff, frame);
+            xSemaphoreGive(s_motor_mutex);
+
+            esp_err_t err = twai_bus_send(esc_id, frame, 8, 2);
+            if (err != ESP_OK) {
+                s_tx_fail_streak[axis]++;
+                int64_t now = esp_timer_get_time();
+                if (now - s_last_send_fail_log_us > 1000000) {
+                    ESP_LOGW(TAG, "轴%u 控制帧发送失败: %s", axis, esp_err_to_name(err));
+                    s_last_send_fail_log_us = now;
+                }
+            } else {
+                s_tx_fail_streak[axis] = 0;
+            }
         }
 
         vTaskDelayUntil(&last_wake, period);
     }
 }
 
-esp_err_t dm_link_init(int tx_gpio, int rx_gpio, uint32_t esc_id, uint32_t mst_id)
+esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
+                            const dm_axis_cfg_t *axes, size_t count)
 {
+    if (!axes || count == 0 || count > DM_LINK_MAX_AXES) {
+        ESP_LOGE(TAG, "轴配置非法: 数量必须在 1..%d 之间", DM_LINK_MAX_AXES);
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (axes[i].esc_id == 0 || axes[i].esc_id > 0x7FE ||
+            axes[i].mst_id > 0x7FE) {
+            ESP_LOGE(TAG, "轴%u ID 非法: ESC=0x%X MST=0x%X",
+                     (unsigned)i, (unsigned)axes[i].esc_id, (unsigned)axes[i].mst_id);
+            return ESP_ERR_INVALID_ARG;
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (axes[i].mst_id == axes[j].mst_id ||
+                axes[i].esc_id == axes[j].esc_id) {
+                ESP_LOGE(TAG, "轴%u 与轴%u ID 重复，无法区分反馈", (unsigned)i, (unsigned)j);
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+    if (s_motor_mutex || s_target_mutex || s_reg_mutex || s_reg_sem) {
+        ESP_LOGE(TAG, "dm_link 已初始化，不能重复初始化");
+        return ESP_ERR_INVALID_STATE;
+    }
+
     esp_err_t err = twai_bus_init(tx_gpio, rx_gpio);
     if (err != ESP_OK) return err;
-
-    dm_motor_init_defaults(&s_motor, esc_id, mst_id);
 
     s_motor_mutex = xSemaphoreCreateMutex();
     s_target_mutex = xSemaphoreCreateMutex();
     s_reg_mutex = xSemaphoreCreateMutex();
     s_reg_sem = xSemaphoreCreateBinary();
-
     if (!s_motor_mutex || !s_target_mutex || !s_reg_mutex || !s_reg_sem) {
         ESP_LOGE(TAG, "创建互斥锁/信号量失败，初始化中止");
         return ESP_ERR_NO_MEM;
     }
 
-    memset(&s_target, 0, sizeof(s_target)); // 上电目标全 0：p=0 v=0 kp=0 kd=0 t_ff=0
+    memset(s_axes, 0, sizeof(s_axes));
+    s_axis_count = (uint8_t)count;
+    s_active_axis = 0;
+    for (uint8_t i = 0; i < s_axis_count; i++) {
+        dm_motor_init_defaults(&s_axes[i].motor, axes[i].esc_id, axes[i].mst_id);
+        memset(&s_axes[i].target, 0, sizeof(s_axes[i].target));
+        s_tx_fail_streak[i] = 0;
+    }
 
     if (xTaskCreate(rx_task, "dm_rx", 4096, NULL, 10, NULL) != pdPASS) {
         ESP_LOGE(TAG, "创建 rx_task 失败，初始化中止");
@@ -253,81 +295,117 @@ esp_err_t dm_link_init(int tx_gpio, int rx_gpio, uint32_t esc_id, uint32_t mst_i
     }
     vTaskDelay(pdMS_TO_TICKS(50)); // 等总线/任务起来
 
-    // 先确保失能，再读寄存器/写模式，更安全
-    dm_link_disable();
-    vTaskDelay(pdMS_TO_TICKS(10));
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        s_active_axis = axis;
 
-    uint8_t raw[4];
-    float val;
-    bool p_ok = false, v_ok = false, t_ok = false;
+        // 先确保失能，再读寄存器/写模式，更安全
+        dm_link_disable();
+        vTaskDelay(pdMS_TO_TICKS(10));
 
-    if (dm_link_reg_read_raw(DM_RID_PMAX, raw)) {
-        memcpy(&val, raw, 4);
-        if (isfinite(val) && val > 0.0f) {
-            s_motor.p_max = val; p_ok = true;
-            ESP_LOGI(TAG, "读取 PMAX = %.4f", val);
+        uint8_t raw[4];
+        float val;
+        bool p_ok = false, v_ok = false, t_ok = false;
+
+        if (dm_link_reg_read_raw(DM_RID_PMAX, raw)) {
+            memcpy(&val, raw, 4);
+            if (isfinite(val) && val > 0.0f) {
+                s_axes[axis].motor.p_max = val; p_ok = true;
+                ESP_LOGI(TAG, "轴%u 读取 PMAX = %.4f", (unsigned)axis, val);
+            } else {
+                ESP_LOGE(TAG, "轴%u PMAX 读数非法(%.4f)", (unsigned)axis, val);
+            }
         } else {
-            ESP_LOGE(TAG, "PMAX 读数非法(%.4f)", val);
+            ESP_LOGE(TAG, "轴%u 读取 PMAX 失败", (unsigned)axis);
         }
-    } else {
-        ESP_LOGE(TAG, "读取 PMAX 失败");
-    }
 
-    if (dm_link_reg_read_raw(DM_RID_VMAX, raw)) {
-        memcpy(&val, raw, 4);
-        if (isfinite(val) && val > 0.0f) {
-            s_motor.v_max = val; v_ok = true;
-            ESP_LOGI(TAG, "读取 VMAX = %.4f", val);
+        if (dm_link_reg_read_raw(DM_RID_VMAX, raw)) {
+            memcpy(&val, raw, 4);
+            if (isfinite(val) && val > 0.0f) {
+                s_axes[axis].motor.v_max = val; v_ok = true;
+                ESP_LOGI(TAG, "轴%u 读取 VMAX = %.4f", (unsigned)axis, val);
+            } else {
+                ESP_LOGE(TAG, "轴%u VMAX 读数非法(%.4f)", (unsigned)axis, val);
+            }
         } else {
-            ESP_LOGE(TAG, "VMAX 读数非法(%.4f)", val);
+            ESP_LOGE(TAG, "轴%u 读取 VMAX 失败", (unsigned)axis);
         }
-    } else {
-        ESP_LOGE(TAG, "读取 VMAX 失败");
-    }
 
-    if (dm_link_reg_read_raw(DM_RID_TMAX, raw)) {
-        memcpy(&val, raw, 4);
-        if (isfinite(val) && val > 0.0f) {
-            s_motor.t_max = val; t_ok = true;
-            ESP_LOGI(TAG, "读取 TMAX = %.4f", val);
+        if (dm_link_reg_read_raw(DM_RID_TMAX, raw)) {
+            memcpy(&val, raw, 4);
+            if (isfinite(val) && val > 0.0f) {
+                s_axes[axis].motor.t_max = val; t_ok = true;
+                ESP_LOGI(TAG, "轴%u 读取 TMAX = %.4f", (unsigned)axis, val);
+            } else {
+                ESP_LOGE(TAG, "轴%u TMAX 读数非法(%.4f)", (unsigned)axis, val);
+            }
         } else {
-            ESP_LOGE(TAG, "TMAX 读数非法(%.4f)", val);
+            ESP_LOGE(TAG, "轴%u 读取 TMAX 失败", (unsigned)axis);
         }
-    } else {
-        ESP_LOGE(TAG, "读取 TMAX 失败");
-    }
 
-    bool ranges_ok = p_ok && v_ok && t_ok;
-    if (!ranges_ok) {
-        ESP_LOGE(TAG, "量程未能从电机确认读取，安全策略：禁止 enable。"
-                      "请检查接线/电源/ID是否正确后重启主控重新探测。");
-    }
-
-    if (!dm_link_reg_write_u32(DM_RID_CTRL_MODE, 1)) {
-        ESP_LOGE(TAG, "写 CTRL_MODE=1(MIT) 失败");
-        ranges_ok = false;
-    } else {
-        uint8_t mode_raw[4];
-        uint32_t mode_val = 0xFFFFFFFF;
-        if (dm_link_reg_read_raw(DM_RID_CTRL_MODE, mode_raw)) {
-            memcpy(&mode_val, mode_raw, 4);
+        bool ranges_ok = p_ok && v_ok && t_ok;
+        if (!ranges_ok) {
+            ESP_LOGE(TAG, "轴%u 量程未能从电机确认读取，安全策略：禁止 enable。"
+                          "请检查接线/电源/ID是否正确后重启主控重新探测。",
+                     (unsigned)axis);
         }
-        if (mode_val == 1) {
-            ESP_LOGI(TAG, "CTRL_MODE 已确认为 1 (MIT)");
-        } else {
-            ESP_LOGE(TAG, "CTRL_MODE 读回值=%u，与期望值1不符，禁止使能", (unsigned)mode_val);
+
+        if (!dm_link_reg_write_u32(DM_RID_CTRL_MODE, 1)) {
+            ESP_LOGE(TAG, "轴%u 写 CTRL_MODE=1(MIT) 失败", (unsigned)axis);
             ranges_ok = false;
+        } else {
+            uint8_t mode_raw[4];
+            uint32_t mode_val = 0xFFFFFFFF;
+            if (dm_link_reg_read_raw(DM_RID_CTRL_MODE, mode_raw)) {
+                memcpy(&mode_val, mode_raw, 4);
+            }
+            if (mode_val == 1) {
+                ESP_LOGI(TAG, "轴%u CTRL_MODE 已确认为 1 (MIT)", (unsigned)axis);
+            } else {
+                ESP_LOGE(TAG, "轴%u CTRL_MODE 读回值=%u，与期望值1不符，禁止使能",
+                         (unsigned)axis, (unsigned)mode_val);
+                ranges_ok = false;
+            }
         }
+
+        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+        s_axes[axis].motor.ranges_ok = ranges_ok;
+        xSemaphoreGive(s_motor_mutex);
+
+        ESP_LOGW(TAG, "轴%u 上电默认失能 (ESC_ID=0x%02X MST_ID=0x%02X) ranges_ok=%s",
+                 (unsigned)axis, (unsigned)axes[axis].esc_id,
+                 (unsigned)axes[axis].mst_id, ranges_ok ? "yes" : "no");
     }
 
-    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    s_motor.ranges_ok = ranges_ok;
-    xSemaphoreGive(s_motor_mutex);
-
-    ESP_LOGW(TAG, "上电默认失能电机 (ESC_ID=0x%02X MST_ID=0x%02X) ranges_ok=%s。"
-                  "请先用 'enable' 命令手动使能，再用 spin/pos 下发目标。",
-             (unsigned)esc_id, (unsigned)mst_id, ranges_ok ? "yes" : "no");
+    s_active_axis = 0;
+    ESP_LOGW(TAG, "多轴框架已初始化，共 %u 个轴；当前命令作用于轴0，可用 axis 命令切换。"
+                  "请先 enable，再用 spin/pos/mit 下发目标。",
+             (unsigned)s_axis_count);
     return ESP_OK;
+}
+
+esp_err_t dm_link_init(int tx_gpio, int rx_gpio, uint32_t esc_id, uint32_t mst_id)
+{
+    dm_axis_cfg_t cfg = { .esc_id = esc_id, .mst_id = mst_id };
+    return dm_link_init_axes(tx_gpio, rx_gpio, &cfg, 1);
+}
+
+uint8_t dm_link_get_axis_count(void)
+{
+    return s_axis_count;
+}
+
+uint8_t dm_link_get_active_axis(void)
+{
+    return s_active_axis;
+}
+
+bool dm_link_select_axis(uint8_t axis)
+{
+    if (axis >= s_axis_count) {
+        return false;
+    }
+    s_active_axis = axis;
+    return true;
 }
 
 void dm_link_start(uint32_t ctrl_rate_hz)
@@ -344,8 +422,8 @@ void dm_link_enable(void)
     bool ranges_ok;
     uint32_t esc_id;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    ranges_ok = s_motor.ranges_ok;
-    esc_id = s_motor.esc_id;
+    ranges_ok = s_axes[s_active_axis].motor.ranges_ok;
+    esc_id = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     if (!ranges_ok) {
@@ -356,7 +434,7 @@ void dm_link_enable(void)
 
     // 使能前清零控制目标，避免残留非零目标
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
-    memset(&s_target, 0, sizeof(s_target));
+    memset(&s_axes[s_active_axis].target, 0, sizeof(s_axes[s_active_axis].target));
     xSemaphoreGive(s_target_mutex);
 
     uint8_t frame[8];
@@ -371,7 +449,7 @@ void dm_link_enable(void)
     // 期间保持本机 enabled=false，ctrl_task 只会发零增益帧；若反馈一直不回来，
     // 说明电机没有真正进入使能/通信有问题，此时必须保持失能。
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    s_motor.enabled = false;
+    s_axes[s_active_axis].motor.enabled = false;
     xSemaphoreGive(s_motor_mutex);
 
     bool confirmed = false;
@@ -387,7 +465,7 @@ void dm_link_enable(void)
 
     if (confirmed) {
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        s_motor.enabled = true;
+        s_axes[s_active_axis].motor.enabled = true;
         xSemaphoreGive(s_motor_mutex);
         ESP_LOGI(TAG, "已发送使能帧 (FF..FC)，反馈确认 fb_err=1");
     } else {
@@ -401,12 +479,12 @@ void dm_link_disable(void)
     // 立刻停止真实运动输出，不等失能帧真正发送成功。
     uint32_t esc_id;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    s_motor.enabled = false;
-    esc_id = s_motor.esc_id;
+    s_axes[s_active_axis].motor.enabled = false;
+    esc_id = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
-    memset(&s_target, 0, sizeof(s_target));
+    memset(&s_axes[s_active_axis].target, 0, sizeof(s_axes[s_active_axis].target));
     xSemaphoreGive(s_target_mutex);
 
     uint8_t frame[8];
@@ -425,7 +503,7 @@ void dm_link_zero_position(void)
     dm_motor_build_zero(frame);
     uint32_t esc_id;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    esc_id = s_motor.esc_id;
+    esc_id = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     esp_err_t err = twai_bus_send(esc_id, frame, 8, 20);
@@ -442,7 +520,7 @@ void dm_link_clear_error(void)
     dm_motor_build_clear_err(frame);
     uint32_t esc_id;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    esc_id = s_motor.esc_id;
+    esc_id = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     esp_err_t err = twai_bus_send(esc_id, frame, 8, 20);
@@ -460,38 +538,47 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
 
     bool enabled;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    enabled = s_motor.enabled;
+    enabled = s_axes[s_active_axis].motor.enabled;
     xSemaphoreGive(s_motor_mutex);
     if (!enabled) {
         ESP_LOGW(TAG, "电机当前未使能，目标已记录但 ctrl_task 不会真正输出，请先 enable");
     }
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
-    s_target.p_des = p_des;
-    s_target.v_des = v_des;
-    s_target.kp = kp;
-    s_target.kd = kd;
-    s_target.t_ff = t_ff;
+    s_axes[s_active_axis].target.p_des = p_des;
+    s_axes[s_active_axis].target.v_des = v_des;
+    s_axes[s_active_axis].target.kp = kp;
+    s_axes[s_active_axis].target.kd = kd;
+    s_axes[s_active_axis].target.t_ff = t_ff;
     xSemaphoreGive(s_target_mutex);
+}
+
+void dm_link_get_status_axis(uint8_t axis, dm_motor_t *out)
+{
+    if (axis >= s_axis_count) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    *out = s_axes[axis].motor;
+    xSemaphoreGive(s_motor_mutex);
 }
 
 void dm_link_get_status(dm_motor_t *out)
 {
-    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    *out = s_motor;
-    xSemaphoreGive(s_motor_mutex);
+    dm_link_get_status_axis(s_active_axis, out);
 }
 
 // 新增：供遥测/调试只读访问当前控制目标快照。与 ctrl_task 共用 s_target_mutex，
-// 不改变 s_target 的生产者/消费者关系，只是多一个只读读者，不影响 200Hz 热路径。
+// 不改变 target 的生产者/消费者关系，只是多一个只读读者，不影响 200Hz 热路径。
 void dm_link_get_target(dm_target_t *out)
 {
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
-    out->p_des = s_target.p_des;
-    out->v_des = s_target.v_des;
-    out->kp    = s_target.kp;
-    out->kd    = s_target.kd;
-    out->t_ff  = s_target.t_ff;
+    out->p_des = s_axes[s_active_axis].target.p_des;
+    out->v_des = s_axes[s_active_axis].target.v_des;
+    out->kp    = s_axes[s_active_axis].target.kp;
+    out->kd    = s_axes[s_active_axis].target.kd;
+    out->t_ff  = s_axes[s_active_axis].target.t_ff;
     xSemaphoreGive(s_target_mutex);
 }
 
@@ -503,13 +590,14 @@ bool dm_link_reg_read_raw(uint8_t rid, uint8_t raw_out[4])
     xSemaphoreTake(s_reg_mutex, portMAX_DELAY);
 
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    esc_id = s_motor.esc_id;
+    esc_id = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     // 清理可能残留的信号量，避免上一次超时事务的信号误触发本次等待
     xSemaphoreTake(s_reg_sem, 0);
 
     s_reg_wait_target = esc_id;
+    s_reg_wait_axis = s_active_axis;
     s_reg_wait_rid = rid;
     s_reg_waiting = true;
 
@@ -548,11 +636,12 @@ bool dm_link_reg_write_f32(uint8_t rid, float value)
 
     xSemaphoreTake(s_reg_mutex, portMAX_DELAY);
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    esc_id = s_motor.esc_id;
+    esc_id = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     xSemaphoreTake(s_reg_sem, 0); // 清理可能残留的信号量
     s_reg_wait_target = esc_id;
+    s_reg_wait_axis = s_active_axis;
     s_reg_wait_rid = rid;
     s_reg_waiting = true;
 
@@ -575,11 +664,12 @@ bool dm_link_reg_write_u32(uint8_t rid, uint32_t value)
 
     xSemaphoreTake(s_reg_mutex, portMAX_DELAY);
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    esc_id = s_motor.esc_id;
+    esc_id = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     xSemaphoreTake(s_reg_sem, 0);
     s_reg_wait_target = esc_id;
+    s_reg_wait_axis = s_active_axis;
     s_reg_wait_rid = rid;
     s_reg_waiting = true;
 
@@ -600,7 +690,7 @@ bool dm_link_reg_save(void)
 
     xSemaphoreTake(s_reg_mutex, portMAX_DELAY);
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    esc_id = s_motor.esc_id;
+    esc_id = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     // 保存命令的回包操作码未经实机确认（可能是 0x33 回显，也可能没有回包），
@@ -609,6 +699,7 @@ bool dm_link_reg_save(void)
     // 真的能按这个 rid 校验到保存确认。
     xSemaphoreTake(s_reg_sem, 0);
     s_reg_wait_target = esc_id;
+    s_reg_wait_axis = s_active_axis;
     s_reg_wait_rid = 0xFF;
     s_reg_waiting = true;
 
@@ -630,9 +721,9 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
     uint32_t old_esc;
 
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    enabled = s_motor.enabled;
-    online = s_motor.online;
-    old_esc = s_motor.esc_id;
+    enabled = s_axes[s_active_axis].motor.enabled;
+    online = s_axes[s_active_axis].motor.online;
+    old_esc = s_axes[s_active_axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     if (enabled) {
@@ -656,7 +747,7 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
     // 写成功后立即同步缓存：后续寄存器帧的目标ID字段(data[0:2])必须用新ID，
     // 否则电机已不认旧ID，写 MST_ID/保存会被电机忽略（这是之前版本的 bug）。
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    s_motor.esc_id = new_esc_id;
+    s_axes[s_active_axis].motor.esc_id = new_esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     if (!dm_link_reg_write_u32(DM_RID_MST_ID, new_mst_id)) {
@@ -668,9 +759,9 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
     }
 
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    s_motor.mst_id = new_mst_id;
-    s_motor.online = false; // 旧反馈作废，强制等待新ID下的反馈重新确认在线
-    s_motor.last_fb_time_us = 0;
+    s_axes[s_active_axis].motor.mst_id = new_mst_id;
+    s_axes[s_active_axis].motor.online = false; // 旧反馈作废，强制等待新ID下的反馈重新确认在线
+    s_axes[s_active_axis].motor.last_fb_time_us = 0;
     xSemaphoreGive(s_motor_mutex);
 
     if (!dm_link_reg_save()) {
@@ -700,7 +791,7 @@ float dm_link_get_spin_limit(void)
 
 bool dm_link_tx_healthy(void)
 {
-    return s_ctrl_send_fail_streak < TX_FAIL_STREAK_ABORT_THRESHOLD;
+    return s_tx_fail_streak[s_active_axis] < TX_FAIL_STREAK_ABORT_THRESHOLD;
 }
 
 bool dm_link_run_safe_spin_test(float speed_rad_s, uint32_t duration_ms,

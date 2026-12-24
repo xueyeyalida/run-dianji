@@ -1,7 +1,13 @@
 #pragma once
 /*
- * dm_link：把 twai_bus（裸总线）+ dm_motor（纯编解码）粘合成一个可用的
- * "单电机 MIT 控制链路"：收发任务、线程安全的状态、同步的寄存器读写。
+ * dm_link：把 twai_bus（裸总线）+ dm_motor（纯编解码）粘合成可用的
+ * MIT 控制链路：多轴配置、收发任务、线程安全的状态、同步的寄存器读写。
+ *
+ * 多轴框架：
+ *  - 目前所有命令 API 作用于“当前轴”（dm_link_select_axis 选择），
+ *    这样旧的单轴命令可以原样使用；
+ *  - ctrl_task 每个控制周期遍历所有已配置轴，rx_task 按 MST_ID 分发反馈；
+ *  - 当前工程默认只配置 1 个轴；多轴是后续装车时扩展的入口。
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -9,9 +15,29 @@
 #include "esp_err.h"
 #include "dm_motor.h"
 
-// 初始化 CAN1 + 探测电机量程 + 尝试切 MIT 模式。上电后电机保持失能状态。
-// 若互斥锁/信号量/任务创建失败，返回非 ESP_OK；调用方不应继续启动控制任务。
+#define DM_LINK_MAX_AXES 8
+
+typedef struct {
+    uint32_t esc_id;   // 驱动器 ESC_ID（1..0x7FE）
+    uint32_t mst_id;   // 反馈/控制帧使用的 MST_ID（0..0x7FE）
+} dm_axis_cfg_t;
+
+// 初始化 CAN1 和多个轴；探测每个轴的量程并切 MIT 模式，全部保持失能。
+// 配置必须非空、数量 1..DM_LINK_MAX_AXES，且 MST_ID 不重复。
+esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
+                            const dm_axis_cfg_t *axes, size_t count);
+
+// 兼容旧接口：初始化一个轴。
 esp_err_t dm_link_init(int tx_gpio, int rx_gpio, uint32_t esc_id, uint32_t mst_id);
+
+// 当前已配置的轴数；0 表示尚未初始化。
+uint8_t dm_link_get_axis_count(void);
+uint8_t dm_link_get_active_axis(void);
+// 选择后续命令操作的轴；轴号越界返回 false，不改变当前轴。
+bool dm_link_select_axis(uint8_t axis);
+
+// 获取指定轴状态/当前轴状态（线程安全）。
+void dm_link_get_status_axis(uint8_t axis, dm_motor_t *out);
 
 // 启动周期控制任务（发送 MIT 帧），单独调用，方便先 init 再决定控制频率。
 void dm_link_start(uint32_t ctrl_rate_hz);

@@ -11,7 +11,8 @@
 
 static const char *HELP_TEXT =
     "可用命令(help 为 console 组件内置命令):\n"
-    "  status               打印电机最近反馈状态\n"
+    "  status               打印当前轴最近反馈状态\n"
+    "  axis [n]             查看/选择当前轴（多轴框架；目前默认1轴）\n"
     "  enable               发送使能帧（量程/模式未确认时会被拒绝）\n"
     "  disable              发送失能帧（同时清零控制目标）\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
@@ -57,6 +58,38 @@ static bool parse_float_strict(const char *s, float *out)
     return true;
 }
 
+static int cmd_axis(int argc, char **argv)
+{
+    uint8_t count = dm_link_get_axis_count();
+    if (argc == 1) {
+        printf("轴数量=%u 当前轴=%u\n", (unsigned)count, (unsigned)dm_link_get_active_axis());
+        for (uint8_t i = 0; i < count; i++) {
+            dm_motor_t m;
+            dm_link_get_status_axis(i, &m);
+            printf("  轴%u: ESC_ID=0x%02X MST_ID=0x%02X online=%s enabled=%s\n",
+                   (unsigned)i, (unsigned)m.esc_id, (unsigned)m.mst_id,
+                   m.online ? "yes" : "no", m.enabled ? "yes" : "no");
+        }
+        return 0;
+    }
+    if (argc != 2) {
+        printf("用法: axis [n]\n");
+        return 1;
+    }
+    char *end = NULL;
+    long v = strtol(argv[1], &end, 0);
+    if (end == argv[1] || *end != '\0' || v < 0 || v > 255) {
+        printf("轴号非法: %s\n", argv[1]);
+        return 1;
+    }
+    if (!dm_link_select_axis((uint8_t)v)) {
+        printf("轴号超出范围: 可选 0..%u\n", (unsigned)(count ? count - 1 : 0));
+        return 1;
+    }
+    printf("当前轴 = %u\n", (unsigned)dm_link_get_active_axis());
+    return 0;
+}
+
 static int cmd_status(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -64,6 +97,8 @@ static int cmd_status(int argc, char **argv)
     dm_link_get_status(&m);
     int64_t now = esp_timer_get_time();
 
+    printf("当前轴=%u/%u\n", (unsigned)dm_link_get_active_axis(),
+           (unsigned)dm_link_get_axis_count());
     printf("ESC_ID=0x%02X MST_ID=0x%02X  online=%s  已使能(反馈确认)=%s  量程/模式已确认=%s\n",
            (unsigned)m.esc_id, (unsigned)m.mst_id,
            m.online ? "yes" : "no", m.enabled ? "yes" : "no",
@@ -469,7 +504,8 @@ void console_cmds_register(void)
     ESP_ERROR_CHECK(esp_console_register_help_command());
 
     register_cmd("cmdlist", "打印中文命令清单", &cmd_help2);
-    register_cmd("status", "打印电机状态", &cmd_status);
+    register_cmd("status", "打印当前轴状态", &cmd_status);
+    register_cmd("axis", "axis [n] 查看/选择当前轴", &cmd_axis);
     register_cmd("enable", "发送使能帧", &cmd_enable);
     register_cmd("disable", "发送失能帧", &cmd_disable);
     register_cmd("spin", "spin <rad/s> 恒速转动", &cmd_spin);

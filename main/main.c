@@ -13,6 +13,12 @@
 #define CTRL_RATE_HZ   200
 #define DEFAULT_SPIN_LIMIT_RAD_S 0.5f
 
+// 当前只配置一个轴，保持“让一台电机动起来”的验证阶段。
+// 后续每装一个机构就在这里加一项；ID 必须唯一，最多 DM_LINK_MAX_AXES 项。
+static const dm_axis_cfg_t s_axis_cfgs[] = {
+    { .esc_id = DEFAULT_ESC_ID, .mst_id = DEFAULT_MST_ID },
+};
+
 // ---- 可选: 上电自动安全转动测试 ----
 // 默认必须为 0，保持"上电默认失能、需手动 enable"的行为不变。
 // 设为 1 时，在控制任务启动、量程/模式探测完成后，若 online && ranges_ok，
@@ -28,10 +34,11 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "T-0008 达妙 MIT 最小驱动 (CAN1=GPIO9/10, 1Mbps)");
 
-    esp_err_t err = dm_link_init(CAN1_TX_GPIO, CAN1_RX_GPIO,
-                                  DEFAULT_ESC_ID, DEFAULT_MST_ID);
+    esp_err_t err = dm_link_init_axes(CAN1_TX_GPIO, CAN1_RX_GPIO,
+                                      s_axis_cfgs,
+                                      sizeof(s_axis_cfgs) / sizeof(s_axis_cfgs[0]));
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "dm_link_init 失败: %s，系统停止", esp_err_to_name(err));
+        ESP_LOGE(TAG, "dm_link_init_axes 失败: %s，系统停止", esp_err_to_name(err));
         return;
     }
 
