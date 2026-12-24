@@ -11,3 +11,7 @@ sdkconfig.old
 __pycache__/
 *.pyc
 telemetry_*.csv
+
+# Tracked snapshot test data (do not ignore these committed snapshots)
+!test_data/
+!test_data/**

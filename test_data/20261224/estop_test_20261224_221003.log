@@ -1,0 +1,13 @@
+
+dm> status
+当前轴=0/1
+ESC_ID=0x01 MST_ID=0x00  online=yes  已使能(反馈确认)=no  量程/模式已确认=yes
+反馈: fb_id=1  fb_err=0 (0=失能 1=使能 其余为故障码)
+pos=-0.0002 rad   vel=-0.0488 rad/s   torque=-0.0073 N*m
+T_MOS=27 C   T_Rotor=25 C
+距最近一次反馈: 0.005 s
+量程: PMAX=12.500 VMAX=200.000 TMAX=10.000   spin限幅=0.500 rad/s
+遥测(log): off
+急停锁存: OFF
+运动任务: IDLE
+dm> 
