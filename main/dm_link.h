@@ -23,7 +23,8 @@ typedef struct {
 } dm_axis_cfg_t;
 
 // 初始化 CAN1 和多个轴；探测每个轴的量程并切 MIT 模式，全部保持失能。
-// 配置必须非空、数量 1..DM_LINK_MAX_AXES，且 MST_ID 不重复。
+// 配置必须非空、数量 1..DM_LINK_MAX_AXES，ESC_ID 与 MST_ID 均不得与其他轴重复。
+// 初始化失败时内部会清理已创建的锁/信号量并反初始化 TWAI，轴数保持 0，可重试。
 esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
                             const dm_axis_cfg_t *axes, size_t count);
 
@@ -40,6 +41,7 @@ bool dm_link_select_axis(uint8_t axis);
 void dm_link_get_status_axis(uint8_t axis, dm_motor_t *out);
 
 // 启动周期控制任务（发送 MIT 帧），单独调用，方便先 init 再决定控制频率。
+// 仅允许启动一次；ctrl_rate_hz 必须在 1..1000 Hz 之间，非法或重复启动会被拒绝。
 void dm_link_start(uint32_t ctrl_rate_hz);
 
 // 特殊命令帧
@@ -70,6 +72,7 @@ bool dm_link_reg_write_u32(uint8_t rid, uint32_t value);
 bool dm_link_reg_save(void); // 仅在失能状态下调用才有意义，见手册
 
 // 修改 ESC_ID/MST_ID 并保存。要求电机当前“失能且在线”，否则直接拒绝。
+// 新 ID 与其它已配置轴的 ESC_ID/MST_ID 冲突时直接拒绝，不写入任何寄存器。
 // 写完 ESC_ID 后会立即同步内部缓存，再用新 ID 寻址写 MST_ID/保存。
 // msg 用于返回成功/失败的详细原因，便于 CLI 打印；返回 true 表示三步全部确认完成。
 bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t msg_len);
@@ -92,7 +95,7 @@ float dm_link_get_spin_limit(void);
 //     的安全停止) / 反馈故障码>=5 / ctrl_task 连续发送失败过多，
 //     任一条件满足立即中止循环；
 //  6. 无论正常跑满还是中途中止，结束时都先清零目标、再发送失能帧；
-//  7. 结果（成功或中止原因）写入 msg，返回 true 表示"全程 3 秒内无任何
+//  7. 结果（成功或中止原因）写入 msg，返回 true 表示"全程 duration_ms 内无任何
 //     异常触发中止"，返回 false 表示被拒绝执行或中途中止。
 //
 // 本函数内部用 vTaskDelay 轮询，会阻塞调用它的任务（console 命令任务，
@@ -145,7 +148,8 @@ bool dm_link_run_sine_test(float amplitude_rad, float frequency_hz,
 bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
                            char *msg, size_t msg_len);
 
-// ctrl_task 内 MIT 控制帧的连续发送失败计数是否仍在可接受范围内。
-// safespin 测试期间用它判断"发送持续失败"并提前中止；正常使用（spin/pos
-// 等）不依赖该函数，仅用于安全测试的看门狗判断。
-bool dm_link_tx_healthy(void);
+// 指定轴的 ctrl_task MIT 控制帧连续发送失败计数是否仍在可接受范围内。
+// safespin/sine/turns 测试期间用它判断"发送持续失败"并提前中止；正常使用
+// （spin/pos 等）不依赖该函数。轴号越界返回 false。接口变更原因：不再隐式
+// 依赖 s_active_axis，调用方必须显式传入要检查的轴。
+bool dm_link_tx_healthy(uint8_t axis);

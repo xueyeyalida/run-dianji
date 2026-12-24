@@ -29,7 +29,7 @@ typedef struct {
     // 为 false 时禁止 enable，见 dm_link_enable()。
     bool ranges_ok;
 
-    bool enabled;           // 本机单方面假设的使能状态（基于我们发过的帧，不保证与电机内部状态一致）
+    bool enabled;           // 本机侧使能标志（enable 经反馈 fb_err==1 确认后才置位；disable/安全停止清零）
     bool online;            // 最近 500ms 内是否收到过反馈帧
     int64_t last_fb_time_us;
 

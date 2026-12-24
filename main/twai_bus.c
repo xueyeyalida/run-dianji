@@ -363,6 +363,28 @@ fail:
     return err;
 }
 
+esp_err_t twai_bus_deinit(void)
+{
+    if (s_bus != NULL) {
+        twai_node_disable(s_bus);
+        twai_node_delete(s_bus);
+        s_bus = NULL;
+    }
+    if (s_rx_queue != NULL) {
+        vQueueDelete(s_rx_queue);
+        s_rx_queue = NULL;
+    }
+    if (s_tx_free_queue != NULL) {
+        vQueueDelete(s_tx_free_queue);
+        s_tx_free_queue = NULL;
+    }
+    if (s_tx_mutex != NULL) {
+        vSemaphoreDelete(s_tx_mutex);
+        s_tx_mutex = NULL;
+    }
+    return ESP_OK;
+}
+
 /* ------------------------------------------------------------------
  * 发送标准 CAN 2.0 数据帧（经典CAN，长度固定不超过8字节）。
  * 支持控制任务和控制台任务并发调用。

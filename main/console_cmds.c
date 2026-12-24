@@ -61,6 +61,10 @@ static bool parse_float_strict(const char *s, float *out)
 static int cmd_axis(int argc, char **argv)
 {
     uint8_t count = dm_link_get_axis_count();
+    if (count == 0) {
+        printf("dm_link 尚未初始化（轴数量=0），请检查初始化日志\n");
+        return 1;
+    }
     if (argc == 1) {
         printf("轴数量=%u 当前轴=%u\n", (unsigned)count, (unsigned)dm_link_get_active_axis());
         for (uint8_t i = 0; i < count; i++) {
