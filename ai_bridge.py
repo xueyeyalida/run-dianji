@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """Monitor 里的两种 AI 发送通路。
 
-1. DeepSeek API：页面里填写 API Key，保存在本机，之后可随时修改。
+1. OpenAI 兼容 API / 中转站：页面里填写 API Key、地址和模型；配置保存在本机，可反复修改。
+   除 DeepSeek 官方接口外，也支持任意 OpenAI 兼容中转站、代理或本地模型服务。
 2. 本机 DeepSeek Harness：把提示送到当前桌面 DSH 会话的输入框。
 """
 
@@ -14,6 +15,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
 
 try:
@@ -75,20 +77,23 @@ def save_config(cfg: dict) -> None:
 
 
 def _api_endpoint(base_url: str) -> str:
+    """接受根地址、.../v1、或完整 .../chat/completions 的中转站地址。"""
     url = (base_url or DEFAULT_BASE_URL).strip()
     if not url:
         url = DEFAULT_BASE_URL
-    if not url.endswith("/chat/completions"):
-        url = url.rstrip("/") + "/chat/completions"
-    return url
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path = (path + "/chat/completions") if path else "/chat/completions"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
 def ask_deepseek(prompt: str, config: dict | None = None) -> str:
-    """同步调用 DeepSeek/OpenAI 兼容接口，返回文本回复。"""
+    """同步调用 OpenAI 兼容的聊天接口（DeepSeek、中转站、本地服务）。"""
     cfg = config or load_config()
     api_key = str(cfg.get("api_key", "")).strip()
     if not api_key:
-        raise RuntimeError("还没有填写 DeepSeek API Key；请点击“AI设置”输入并保存。")
+        raise RuntimeError("还没有填写 API Key；请点击“API 设置”输入并保存。")
 
     url = _api_endpoint(cfg.get("base_url", DEFAULT_BASE_URL))
     model = str(cfg.get("model", DEFAULT_MODEL)).strip() or DEFAULT_MODEL
@@ -109,6 +114,7 @@ def ask_deepseek(prompt: str, config: dict | None = None) -> str:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": "T0008-MotorMonitor/1.0",
         },
         method="POST",
     )
@@ -121,9 +127,9 @@ def ask_deepseek(prompt: str, config: dict | None = None) -> str:
             detail = exc.read().decode("utf-8", errors="replace")[:1200]
         except Exception:  # noqa: BLE001
             pass
-        raise RuntimeError(f"DeepSeek API 返回 HTTP {exc.code}: {detail or exc.reason}") from exc
+        raise RuntimeError(f"API 返回 HTTP {exc.code}: {detail or exc.reason}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"连接 DeepSeek API 失败: {exc.reason}") from exc
+        raise RuntimeError(f"连接 API 失败: {exc.reason}") from exc
 
     try:
         data = json.loads(raw)
@@ -132,7 +138,7 @@ def ask_deepseek(prompt: str, config: dict | None = None) -> str:
             raise TypeError("content 不是字符串")
         return content
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"DeepSeek 响应格式异常: {raw[:1200]}") from exc
+        raise RuntimeError(f"API 响应格式异常: {raw[:1200]}") from exc
 
 
 def _clipboard_set(parent, text: str) -> None:
@@ -223,7 +229,7 @@ def send_to_dsh(prompt: str, parent=None) -> str:
 def open_settings(parent=None) -> None:
     """打开 API Key/地址/模型设置窗口；保存后立即生效，可反复修改。"""
     if tk is None:
-        raise RuntimeError("当前 Python 没有 tkinter，无法打开 AI 设置窗口。")
+        raise RuntimeError("当前 Python 没有 tkinter，无法打开 API 设置窗口。")
 
     cfg = load_config()
     temp_root = None
@@ -233,8 +239,8 @@ def open_settings(parent=None) -> None:
         parent = temp_root
 
     win = tk.Toplevel(parent)
-    win.title("AI 设置 - DeepSeek API")
-    win.geometry("680x310")
+    win.title("AI 设置 - OpenAI 兼容 API / 中转站")
+    win.geometry("760x370")
     win.resizable(False, False)
     try:
         win.transient(parent)
@@ -256,12 +262,15 @@ def open_settings(parent=None) -> None:
         if url and not (url.startswith("http://") or url.startswith("https://")):
             status_var.set("API 地址必须以 http:// 或 https:// 开头")
             return
-        save_config({
-            "api_key": api_var.get().strip(),
-            "base_url": url,
-            "model": model_var.get().strip(),
-        })
-        status_var.set("已保存，可继续修改；下一次发送立即使用新配置。")
+        try:
+            save_config({
+                "api_key": api_var.get().strip(),
+                "base_url": url,
+                "model": model_var.get().strip(),
+            })
+            status_var.set("已保存，可继续修改；下一次发送立即使用新配置。")
+        except Exception as exc:  # noqa: BLE001
+            status_var.set(f"保存失败: {exc}")
 
     tk.Label(win, text="API Key", anchor="w").grid(row=0, column=0, sticky="w", padx=14, pady=(16, 6))
     key_entry = tk.Entry(win, textvariable=api_var, show="*", width=58)
@@ -270,7 +279,7 @@ def open_settings(parent=None) -> None:
     tk.Checkbutton(win, text="显示密钥", variable=show_key, command=toggle_key).grid(
         row=0, column=2, sticky="w", padx=6, pady=(16, 6))
 
-    tk.Label(win, text="API 地址", anchor="w").grid(row=1, column=0, sticky="w", padx=14, pady=6)
+    tk.Label(win, text="API 地址 / 中转站", anchor="w").grid(row=1, column=0, sticky="w", padx=14, pady=6)
     tk.Entry(win, textvariable=url_var, width=58).grid(row=1, column=1, columnspan=2, sticky="we", padx=6, pady=6)
 
     tk.Label(win, text="模型", anchor="w").grid(row=2, column=0, sticky="w", padx=14, pady=6)
@@ -279,7 +288,13 @@ def open_settings(parent=None) -> None:
     tk.Button(win, text="保存", width=14, command=do_save).grid(
         row=3, column=1, sticky="e", padx=6, pady=(14, 6))
     tk.Label(win, textvariable=status_var, anchor="w", fg="#555555").grid(
-        row=4, column=0, columnspan=3, sticky="we", padx=14, pady=(6, 12))
+        row=4, column=0, columnspan=3, sticky="we", padx=14, pady=(6, 6))
+    tk.Label(
+        win,
+        text="支持任意 OpenAI 兼容接口：可填完整 .../chat/completions，或只填 .../v1 自动补全；"
+             "模型名由中转站提供。",
+        anchor="w", justify="left", fg="#666666", wraplength=720,
+    ).grid(row=5, column=0, columnspan=3, sticky="we", padx=14, pady=(0, 12))
 
     win.columnconfigure(1, weight=1)
     win.protocol("WM_DELETE_WINDOW", win.destroy)

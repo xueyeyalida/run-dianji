@@ -738,11 +738,11 @@ def run_live(port, baud, csv_path, gui_mode=False):
                 plot.log_text = plot.fig.text(
                     0.31, 0.135, "", fontsize=7.5, va="bottom", ha="left")
 
-                # 发送目标：串口 / DeepSeek API / 本机 DSH。
+                # 发送目标：串口 / OpenAI 兼容 API 中转站 / 本机 DSH。
                 plot.fig.text(0.03, 0.292, "发送到", fontsize=9)
                 mode_ax = plot.fig.add_axes([0.03, 0.095, 0.18, 0.17])
                 plot.send_mode = "串口"
-                mode_radio = RadioButtons(mode_ax, ["串口", "DeepSeek API", "本机 DSH"])
+                mode_radio = RadioButtons(mode_ax, ["串口", "API 中转站", "本机 DSH"])
                 for label in mode_radio.labels:
                     label.set_fontsize(8.5)
                 plot.mode_radio = mode_radio
@@ -754,7 +754,7 @@ def run_live(port, baud, csv_path, gui_mode=False):
                 mode_radio.on_clicked(on_mode)
 
                 ai_btn_ax = plot.fig.add_axes([0.03, 0.31, 0.18, 0.055])
-                ai_btn = Button(ai_btn_ax, "AI 设置")
+                ai_btn = Button(ai_btn_ax, "API 设置")
                 plot.ai_settings_btn = ai_btn
 
                 def on_ai_settings(_event, plot=plot, reader=reader):
@@ -772,8 +772,8 @@ def run_live(port, baud, csv_path, gui_mode=False):
                     mode = getattr(plot, "send_mode", "串口")
                     if mode == "串口":
                         reader.send_cmd(text)
-                    elif mode == "DeepSeek API":
-                        reader.push_log("正在请求 DeepSeek API...")
+                    elif mode == "API 中转站":
+                        reader.push_log("正在请求 API 中转站...")
 
                         def worker(prompt=text):
                             try:
