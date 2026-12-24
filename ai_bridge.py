@@ -29,6 +29,7 @@ DEFAULT_BASE_URL = "https://api.deepseek.com/chat/completions"
 DEFAULT_MODEL = "deepseek-chat"
 CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "DSH-MotorMonitor"
 CONFIG_PATH = CONFIG_DIR / "ai_config.json"
+LAST_RESPONSE_PATH = CONFIG_DIR / "last_ai_response.txt"
 _clipboard_root = None
 
 SYSTEM_PROMPT = (
@@ -311,6 +312,12 @@ def show_response(parent, prompt: str, response: str) -> None:
         temp_root = tk.Tk()
         temp_root.withdraw()
         parent = temp_root
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        LAST_RESPONSE_PATH.write_text(
+            f"我的问题：\n{prompt}\n\nAI 回复：\n{response}\n", encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
     win = tk.Toplevel(parent)
     win.title("AI 回复")
     win.geometry("820x560")
@@ -322,5 +329,15 @@ def show_response(parent, prompt: str, response: str) -> None:
     win.protocol("WM_DELETE_WINDOW", win.destroy)
     win.lift()
     win.focus_force()
+    try:
+        win.attributes("-topmost", True)
+        def drop_topmost():
+            try:
+                win.attributes("-topmost", False)
+            except Exception:  # noqa: BLE001
+                pass
+        win.after(1200, drop_topmost)
+    except Exception:  # noqa: BLE001
+        pass
     if temp_root is not None:
         win.wait_window()

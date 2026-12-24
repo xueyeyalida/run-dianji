@@ -813,7 +813,11 @@ def run_live(port, baud, csv_path, gui_mode=False):
                             try:
                                 parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
                                 ai_bridge.show_response(parent, prompt, reply)
-                                reader.push_log("[AI] 回复已显示在独立窗口")
+                                first_line = reply.strip().splitlines()[0] if reply.strip() else ""
+                                reader.push_log(
+                                    "[AI] 回复已显示在独立窗口"
+                                    + (f"：{first_line[:80]}" if first_line else ""))
+                                reader.push_log(f"[AI] 已保存: {ai_bridge.LAST_RESPONSE_PATH}")
                             except Exception as exc:  # noqa: BLE001
                                 reader.push_log(f"[AI回复窗口] {exc}")
                         if logs and getattr(plot, "log_text", None) is not None:
