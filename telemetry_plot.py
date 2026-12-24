@@ -39,12 +39,15 @@ import csv
 import ctypes
 import datetime
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
 import traceback
 from collections import deque
+
+import ai_bridge
 
 try:
     import serial
@@ -120,6 +123,10 @@ def fit_matplotlib_window(fig, width=1000, height=700):
         # 用居中计算反而会把窗口放到屏幕外。
         x = 40
         y = 40
+        try:
+            win.state("normal")
+        except Exception:  # noqa: BLE001
+            pass
         win.geometry(f"{w}x{h}+{x}+{y}")
         try:
             ps_w = int(ctypes.windll.user32.GetSystemMetrics(0))
@@ -136,6 +143,7 @@ def fit_matplotlib_window(fig, width=1000, height=700):
             while parent and parent != desktop:
                 hwnd = parent
                 parent = user32.GetParent(hwnd)
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE：先把窗口从最大化状态还原
             user32.MoveWindow(hwnd, px, py, pw, ph, True)
         except Exception:  # noqa: BLE001
             pass
@@ -348,6 +356,10 @@ class SerialReader(threading.Thread):
             logs = list(self.log_queue)
             self.log_queue.clear()
         return logs
+
+    def push_log(self, text):
+        with self.lock:
+            self.log_queue.append(str(text))
 
     def stop(self):
         self.stop_flag.set()
@@ -630,6 +642,7 @@ def run_live(port, baud, csv_path, gui_mode=False):
         cmd_thread.start()
 
     user_closed = False
+    ai_results = queue.Queue()
     try:
         while not user_closed:
             plot = LivePlot(f"T-0008 调试监测 (CSV: {csv_path})")
@@ -637,23 +650,72 @@ def run_live(port, baud, csv_path, gui_mode=False):
             if gui_mode:
                 # 给底部命令区和日志区留出空间。
                 plot.status_text.set_text(
-                    "遥测未开启：在下方命令框输入 log on 开始调试监测（关闭窗口时自动保存）")
+                    "遥测未开启：在下方输入框输入 log on 开始调试监测（关闭窗口时自动保存）")
                 # GUI 模式保留命令框所需的下方空间。
                 plot.fig.set_size_inches(9.5, 4.8, forward=True)
                 plot.fig.subplots_adjust(bottom=0.28)
                 cmd_ax = plot.fig.add_axes([0.31, 0.06, 0.55, 0.05])
-                cmd_box = TextBox(cmd_ax, "命令（回车发送）", initial="")
+                cmd_box = TextBox(cmd_ax, "输入", initial="")
                 plot.cmd_box = cmd_box
                 plot.log_text = plot.fig.text(
                     0.31, 0.135, "", fontsize=7.5, va="bottom", ha="left")
 
-                def on_submit(text, reader=reader, box=cmd_box):
+                # 发送目标：串口 / DeepSeek API / 本机 DSH。
+                plot.fig.text(0.03, 0.292, "发送到", fontsize=9)
+                mode_ax = plot.fig.add_axes([0.03, 0.095, 0.18, 0.17])
+                plot.send_mode = "串口"
+                mode_radio = RadioButtons(mode_ax, ["串口", "DeepSeek API", "本机 DSH"])
+                for label in mode_radio.labels:
+                    label.set_fontsize(8.5)
+                plot.mode_radio = mode_radio
+
+                def on_mode(label, plot=plot, reader=reader):
+                    plot.send_mode = label
+                    reader.push_log(f"发送目标已切换: {label}")
+
+                mode_radio.on_clicked(on_mode)
+
+                ai_btn_ax = plot.fig.add_axes([0.03, 0.31, 0.18, 0.055])
+                ai_btn = Button(ai_btn_ax, "AI 设置")
+                plot.ai_settings_btn = ai_btn
+
+                def on_ai_settings(_event, plot=plot, reader=reader):
+                    try:
+                        parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+                        ai_bridge.open_settings(parent)
+                    except Exception as exc:  # noqa: BLE001
+                        reader.push_log(f"[AI设置] {exc}")
+
+                ai_btn.on_clicked(on_ai_settings)
+
+                def on_submit(text, reader=reader, box=cmd_box, plot=plot):
                     if not text.strip():
                         return
-                    reader.send_cmd(text)
+                    mode = getattr(plot, "send_mode", "串口")
+                    if mode == "串口":
+                        reader.send_cmd(text)
+                    elif mode == "DeepSeek API":
+                        reader.push_log("正在请求 DeepSeek API...")
+
+                        def worker(prompt=text):
+                            try:
+                                reply = ai_bridge.ask_deepseek(prompt)
+                            except Exception as exc:  # noqa: BLE001
+                                reply = f"[AI错误] {exc}"
+                            ai_results.put((prompt, reply))
+
+                        threading.Thread(target=worker, daemon=True).start()
+                    else:
+                        try:
+                            parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+                            msg = ai_bridge.send_to_dsh(text, parent=parent)
+                            reader.push_log(msg)
+                        except Exception as exc:  # noqa: BLE001
+                            reader.push_log(f"[DSH发送失败] {exc}")
                     box.set_val("")
 
                 cmd_box.on_submit(on_submit)
+                fit_matplotlib_window(plot.fig)
 
             def update(_frame):
                 try:
@@ -665,6 +727,17 @@ def run_live(port, baud, csv_path, gui_mode=False):
                         plot.redraw()
                     if gui_mode:
                         logs = reader.pop_logs()
+                        while True:
+                            try:
+                                prompt, reply = ai_results.get_nowait()
+                            except queue.Empty:
+                                break
+                            try:
+                                parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+                                ai_bridge.show_response(parent, prompt, reply)
+                                reader.push_log("[AI] 回复已显示在独立窗口")
+                            except Exception as exc:  # noqa: BLE001
+                                reader.push_log(f"[AI回复窗口] {exc}")
                         if logs and getattr(plot, "log_text", None) is not None:
                             plot.log_text.set_text("\n".join(logs[-4:]))
                             plot.fig.canvas.draw_idle()
