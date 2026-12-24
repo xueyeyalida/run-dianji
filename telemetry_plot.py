@@ -12,7 +12,7 @@ T-0008 达妙电机 200Hz 遥测曲线显示工具。
     python telemetry_plot.py --history          # 弹窗选择历史 CSV 回放
 
 行为:
-    - 连接后默认不开启遥测；需要调试时在终端输入 "log on" 才开始 200Hz 记录，
+    - GUI 模式连接成功后会自动发送 log on 开始 200Hz 记录；终端模式默认关闭，需要手动输入 log on，
       结束时输入 "log off" 或关闭窗口；CSV 记录会保留下来；
     - 把收到的 "TEL,..." 行解析、追加写入 CSV，并实时刷新曲线；
     - 其它行（"TELHDR,..."、固件的 ESP_LOGx 输出、命令回显等）会被忽略/原样打印到终端，
@@ -316,11 +316,12 @@ class SerialReader(threading.Thread):
     通过同一个已打开的串口发出去，写串口用 write_lock 保护，线程安全。
     """
 
-    def __init__(self, port, baud, csv_path):
+    def __init__(self, port, baud, csv_path, auto_log_on=False):
         super().__init__(daemon=True)
         self.port_name = port
         self.baud = baud
         self.csv_path = csv_path
+        self.auto_log_on = auto_log_on
         self.data_queue = deque()
         self.log_queue = deque(maxlen=200)
         self.lock = threading.Lock()
@@ -347,8 +348,13 @@ class SerialReader(threading.Thread):
                 self.connected = True
                 self.error_msg = None
                 print(f"[串口] 已连接 {self.port_name} @ {self.baud}；"
-                      "遥测默认关闭，在终端输入 log on 开始调试监测")
+                      + ("GUI 自动发送 log on" if self.auto_log_on
+                         else "遥测默认关闭，在终端输入 log on 开始调试监测"))
                 time.sleep(0.2)
+                if self.auto_log_on:
+                    # 打开串口时板子可能被复位，等启动完成后再发 log on。
+                    time.sleep(1.8)
+                    self.send_cmd("log on")
                 self._read_loop()
             except serial.SerialException as e:
                 self.connected = False
@@ -792,11 +798,11 @@ def _stdin_cmd_loop(reader):
 
 
 def run_live(port, baud, csv_path, gui_mode=False):
-    reader = SerialReader(port, baud, csv_path)
+    reader = SerialReader(port, baud, csv_path, auto_log_on=gui_mode)
     reader.start()
 
     if gui_mode:
-        print("提示: GUI 模式；在曲线窗口底部输入固件命令（例如 log on / status / turns 2）并回车。")
+        print("提示: GUI 模式；连接后会自动发送 log on；也可在曲线窗口底部输入固件命令。")
     else:
         print("提示: 默认不开启遥测；调试时在本终端输入 log on 开始，"
               "结束时输入 log off 或直接关闭窗口（CSV 会保留）。")
@@ -818,7 +824,7 @@ def run_live(port, baud, csv_path, gui_mode=False):
             if gui_mode:
                 # 给底部命令区和日志区留出空间。
                 plot.status_text.set_text(
-                    "遥测未开启：在下方输入框输入 log on 开始调试监测（关闭窗口时自动保存）")
+                    "正在自动开启遥测，等待数据...（关闭窗口时自动保存）")
                 # GUI 模式保留命令框所需的下方空间。
                 plot.fig.set_size_inches(9.5, 4.8, forward=True)
                 plot.fig.subplots_adjust(bottom=0.28)
