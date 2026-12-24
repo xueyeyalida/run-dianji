@@ -224,7 +224,7 @@ def send_to_dsh(prompt: str, parent=None) -> str:
     time.sleep(0.15)
     user32.keybd_event(VK_RETURN, 0, 0, 0)
     user32.keybd_event(VK_RETURN, 0, 0x0002, 0)
-    return f"已发送到本机 DeepSeek Harness 窗口：{title}"
+    return f"已发送到本机 DeepSeek Harness 窗口：{title}；回复请在 DSH 对话里查看"
 
 
 def open_settings(parent=None) -> None:
