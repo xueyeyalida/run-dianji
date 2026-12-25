@@ -599,11 +599,24 @@ class LivePlot:
         self.dial_ax.plot([0], [0], "o", color="black", markersize=4, zorder=5)
         self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）", fontsize=9)
 
+        # 历史回放转盘动画状态：只在历史窗口里启用，不影响实时监测。
+        self._history_rows = []
+        self._history_total_s = 0.0
+        self._history_t_s = 0.0
+        self._history_pos = 0.0
+        self._history_idx = 0
+        self._history_playing = False
+        self._history_started = False
+        self._history_start_monotonic = 0.0
+
         self._apply_selection()
         self.t0 = None
         fit_matplotlib_window(self.fig)
 
     def _on_select(self, label):
+        if label == "表盘" and self._history_rows:
+            # 每次切到表盘都从历史起点重新播放；这样用户不用赶在加载时立刻点。
+            self.start_history_playback()
         self.selected = label
         self._apply_selection()
         self.fig.canvas.draw_idle()
@@ -627,19 +640,82 @@ class LivePlot:
         self.dial_ax.set_position([x, y, side, side])
 
     def _update_dial(self):
-        if not self.t:
+        if self._history_rows and self._history_started:
+            pos = self._history_pos
+        elif self.t:
+            pos = self.pos[-1]
+        else:
             self.dial_needle.set_data([], [])
             self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）\n等待数据...",
                                    fontsize=9)
             return
-        deg = math.degrees(self.pos[-1])
+        deg = math.degrees(pos)
         theta = math.radians(deg % 360.0)
         # r 从 0 到 0.9，角度为相对 12 点方向顺时针的角度。
         self.dial_needle.set_data([theta, theta], [0.0, 0.9])
-        self.dial_ax.set_title(
+        title = (
             "位置表盘（12 点 = 0°，顺时针为正）\n"
-            f"累计 {deg:+.1f}° / {deg / 360.0:+.2f} 圈",
-            fontsize=9)
+            f"偏离零点 {deg:+.1f}° / {deg / 360.0:+.2f} 圈"
+        )
+        if self._history_rows and self._history_started:
+            title += (f"\n回放 {self._history_t_s:.1f} / "
+                      f"{self._history_total_s:.1f} s")
+        self.dial_ax.set_title(title, fontsize=9)
+
+    def set_history_rows(self, rows):
+        """保存历史回放的时间轴和位置，供表盘动画使用。"""
+        self._history_rows = [
+            (float(row[0]), float(row[1])) for row in rows if len(row) >= 2
+        ]
+        self._history_playing = False
+        self._history_started = False
+        self._history_idx = 0
+        self._history_t_s = 0.0
+        if self._history_rows:
+            self._history_pos = self._history_rows[0][1]
+            self._history_total_s = max(
+                0.0, (self._history_rows[-1][0] - self._history_rows[0][0]) / 1e6
+            )
+        else:
+            self._history_pos = 0.0
+            self._history_total_s = 0.0
+
+    def start_history_playback(self):
+        if len(self._history_rows) < 2:
+            return
+        self._history_started = True
+        self._history_playing = True
+        self._history_idx = 0
+        self._history_t_s = 0.0
+        self._history_pos = self._history_rows[0][1]
+        self._history_start_monotonic = time.monotonic()
+
+    def update_history_playback(self, _frame=None):
+        if not self._history_playing or self.selected != "表盘":
+            return []
+        elapsed = time.monotonic() - self._history_start_monotonic
+        if elapsed >= self._history_total_s:
+            self._history_t_s = self._history_total_s
+            self._history_pos = self._history_rows[-1][1]
+            self._history_playing = False
+        else:
+            target_us = self._history_rows[0][0] + elapsed * 1e6
+            while (self._history_idx + 1 < len(self._history_rows) and
+                   self._history_rows[self._history_idx + 1][0] <= target_us):
+                self._history_idx += 1
+            i = self._history_idx
+            if i + 1 < len(self._history_rows):
+                t0, p0 = self._history_rows[i]
+                t1, p1 = self._history_rows[i + 1]
+                frac = 0.0 if t1 <= t0 else (target_us - t0) / (t1 - t0)
+                frac = max(0.0, min(1.0, frac))
+                self._history_pos = p0 + (p1 - p0) * frac
+            else:
+                self._history_pos = self._history_rows[-1][1]
+            self._history_t_s = elapsed
+        self._update_dial()
+        self.fig.canvas.draw_idle()
+        return []
 
     def _apply_selection(self):
         if self.selected == "表盘":
@@ -961,8 +1037,13 @@ def run_csv_replay(csv_path):
                     window_title=f"T-0008 历史回放 - {os.path.basename(csv_path)}")
     rows = load_csv_rows(csv_path, max_points=MAX_HISTORY_POINTS)
     plot.append_rows(rows)
+    plot.set_history_rows(rows)
     plot.redraw()
-    print(f"历史回放: {csv_path}，显示 {len(rows)} 个点")
+    ani = animation.FuncAnimation(
+        plot.fig, plot.update_history_playback, interval=50, cache_frame_data=False)
+    plot.ani = ani
+    print(f"历史回放: {csv_path}，显示 {len(rows)} 个点；"
+          "选择左侧“表盘”后按 CSV 时间轴播放动画")
     plt.show()
 
 
