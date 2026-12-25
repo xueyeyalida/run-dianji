@@ -1,5 +1,6 @@
 #include "console_cmds.h"
 #include "dm_link.h"
+#include "trajectory.h"
 #include "telemetry.h"
 
 #include <stdio.h>
@@ -30,6 +31,8 @@ static const char *HELP_TEXT =
     "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff]\n"
     "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
     "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
+    "  teach start|stop|status|clear  单轴示教记录（失能下 50Hz 记录位置）\n"
+    "  play [kp] [kd]       回放示教轨迹（默认 kp=5.0 kd=0.5；先回到示教起点附近）\n"
     "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
     "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
     "                       （阶跃/正弦测试：先 log on，再 enable + mit/sine）\n"
@@ -70,11 +73,13 @@ typedef enum {
     JOB_SAFESPIN,
     JOB_SINE,
     JOB_TURNS,
+    JOB_PLAY,
 } motion_job_kind_t;
 
 typedef struct {
     motion_job_kind_t kind;
-    float f1, f2, f3, f4, f5, f6;
+    uint8_t axis;
+    float f1, f2, f3, f4, f5;
     uint32_t duration_ms;
     char result[192];
 } motion_job_t;
@@ -88,6 +93,7 @@ static const char *motion_job_name(motion_job_kind_t kind)
     case JOB_SAFESPIN: return "safespin";
     case JOB_SINE: return "sine";
     case JOB_TURNS: return "turns";
+    case JOB_PLAY: return "play";
     default: return "none";
     }
 }
@@ -96,6 +102,10 @@ static bool motion_reject_if_busy(void)
 {
     if (s_job_busy) {
         printf("拒绝: 上一个运动测试仍在运行；输入 estop 可立即停止，输入 job 查看状态\n");
+        return true;
+    }
+    if (trajectory_is_recording()) {
+        printf("拒绝: 示教记录正在进行；请先执行 teach stop\n");
         return true;
     }
     return false;
@@ -119,6 +129,10 @@ static void motion_task(void *arg)
         ok = dm_link_run_turn_test(s_job.f1, s_job.f2, s_job.duration_ms,
                                    s_job.result, sizeof(s_job.result));
         break;
+    case JOB_PLAY:
+        ok = trajectory_play(s_job.axis, s_job.f1, s_job.f2,
+                             s_job.result, sizeof(s_job.result));
+        break;
     default:
         snprintf(s_job.result, sizeof(s_job.result), "未知运动任务");
         break;
@@ -130,7 +144,7 @@ static void motion_task(void *arg)
 
 static bool motion_job_start(motion_job_kind_t kind)
 {
-    if (s_job_busy) {
+    if (s_job_busy || trajectory_is_recording()) {
         motion_reject_if_busy();
         return false;
     }
@@ -139,6 +153,7 @@ static bool motion_job_start(motion_job_kind_t kind)
         return false;
     }
     s_job.kind = kind;
+    s_job.axis = dm_link_get_active_axis();
     s_job.result[0] = '\0';
     s_job_busy = true;
     if (xTaskCreate(motion_task, "motion", 4096, NULL, 5, NULL) != pdPASS) {
@@ -161,6 +176,9 @@ static int cmd_job(int argc, char **argv)
     if (!s_job_busy && s_job.result[0] != '\0') {
         printf("最近结果: %s\n", s_job.result);
     }
+    printf("示教记录: %s，轨迹点=%u\n",
+           trajectory_is_recording() ? "运行中" : "空闲",
+           (unsigned)trajectory_point_count());
     printf("轴急停锁存: %s%s\n", dm_link_is_estopped() ? "ON" : "OFF",
            dm_link_is_estopped() ? "（输入 estop clear 解除）" : "");
     return 0;
@@ -234,6 +252,9 @@ static int cmd_status(int argc, char **argv)
     printf("急停锁存: %s\n", dm_link_is_estopped() ? "ON（estop clear 解除）" : "OFF");
     printf("运动任务: %s%s\n", s_job_busy ? "RUNNING " : "IDLE",
            s_job_busy ? motion_job_name(s_job.kind) : "");
+    printf("示教记录: %s，轨迹点=%u\n",
+           trajectory_is_recording() ? "RUNNING" : "IDLE",
+           (unsigned)trajectory_point_count());
     return 0;
 }
 
@@ -653,6 +674,79 @@ static int cmd_estop(int argc, char **argv)
     return 0;
 }
 
+static int cmd_teach(int argc, char **argv)
+{
+    char msg[192];
+    if (argc != 2) {
+        printf("用法: teach start | teach stop | teach status | teach clear\n");
+        return 1;
+    }
+    if (strcmp(argv[1], "start") == 0) {
+        if (s_job_busy) {
+            printf("拒绝: 运动测试运行中，不能开始示教\n");
+            return 1;
+        }
+        bool ok = trajectory_record_start(dm_link_get_active_axis(), msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "stop") == 0) {
+        if (s_job_busy) {
+            printf("拒绝: 运动测试运行中\n");
+            return 1;
+        }
+        bool ok = trajectory_record_stop(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "status") == 0) {
+        trajectory_status(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return 0;
+    }
+    if (strcmp(argv[1], "clear") == 0) {
+        if (s_job_busy || trajectory_is_recording()) {
+            printf("拒绝: 运动测试或示教记录运行中\n");
+            return 1;
+        }
+        trajectory_clear();
+        printf("轨迹数据已清除\n");
+        return 0;
+    }
+    printf("用法: teach start | teach stop | teach status | teach clear\n");
+    return 1;
+}
+
+static int cmd_play(int argc, char **argv)
+{
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
+    if (!trajectory_has_data()) {
+        printf("没有可用轨迹，请先 teach start / 手动移动 / teach stop\n");
+        return 1;
+    }
+    float kp = 5.0f;
+    float kd = 0.5f;
+    if (argc > 3) {
+        printf("用法: play [kp] [kd]（默认 kp=5.0 kd=0.5）\n");
+        return 1;
+    }
+    if (argc >= 2 && !parse_float_strict(argv[1], &kp)) {
+        printf("参数非法: kp 必须是有限数字\n");
+        return 1;
+    }
+    if (argc == 3 && !parse_float_strict(argv[2], &kd)) {
+        printf("参数非法: kd 必须是有限数字\n");
+        return 1;
+    }
+    s_job.f1 = kp;
+    s_job.f2 = kd;
+    printf("play: 启动轨迹回放；默认从当前示教起点附近开始；"
+           "输入 job 查看结果，输入 estop 可急停。\n");
+    return motion_job_start(JOB_PLAY) ? 0 : 1;
+}
+
 static void register_cmd(const char *name, const char *help, esp_console_cmd_func_t func)
 {
     const esp_console_cmd_t cmd = {
@@ -687,6 +781,8 @@ void console_cmds_register(void)
     register_cmd("gain", "gain <kp> <kd> [tff] 更新当前目标增益", &cmd_gain);
     register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 异步安全位置正弦", &cmd_sine);
     register_cmd("turns", "turns <n> [speed] 异步安全多圈速度测试", &cmd_turns);
+    register_cmd("teach", "teach start|stop|status|clear 单轴示教记录", &cmd_teach);
+    register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);
     register_cmd("estop", "estop [clear] 全轴急停锁存/清除", &cmd_estop);
     register_cmd("log", "log on|off 开启/关闭200Hz遥测(前缀 TEL,)", &cmd_log);
 }

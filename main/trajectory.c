@@ -1,0 +1,365 @@
+#include "trajectory.h"
+#include "dm_link.h"
+
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+
+static const char *TAG = "traj";
+
+#define TRAJ_MAX_POINTS 6000
+#define TRAJ_SAMPLE_MS  20
+
+typedef struct {
+    uint32_t t_ms;
+    float pos_rel;
+} traj_point_t;
+
+static traj_point_t s_points[TRAJ_MAX_POINTS];
+static volatile size_t s_count = 0;
+static volatile bool s_recording = false;
+static volatile bool s_record_stop = false;
+static uint8_t s_axis = 0;
+static float s_first_raw = 0.0f;
+static float s_pmax = 0.0f;
+static char s_error[80] = {0};
+
+static float wrap_delta(float delta, float pmax)
+{
+    float span = 2.0f * pmax;
+    if (span <= 0.0f) return delta;
+    while (delta > pmax) delta -= span;
+    while (delta < -pmax) delta += span;
+    return delta;
+}
+
+static float wrap_target(float pos, float pmax)
+{
+    float span = 2.0f * pmax;
+    if (span <= 0.0f) return pos;
+    while (pos > pmax) pos -= span;
+    while (pos < -pmax) pos += span;
+    return pos;
+}
+
+static void record_task(void *arg)
+{
+    (void)arg;
+    TickType_t last_wake = xTaskGetTickCount();
+    uint32_t t0_us = (uint32_t)esp_timer_get_time();
+    float prev_raw = s_first_raw;
+    float cumulative = 0.0f;
+    size_t count = 1;
+
+    s_points[0].t_ms = 0;
+    s_points[0].pos_rel = 0.0f;
+    s_count = 1;
+
+    while (!s_record_stop) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TRAJ_SAMPLE_MS));
+
+        dm_motor_t m;
+        dm_link_get_status_axis(s_axis, &m);
+        if (!m.online) {
+            snprintf(s_error, sizeof(s_error), "示教中电机离线");
+            break;
+        }
+        if (m.fb_err >= 5) {
+            snprintf(s_error, sizeof(s_error), "示教中反馈故障码=0x%X", m.fb_err);
+            break;
+        }
+        if (m.enabled) {
+            snprintf(s_error, sizeof(s_error), "示教中电机被使能，已停止记录");
+            break;
+        }
+        if (s_count >= TRAJ_MAX_POINTS) {
+            snprintf(s_error, sizeof(s_error), "轨迹缓冲区已满");
+            break;
+        }
+
+        cumulative += wrap_delta(m.pos - prev_raw, s_pmax);
+        prev_raw = m.pos;
+        s_points[count].t_ms = (uint32_t)((uint32_t)esp_timer_get_time() - t0_us) / 1000u;
+        s_points[count].pos_rel = cumulative;
+        count++;
+        s_count = count;
+    }
+
+    s_recording = false;
+    vTaskDelete(NULL);
+}
+
+bool trajectory_record_start(uint8_t axis, char *msg, size_t msg_len)
+{
+    if (s_recording) {
+        snprintf(msg, msg_len, "示教记录已经在运行");
+        return false;
+    }
+    if (axis >= dm_link_get_axis_count()) {
+        snprintf(msg, msg_len, "轴号非法");
+        return false;
+    }
+    if (dm_link_is_estopped()) {
+        snprintf(msg, msg_len, "急停锁存中，先执行 estop clear");
+        return false;
+    }
+
+    dm_motor_t m;
+    dm_link_get_status_axis(axis, &m);
+    if (!m.online) {
+        snprintf(msg, msg_len, "拒绝示教: 电机当前离线");
+        return false;
+    }
+    if (!m.ranges_ok) {
+        snprintf(msg, msg_len, "拒绝示教: 量程/模式尚未确认");
+        return false;
+    }
+    if (m.enabled) {
+        snprintf(msg, msg_len, "拒绝示教: 请先 disable，示教记录期间电机必须失能");
+        return false;
+    }
+    if (m.p_max <= 0.0f) {
+        snprintf(msg, msg_len, "拒绝示教: PMAX 无效");
+        return false;
+    }
+
+    s_axis = axis;
+    s_first_raw = m.pos;
+    s_pmax = m.p_max;
+    s_count = 0;
+    s_record_stop = false;
+    s_error[0] = '\0';
+    s_recording = true;
+
+    if (xTaskCreate(record_task, "traj_rec", 3072, NULL, 4, NULL) != pdPASS) {
+        s_recording = false;
+        snprintf(msg, msg_len, "创建示教记录任务失败");
+        return false;
+    }
+    snprintf(msg, msg_len, "示教记录已开始（轴%u，50Hz）；手动移动后执行 teach stop",
+             (unsigned)axis);
+    return true;
+}
+
+bool trajectory_record_stop(char *msg, size_t msg_len)
+{
+    if (!s_recording) {
+        if (s_error[0] != '\0') {
+            uint32_t duration = (s_count > 0) ? s_points[s_count - 1].t_ms : 0;
+            snprintf(msg, msg_len, "示教记录已中止: %s（%u 点，%.1f 秒）",
+                     s_error, (unsigned)s_count, (double)duration / 1000.0);
+            return false;
+        }
+        snprintf(msg, msg_len, "当前没有示教记录");
+        return false;
+    }
+    s_record_stop = true;
+    for (int i = 0; i < 100 && s_recording; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (s_recording) {
+        snprintf(msg, msg_len, "停止示教超时");
+        return false;
+    }
+
+    uint32_t duration = (s_count > 0) ? s_points[s_count - 1].t_ms : 0;
+    if (s_error[0] != '\0') {
+        snprintf(msg, msg_len, "示教记录中止: %s（%u 点，%.1f 秒）",
+                 s_error, (unsigned)s_count, (double)duration / 1000.0);
+        return false;
+    }
+    snprintf(msg, msg_len, "示教记录完成: %u 点，%.1f 秒；请先把轴回到示教起点附近再 play",
+             (unsigned)s_count, (double)duration / 1000.0);
+    return true;
+}
+
+bool trajectory_is_recording(void)
+{
+    return s_recording;
+}
+
+bool trajectory_has_data(void)
+{
+    return s_count >= 2;
+}
+
+size_t trajectory_point_count(void)
+{
+    return s_count;
+}
+
+void trajectory_clear(void)
+{
+    if (s_recording) return;
+    s_count = 0;
+    s_error[0] = '\0';
+}
+
+void trajectory_status(char *msg, size_t msg_len)
+{
+    uint32_t duration = (s_count > 0) ? s_points[s_count - 1].t_ms : 0;
+    snprintf(msg, msg_len,
+             "示教记录: %s，%u 点，%.1f 秒，记录轴=%u%s%s",
+             s_recording ? "运行中" : "空闲",
+             (unsigned)s_count, (double)duration / 1000.0, (unsigned)s_axis,
+             s_error[0] ? "，错误=" : "", s_error);
+}
+
+bool trajectory_play(uint8_t axis, float kp, float kd,
+                     char *msg, size_t msg_len)
+{
+    if (s_recording) {
+        snprintf(msg, msg_len, "示教记录进行中，不能回放");
+        return false;
+    }
+    if (!trajectory_has_data()) {
+        snprintf(msg, msg_len, "没有可用轨迹（至少需要 2 个点）");
+        return false;
+    }
+    if (axis != s_axis) {
+        snprintf(msg, msg_len, "轨迹由轴%u记录，当前轴是轴%u", (unsigned)s_axis, (unsigned)axis);
+        return false;
+    }
+    if (axis != dm_link_get_active_axis()) {
+        snprintf(msg, msg_len, "当前轴已切换，请选择记录时的轴");
+        return false;
+    }
+    if (dm_link_is_estopped()) {
+        snprintf(msg, msg_len, "急停锁存中，先执行 estop clear");
+        return false;
+    }
+    if (kp < 0.0f || kp > 500.0f || kd < 0.0f || kd > 5.0f) {
+        snprintf(msg, msg_len, "kp 必须在 0..500，kd 必须在 0..5");
+        return false;
+    }
+
+    dm_motor_t m;
+    dm_link_get_status_axis(axis, &m);
+    if (!m.online) {
+        snprintf(msg, msg_len, "回放拒绝: 电机离线");
+        return false;
+    }
+    if (!m.ranges_ok) {
+        snprintf(msg, msg_len, "回放拒绝: 量程/模式尚未确认");
+        return false;
+    }
+    if (s_pmax <= 0.0f) {
+        snprintf(msg, msg_len, "回放拒绝: 记录时 PMAX 无效");
+        return false;
+    }
+
+    if (m.enabled) {
+        dm_link_disable();
+        vTaskDelay(pdMS_TO_TICKS(50));
+        dm_link_get_status_axis(axis, &m);
+    }
+
+    float rel_now = wrap_delta(m.pos - s_first_raw, s_pmax);
+    if (fabsf(rel_now) > 0.2f) {
+        snprintf(msg, msg_len,
+                 "回放拒绝: 当前轴偏离示教起点 %.2f rad；请先把轴手动回到起点附近",
+                 (double)rel_now);
+        return false;
+    }
+
+    // 轨迹里的速度可能来自手动示教；如果超过 spin 限幅，则整体慢放。
+    float max_v = 0.0f;
+    for (size_t i = 0; i + 1 < s_count; i++) {
+        uint32_t dt_ms = s_points[i + 1].t_ms - s_points[i].t_ms;
+        if (dt_ms == 0) continue;
+        float v = fabsf(s_points[i + 1].pos_rel - s_points[i].pos_rel) /
+                  ((float)dt_ms / 1000.0f);
+        if (v > max_v) max_v = v;
+    }
+    float spin_limit = dm_link_get_spin_limit();
+    float time_scale = 1.0f;
+    if (spin_limit > 0.0f && max_v > spin_limit) {
+        time_scale = max_v / spin_limit;
+    }
+
+    dm_link_enable();
+    vTaskDelay(pdMS_TO_TICKS(20));
+    dm_link_get_status_axis(axis, &m);
+    if (!m.enabled) {
+        snprintf(msg, msg_len, "回放中止: enable 未获反馈确认");
+        return false;
+    }
+
+    ESP_LOGI(TAG, "trajectory play: %u points, duration=%.2fs, max_v=%.2f, scale=%.2f, kp=%.2f kd=%.2f",
+             (unsigned)s_count,
+             (double)s_points[s_count - 1].t_ms / 1000.0,
+             (double)max_v, (double)time_scale, (double)kp, (double)kd);
+
+    int64_t start_us = esp_timer_get_time();
+    uint32_t play_duration_ms = (uint32_t)((float)s_points[s_count - 1].t_ms * time_scale);
+    TickType_t last_wake = xTaskGetTickCount();
+    size_t idx = 0;
+    bool aborted = false;
+    char reason[80] = {0};
+
+    while (true) {
+        uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - start_us) / 1000);
+        if (elapsed_ms >= play_duration_ms) break;
+        float src_ms = (float)elapsed_ms / time_scale;
+        while (idx + 1 < s_count && (float)s_points[idx + 1].t_ms <= src_ms) {
+            idx++;
+        }
+        float p_rel;
+        float v_des;
+        if (idx + 1 >= s_count) {
+            p_rel = s_points[s_count - 1].pos_rel;
+            v_des = 0.0f;
+        } else {
+            uint32_t t0 = s_points[idx].t_ms;
+            uint32_t t1 = s_points[idx + 1].t_ms;
+            uint32_t dt = (t1 > t0) ? (t1 - t0) : 1;
+            float frac = (src_ms - (float)t0) / (float)dt;
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            p_rel = s_points[idx].pos_rel +
+                    (s_points[idx + 1].pos_rel - s_points[idx].pos_rel) * frac;
+            v_des = (s_points[idx + 1].pos_rel - s_points[idx].pos_rel) /
+                    ((float)dt / 1000.0f) / time_scale;
+        }
+
+        float target = wrap_target(s_first_raw + p_rel, s_pmax);
+        dm_link_set_target(target, v_des, kp, kd, 0.0f);
+
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online) {
+            snprintf(reason, sizeof(reason), "电机离线");
+            aborted = true;
+        } else if (m.fb_err >= 5) {
+            snprintf(reason, sizeof(reason), "反馈故障码=0x%X", m.fb_err);
+            aborted = true;
+        } else if (!m.enabled || dm_link_is_estopped()) {
+            snprintf(reason, sizeof(reason), "急停/失能");
+            aborted = true;
+        } else if (!dm_link_tx_healthy(axis)) {
+            snprintf(reason, sizeof(reason), "控制帧连续发送失败");
+            aborted = true;
+        }
+        if (aborted) break;
+
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5));
+    }
+
+    dm_link_set_target(0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    dm_link_disable();
+
+    if (aborted) {
+        snprintf(msg, msg_len, "轨迹回放中止: %s；已清零并失能", reason);
+        return false;
+    }
+    snprintf(msg, msg_len,
+             "轨迹回放完成: %u 点，%.1f 秒，速度缩放 %.2fx，kp=%.2f kd=%.2f；已清零并失能",
+             (unsigned)s_count,
+             (double)play_duration_ms / 1000.0,
+             (double)time_scale, (double)kp, (double)kd);
+    return true;
+}
