@@ -70,6 +70,24 @@ static float wrap_target(float pos, float pmax)
     return wrap_to_range(pos, pmax);
 }
 
+// 回放目标（play_origin + 记录相对位置）是否完全落在电机位置量程内。
+// 跨越 ±PMAX 时位置模式目标会跳变，必须拒绝，不能依赖 wrap_target 硬回绕。
+static bool trajectory_targets_fit(float origin, float *min_out, float *max_out)
+{
+    if (s_count == 0) return false;
+    float lo = origin + s_points[0].pos_rel;
+    float hi = lo;
+    for (size_t i = 1; i < s_count; i++) {
+        float p = origin + s_points[i].pos_rel;
+        if (!isfinite(p)) return false;
+        if (p < lo) lo = p;
+        if (p > hi) hi = p;
+    }
+    if (min_out) *min_out = lo;
+    if (max_out) *max_out = hi;
+    return lo >= -s_pmax - 1e-4f && hi <= s_pmax + 1e-4f;
+}
+
 static void record_task(void *arg)
 {
     (void)arg;
@@ -229,9 +247,24 @@ bool trajectory_record_stop(char *msg, size_t msg_len)
                  s_error, (unsigned)s_count, (double)duration / 1000.0);
         return false;
     }
-    snprintf(msg, msg_len, "示教记录完成%s: %u 点，%.1f 秒；请先把轴回到示教起点附近再 play",
-             s_buffer_full ? "（缓冲区已满）" : "",
-             (unsigned)s_count, (double)duration / 1000.0);
+
+    float min_rel = 0.0f, max_rel = 0.0f;
+    for (size_t i = 0; i < s_count; i++) {
+        if (i == 0 || s_points[i].pos_rel < min_rel) min_rel = s_points[i].pos_rel;
+        if (i == 0 || s_points[i].pos_rel > max_rel) max_rel = s_points[i].pos_rel;
+    }
+    float target_lo, target_hi;
+    bool targets_fit = trajectory_targets_fit(s_first_raw, &target_lo, &target_hi);
+    const char *warning = "";
+    if (max_rel - min_rel < 0.005f) {
+        warning = "；警告:几乎未动";
+    } else if (!targets_fit) {
+        warning = "；警告:目标超PMAX,play拒绝";
+    }
+    snprintf(msg, msg_len, "示教完成%s: %u点, %.1fs, 范围%.3frad%s；回起点后play",
+             s_buffer_full ? "(满)" : "",
+             (unsigned)s_count, (double)duration / 1000.0,
+             (double)(max_rel - min_rel), warning);
     return true;
 }
 
@@ -576,6 +609,14 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
         return false;
     }
 
+    float target_lo, target_hi;
+    if (!trajectory_targets_fit(m.pos, &target_lo, &target_hi)) {
+        snprintf(msg, msg_len,
+                 "回放拒绝: 轨迹目标 %.2f..%.2f 超出 ±PMAX=%.2f，位置模式不能跨量程",
+                 (double)target_lo, (double)target_hi, (double)s_pmax);
+        return false;
+    }
+
     // 轨迹里的速度可能来自手动示教；如果超过 spin 限幅，则整体慢放。
     float max_v = 0.0f;
     for (size_t i = 0; i + 1 < s_count; i++) {
@@ -646,6 +687,17 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
     // 以当前位置为原点复现相对轨迹，避免首帧目标直接跳到示教起点造成阶跃。
     float play_origin = m.pos;
 
+    float origin_lo, origin_hi;
+    if (!trajectory_targets_fit(play_origin, &origin_lo, &origin_hi)) {
+        dm_link_set_target(0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        dm_link_disable();
+        snprintf(msg, msg_len,
+                 "回放中止: 使能后轨迹目标 %.2f..%.2f 超出 ±PMAX=%.2f；已失能",
+                 (double)origin_lo, (double)origin_hi, (double)s_pmax);
+        return false;
+    }
+
     ESP_LOGI(TAG, "trajectory play: %u points, duration=%.2fs, max_v=%.2f, scale=%.2f, kp=%.2f kd=%.2f",
              (unsigned)s_count,
              (double)last_t_ms / 1000.0,
@@ -687,13 +739,16 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
 
         dm_link_get_status_axis(axis, &m);
         if (!m.online) {
-            snprintf(reason, sizeof(reason), "电机离线");
+            snprintf(reason, sizeof(reason), "电机离线/反馈超时");
             aborted = true;
         } else if (m.fb_err >= 5) {
             snprintf(reason, sizeof(reason), "反馈故障码=0x%X", m.fb_err);
             aborted = true;
-        } else if (!m.enabled || dm_link_is_estopped()) {
-            snprintf(reason, sizeof(reason), "急停/失能");
+        } else if (dm_link_is_estopped()) {
+            snprintf(reason, sizeof(reason), "急停锁存");
+            aborted = true;
+        } else if (!m.enabled) {
+            snprintf(reason, sizeof(reason), "使能丢失/反馈超时");
             aborted = true;
         } else if (!dm_link_tx_healthy(axis)) {
             snprintf(reason, sizeof(reason), "控制帧连续发送失败");
