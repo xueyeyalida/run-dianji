@@ -1,20 +1,41 @@
 #pragma once
 /*
  * 小型 NVS 配置存储：
- * - 每个轴保存 ESC_ID / MST_ID（按轴索引 key: axis0..axis7）；
- * - setid 成功后写回，下次上电在 dm_link_init_axes 之前覆盖 main.c 默认配置；
- * - 没有保存过配置时继续使用 main.c 里的默认 ID。
+ * - 每轴保存 ESC_ID / MST_ID 和默认 Kp/Kd；
+ * - 轴数量单独保存；默认 1 轴，最多 DM_LINK_MAX_AXES；
+ * - setid 成功后写回，下次上电在 dm_link_init_axes 之前使用；
+ * - 旧版只保存了 axis0..axis7 ID 的配置会自动迁移。
  */
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include "dm_link.h"
 
+#define AXIS_DEFAULT_KP 5.0f
+#define AXIS_DEFAULT_KD 0.5f
+
+typedef struct {
+    uint32_t esc_id;
+    uint32_t mst_id;
+    float kp;
+    float kd;
+} axis_config_t;
+
 void config_store_init(void);
 
-// 读取轴 ID 覆盖；没有保存或值非法时返回 false，不修改 cfg。
-bool config_store_load_axis(uint8_t axis, dm_axis_cfg_t *cfg);
+// 轴数量：默认 1；读不到时返回 1。
+uint8_t config_store_get_axis_count(void);
+bool config_store_set_axis_count(uint8_t count, char *msg, size_t msg_len);
 
-// 保存轴 ID；ids 必须已经通过 dm_link_setid 验证。
+// 每轴完整配置；没有保存过或值非法时返回 false，不修改 cfg。
+bool config_store_load_axis_config(uint8_t axis, axis_config_t *cfg);
+bool config_store_save_axis_config(uint8_t axis, const axis_config_t *cfg,
+                                   char *msg, size_t msg_len);
+
+// 默认第 0 轴 ID=0x01/0；其它轴 ID=0 表示尚未配置。
+void config_store_default_axis_config(uint8_t axis, axis_config_t *cfg);
+
+// 兼容旧调用：只读写 ID，保留已有的 kp/kd。
+bool config_store_load_axis(uint8_t axis, dm_axis_cfg_t *cfg);
 bool config_store_save_axis(uint8_t axis, uint32_t esc_id, uint32_t mst_id,
                             char *msg, size_t msg_len);

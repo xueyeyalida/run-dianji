@@ -15,10 +15,10 @@
 #define CTRL_RATE_HZ   200
 #define DEFAULT_SPIN_LIMIT_RAD_S 0.5f
 
-// 当前只配置一个轴，保持“让一台电机动起来”的验证阶段。
-// 后续每装一个机构就在这里加一项；ID 必须唯一，最多 DM_LINK_MAX_AXES 项。
-static dm_axis_cfg_t s_axis_cfgs[] = {
-    { .esc_id = DEFAULT_ESC_ID, .mst_id = DEFAULT_MST_ID },
+// 默认轴表：第 0 轴保持原来的默认 ID；其它轴由 NVS 的 axis add 配置。
+// 实际轴数量由 config_store 的 axis_count 决定，默认 1，最多 DM_LINK_MAX_AXES。
+static dm_axis_cfg_t s_axis_cfgs[DM_LINK_MAX_AXES] = {
+    [0] = { .esc_id = DEFAULT_ESC_ID, .mst_id = DEFAULT_MST_ID },
 };
 
 // ---- 可选: 上电自动安全转动测试 ----
@@ -36,20 +36,29 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "T-0008 达妙 MIT 最小驱动 (CAN1=GPIO9/10, 1Mbps)");
 
-    // 先初始化 NVS；如果之前用 setid 改过 ID，就用保存值覆盖默认配置。
+    // 先初始化 NVS；轴数量和每个轴的 ID 都从这里加载。
     config_store_init();
-    for (size_t i = 0; i < sizeof(s_axis_cfgs) / sizeof(s_axis_cfgs[0]); i++) {
-        dm_axis_cfg_t cfg = s_axis_cfgs[i];
-        if (config_store_load_axis((uint8_t)i, &cfg)) {
-            s_axis_cfgs[i] = cfg;
-            ESP_LOGI(TAG, "轴%u 使用 NVS 配置: ESC=0x%02X MST=0x%02X",
-                     (unsigned)i, (unsigned)cfg.esc_id, (unsigned)cfg.mst_id);
+    uint8_t axis_count = config_store_get_axis_count();
+    if (axis_count < 1 || axis_count > DM_LINK_MAX_AXES) axis_count = 1;
+    for (uint8_t i = 0; i < axis_count; i++) {
+        axis_config_t cfg;
+        if (config_store_load_axis_config(i, &cfg)) {
+            s_axis_cfgs[i].esc_id = cfg.esc_id;
+            s_axis_cfgs[i].mst_id = cfg.mst_id;
+            ESP_LOGI(TAG, "轴%u 使用 NVS 配置: ESC=0x%02X MST=0x%02X kp=%.2f kd=%.2f",
+                     (unsigned)i, (unsigned)cfg.esc_id, (unsigned)cfg.mst_id,
+                     (double)cfg.kp, (double)cfg.kd);
+        } else if (i > 0) {
+            ESP_LOGW(TAG, "轴%u 还没有 NVS 配置，本次只初始化前 %u 轴",
+                     (unsigned)i, (unsigned)i);
+            axis_count = i;
+            break;
         }
+        // i==0 且没有 NVS 配置时继续用 s_axis_cfgs[0] 的编译期默认 ID。
     }
 
     esp_err_t err = dm_link_init_axes(CAN1_TX_GPIO, CAN1_RX_GPIO,
-                                      s_axis_cfgs,
-                                      sizeof(s_axis_cfgs) / sizeof(s_axis_cfgs[0]));
+                                      s_axis_cfgs, axis_count);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "dm_link_init_axes 失败: %s，系统停止", esp_err_to_name(err));
         return;
