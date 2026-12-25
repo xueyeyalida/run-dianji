@@ -64,14 +64,27 @@ static bool config_valid(const axis_config_t *cfg)
            isfinite(cfg->kd) && cfg->kd >= 0.0f && cfg->kd <= 5.0f;
 }
 
+// 两个轴的 ESC_ID/MST_ID 集合有任意重叠都算冲突：控制帧按 ESC_ID 发送，
+// 反馈帧按 MST_ID 分发，交叉相同同样会导致帧被错误归属。
+static bool id_pair_conflicts(uint32_t esc_a, uint32_t mst_a,
+                              uint32_t esc_b, uint32_t mst_b)
+{
+    return esc_a == esc_b || esc_a == mst_b ||
+           mst_a == esc_b || mst_a == mst_b;
+}
+
 static bool read_axis_config(nvs_handle_t h, uint8_t axis, axis_config_t *cfg)
 {
     char key[12];
     make_key(axis, key, sizeof(key));
     size_t len = sizeof(*cfg);
     esp_err_t err = nvs_get_blob(h, key, cfg, &len);
-    if (err == ESP_OK && len == sizeof(*cfg) && config_valid(cfg)) {
-        return true;
+    if (err == ESP_OK) {
+        return len == sizeof(*cfg) && config_valid(cfg);
+    }
+    if (err != ESP_ERR_NVS_NOT_FOUND) {
+        // 新格式 key 存在但读取异常/长度不符：不静默回退到旧 key，避免用回旧 ID
+        return false;
     }
 
     // 旧版本只有 axisN 中的 ESC/MST 两个 uint32；迁移时给默认 kp/kd。
@@ -117,6 +130,27 @@ bool config_store_set_axis_count(uint8_t count, char *msg, size_t msg_len)
         snprintf(msg, msg_len, "轴数量必须为 1..%u", (unsigned)DM_LINK_MAX_AXES);
         return false;
     }
+    // 校验将要启用的每个轴都有合法配置，且 ESC/MST 互不冲突
+    axis_config_t cfgs[DM_LINK_MAX_AXES];
+    for (uint8_t i = 0; i < count; i++) {
+        if (!config_store_load_axis_config(i, &cfgs[i])) {
+            if (i != 0) {
+                snprintf(msg, msg_len, "轴%u 还没有配置，请先用 axis add 添加", (unsigned)i);
+                return false;
+            }
+            config_store_default_axis_config(0, &cfgs[0]);
+        }
+    }
+    for (uint8_t i = 0; i < count; i++) {
+        for (uint8_t j = 0; j < i; j++) {
+            if (id_pair_conflicts(cfgs[i].esc_id, cfgs[i].mst_id,
+                                  cfgs[j].esc_id, cfgs[j].mst_id)) {
+                snprintf(msg, msg_len, "轴%u 与轴%u 的 ESC/MST ID 冲突，轴数量未保存",
+                         (unsigned)i, (unsigned)j);
+                return false;
+            }
+        }
+    }
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) {
@@ -145,6 +179,31 @@ bool config_store_load_axis_config(uint8_t axis, axis_config_t *cfg)
     return ok;
 }
 
+bool config_store_id_conflicts(uint8_t self_axis, uint32_t esc_id, uint32_t mst_id)
+{
+    if (!s_ready || self_axis >= DM_LINK_MAX_AXES) return false;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
+    uint32_t limit = 1;
+    if (nvs_get_u32(h, AXIS_COUNT_KEY, &limit) != ESP_OK ||
+        limit < 1 || limit > DM_LINK_MAX_AXES) {
+        limit = 1;
+    }
+    bool conflict = false;
+    for (uint8_t i = 0; i < (uint8_t)limit && !conflict; i++) {
+        if (i == self_axis) continue;
+        axis_config_t other;
+        if (!read_axis_config(h, i, &other)) {
+            if (i != 0) continue;
+            // 轴0 没有 NVS 配置时上电会使用编译期默认 ID(0x01/0)，也要参与冲突检查
+            config_store_default_axis_config(0, &other);
+        }
+        conflict = id_pair_conflicts(esc_id, mst_id, other.esc_id, other.mst_id);
+    }
+    nvs_close(h);
+    return conflict;
+}
+
 bool config_store_save_axis_config(uint8_t axis, const axis_config_t *cfg,
                                    char *msg, size_t msg_len)
 {
@@ -154,6 +213,11 @@ bool config_store_save_axis_config(uint8_t axis, const axis_config_t *cfg,
     }
     if (axis >= DM_LINK_MAX_AXES || !config_valid(cfg)) {
         snprintf(msg, msg_len, "轴号/ID/kp/kd 非法，配置未保存");
+        return false;
+    }
+    if (config_store_id_conflicts(axis, cfg->esc_id, cfg->mst_id)) {
+        snprintf(msg, msg_len, "轴%u 的 ESC/MST ID 与其他轴冲突，配置未保存",
+                 (unsigned)axis);
         return false;
     }
     char key[12];

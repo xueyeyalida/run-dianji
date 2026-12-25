@@ -53,23 +53,29 @@ void app_main(void)
                      (unsigned)i, (unsigned)i);
             axis_count = i;
             break;
+        } else {
+            // i==0 且没有 NVS 配置时继续用 s_axis_cfgs[0] 的编译期默认 ID。
+            ESP_LOGW(TAG, "轴0 没有 NVS 配置，使用默认 ID ESC=0x%02X MST=0x%02X",
+                     (unsigned)s_axis_cfgs[0].esc_id, (unsigned)s_axis_cfgs[0].mst_id);
         }
-        // i==0 且没有 NVS 配置时继续用 s_axis_cfgs[0] 的编译期默认 ID。
     }
 
     esp_err_t err = dm_link_init_axes(CAN1_TX_GPIO, CAN1_RX_GPIO,
                                       s_axis_cfgs, axis_count);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "dm_link_init_axes 失败: %s，系统停止", esp_err_to_name(err));
+        ESP_LOGE(TAG, "dm_link_init_axes 失败: %s，系统停止；"
+                      "请检查 NVS 轴配置(axis_count/axisN ID 冲突或非法)与电机接线",
+                 esp_err_to_name(err));
         return;
     }
 
     dm_link_set_spin_limit(DEFAULT_SPIN_LIMIT_RAD_S);
-    dm_link_start(CTRL_RATE_HZ);
-
     // 从 Flash 的 traj 分区加载上次保存的轨迹；没有数据时保持空。
-    // 此时上电默认失能，Flash 读写不会发生在电机运动期间。
+    // 在启动 200Hz 控制任务之前完成 Flash 读取，避免 Flash 操作干扰控制周期；
+    // 此时上电默认失能，也不会在电机运动期间访问 Flash。
     trajectory_init();
+
+    dm_link_start(CTRL_RATE_HZ);
 
     // 200Hz 反馈遥测任务：默认禁用，不自动开始记录，不影响控制/安全逻辑；
     // 通过串口 "log on" / "log off" 控制。

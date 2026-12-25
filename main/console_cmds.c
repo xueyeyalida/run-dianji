@@ -16,7 +16,7 @@
 static const char *HELP_TEXT =
     "可用命令(help 为 console 组件内置命令):\n"
     "  status               打印当前轴最近反馈状态\n"
-    "  axis [n]             查看/选择当前轴；axis add/count/cfg/kp/kd 配置多轴\n"
+    "  axis [n]             查看/选择当前轴；axis add/count/cfg/kp/kd 配置多轴（add/count 需重启生效）\n"
     "  enable               发送使能帧（量程/模式未确认时会被拒绝）\n"
     "  disable              发送失能帧（同时清零控制目标）\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
@@ -33,7 +33,7 @@ static const char *HELP_TEXT =
     "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
     "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
     "  teach start|stop|status|clear|save|load|erase  单轴示教记录/Flash持久化（失能下 50Hz）\n"
-    "  play [kp] [kd]       回放示教轨迹（默认 kp=5.0 kd=0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
+    "  play [kp] [kd]       回放示教轨迹（默认用当前轴 NVS kp/kd，未配置为 5.0/0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
     "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
     "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
     "                       （阶跃/正弦测试：先 log on，再 enable + mit/sine）\n"
@@ -204,12 +204,15 @@ static bool axis_config_reject_if_enabled(void)
     return false;
 }
 
-static bool axis_id_conflicts_runtime(uint32_t esc_id, uint32_t mst_id)
+static bool axis_id_conflicts_runtime(uint8_t limit, uint32_t esc_id, uint32_t mst_id)
 {
-    for (uint8_t i = 0; i < dm_link_get_axis_count(); i++) {
+    uint8_t n = dm_link_get_axis_count();
+    if (limit < n) n = limit;
+    for (uint8_t i = 0; i < n; i++) {
         dm_motor_t m;
         dm_link_get_status_axis(i, &m);
-        if ((m.esc_id == esc_id) || (m.mst_id == mst_id)) {
+        if (m.esc_id == esc_id || m.esc_id == mst_id ||
+            m.mst_id == esc_id || m.mst_id == mst_id) {
             return true;
         }
     }
@@ -256,13 +259,7 @@ static int cmd_axis(int argc, char **argv)
             return 1;
         }
         if (axis_config_reject_if_enabled()) return 1;
-        for (uint8_t i = 1; i < (uint8_t)v; i++) {
-            axis_config_t cfg;
-            if (!config_store_load_axis_config(i, &cfg)) {
-                printf("拒绝: 轴%u 还没有配置，请先用 axis add 添加\n", (unsigned)i);
-                return 1;
-            }
-        }
+        // 缺配置/ID 冲突由 config_store 统一校验
         char msg[160];
         bool ok = config_store_set_axis_count((uint8_t)v, msg, sizeof(msg));
         printf("%s\n", msg);
@@ -288,12 +285,26 @@ static int cmd_axis(int argc, char **argv)
             printf("轴数量已达上限 %u\n", (unsigned)DM_LINK_MAX_AXES);
             return 1;
         }
-        if (axis_id_conflicts_runtime((uint32_t)esc, (uint32_t)mst)) {
+        // 0..saved_count-1 必须都已配置，否则上电初始化会截断或漏掉轴
+        for (uint8_t i = 1; i < saved_count; i++) {
+            axis_config_t tmp;
+            if (!config_store_load_axis_config(i, &tmp)) {
+                printf("拒绝: 轴%u 缺少 NVS 配置，当前 NVS 轴数量(%u)与配置不一致；"
+                       "请先用 axis count 修正或重新添加\n",
+                       (unsigned)i, (unsigned)saved_count);
+                return 1;
+            }
+        }
+        if (axis_id_conflicts_runtime(saved_count, (uint32_t)esc, (uint32_t)mst)) {
             printf("拒绝: ESC_ID/MST_ID 与当前轴冲突\n");
             return 1;
         }
+        // 目标槽位已有旧配置时保留其 kp/kd，只更新 ID；ID 与 NVS 其它轴的冲突在
+        // config_store_save_axis_config 内统一检查。
         axis_config_t cfg;
-        config_store_default_axis_config(saved_count, &cfg);
+        if (!config_store_load_axis_config(saved_count, &cfg)) {
+            config_store_default_axis_config(saved_count, &cfg);
+        }
         cfg.esc_id = (uint32_t)esc;
         cfg.mst_id = (uint32_t)mst;
         char msg[160];
@@ -548,7 +559,9 @@ static int cmd_setid(int argc, char **argv)
     char *end1 = NULL, *end2 = NULL;
     long esc = strtol(argv[1], &end1, 0);
     long mst = strtol(argv[2], &end2, 0);
-    if (*end1 != '\0' || *end2 != '\0' || esc <= 0 || esc > 0x7FE || mst < 0 || mst > 0x7FE) {
+    if (end1 == argv[1] || end2 == argv[2] ||
+        *end1 != '\0' || *end2 != '\0' ||
+        esc <= 0 || esc > 0x7FE || mst < 0 || mst > 0x7FE) {
         printf("参数非法: esc_id 须为 1..0x7FE，mst_id 须为 0..0x7FE，且不能有多余字符\n");
         return 1;
     }
@@ -568,7 +581,7 @@ static int cmd_setid(int argc, char **argv)
             printf("下次上电会使用新的 ID，不需要重新编译 main.c。\n");
         } else {
             printf("警告: 电机 ID 已保存，但固件本机配置保存失败: %s\n", cfg_msg);
-            printf("下次上电可能回退到 main.c 的默认 ID，请检查 NVS。\n");
+            printf("下次上电该轴会使用旧的 NVS 配置或默认 ID，请检查 NVS。\n");
         }
     }
     return ok ? 0 : 1;
@@ -921,16 +934,16 @@ static int cmd_play(int argc, char **argv)
         printf("没有可用轨迹，请先 teach start / 手动移动 / teach stop\n");
         return 1;
     }
+    if (argc > 3) {
+        printf("用法: play [kp] [kd]（默认使用当前轴 NVS kp/kd）\n");
+        return 1;
+    }
     float kp = AXIS_DEFAULT_KP;
     float kd = AXIS_DEFAULT_KD;
     axis_config_t cfg;
     if (config_store_load_axis_config(dm_link_get_active_axis(), &cfg)) {
         kp = cfg.kp;
         kd = cfg.kd;
-    }
-    if (argc > 3) {
-        printf("用法: play [kp] [kd]（默认使用当前轴 NVS kp/kd）\n");
-        return 1;
     }
     if (argc >= 2 && !parse_float_strict(argv[1], &kp)) {
         printf("参数非法: kp 必须是有限数字\n");

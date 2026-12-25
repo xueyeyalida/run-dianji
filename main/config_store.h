@@ -32,6 +32,9 @@ bool config_store_load_axis_config(uint8_t axis, axis_config_t *cfg);
 bool config_store_save_axis_config(uint8_t axis, const axis_config_t *cfg,
                                    char *msg, size_t msg_len);
 
+// 新 ESC/MST ID 是否与 NVS 中其它会启用的轴（含轴0默认 ID）冲突。
+bool config_store_id_conflicts(uint8_t self_axis, uint32_t esc_id, uint32_t mst_id);
+
 // 默认第 0 轴 ID=0x01/0；其它轴 ID=0 表示尚未配置。
 void config_store_default_axis_config(uint8_t axis, axis_config_t *cfg);
 

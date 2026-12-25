@@ -323,7 +323,12 @@ bool trajectory_save(char *msg, size_t msg_len)
     hdr.first_raw = s_first_raw;
     hdr.data_crc32 = esp_crc32_le(0, (const uint8_t *)s_points, (uint32_t)data_len);
 
-    esp_err_t err = esp_partition_erase_range(part, 0, part->size);
+    // 只擦除本次要写入的范围（按 4KB 扇区向上取整），避免整分区擦除长时间
+    // 关闭 Flash cache 拖慢控制/接收任务。
+    size_t erase_len = TRAJ_FLASH_HEADER_SIZE + data_len;
+    erase_len = (erase_len + 4095u) & ~(size_t)4095u;
+    if (erase_len > part->size) erase_len = part->size;
+    esp_err_t err = esp_partition_erase_range(part, 0, erase_len);
     if (err != ESP_OK) {
         snprintf(msg, msg_len, "擦除轨迹分区失败: %s", esp_err_to_name(err));
         return false;
@@ -374,7 +379,7 @@ bool trajectory_load(char *msg, size_t msg_len)
         hdr.axis >= dm_link_get_axis_count() ||
         !isfinite(hdr.pmax) || hdr.pmax <= 0.0f ||
         !isfinite(hdr.first_raw) ||
-        hdr.sample_ms == 0) {
+        hdr.sample_ms != TRAJ_SAMPLE_MS) {
         snprintf(msg, msg_len, "Flash 轨迹头无效或版本不匹配");
         return false;
     }
@@ -404,7 +409,25 @@ bool trajectory_load(char *msg, size_t msg_len)
     }
     err = esp_partition_read(part, TRAJ_FLASH_HEADER_SIZE, s_points, data_len);
     if (err != ESP_OK) {
-        snprintf(msg, msg_len, "读取轨迹数据失败: %s", esp_err_to_name(err));
+        // s_points 可能已被部分覆盖，清空 RAM 轨迹避免留下半新半旧的数据
+        s_count = 0;
+        snprintf(s_error, sizeof(s_error), "Flash 轨迹读取失败");
+        snprintf(msg, msg_len, "读取轨迹数据失败: %s，已清空 RAM 轨迹",
+                 esp_err_to_name(err));
+        return false;
+    }
+    // 校验数据点：首点 t=0、时间戳严格递增、位置有限，避免坏数据进入回放
+    bool points_ok = (s_points[0].t_ms == 0) && isfinite(s_points[0].pos_rel);
+    for (size_t i = 1; points_ok && i < (size_t)hdr.point_count; i++) {
+        if (s_points[i].t_ms <= s_points[i - 1].t_ms ||
+            !isfinite(s_points[i].pos_rel)) {
+            points_ok = false;
+        }
+    }
+    if (!points_ok) {
+        s_count = 0;
+        snprintf(s_error, sizeof(s_error), "Flash 轨迹数据非法");
+        snprintf(msg, msg_len, "Flash 轨迹数据非法，已丢弃（RAM 轨迹已清空）");
         return false;
     }
 
@@ -435,7 +458,10 @@ bool trajectory_erase(char *msg, size_t msg_len)
                  TRAJ_FLASH_PARTITION);
         return false;
     }
-    esp_err_t err = esp_partition_erase_range(part, 0, part->size);
+    // 只擦除头部扇区使 magic 失效即可（load 会判定为没有数据），避免整分区擦除
+    // 长时间占用 Flash。
+    size_t erase_len = (part->size < 4096) ? part->size : 4096;
+    esp_err_t err = esp_partition_erase_range(part, 0, erase_len);
     if (err != ESP_OK) {
         snprintf(msg, msg_len, "擦除轨迹分区失败: %s", esp_err_to_name(err));
         return false;

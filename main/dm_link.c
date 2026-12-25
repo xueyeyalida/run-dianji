@@ -373,9 +373,13 @@ esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
             return ESP_ERR_INVALID_ARG;
         }
         for (size_t j = 0; j < i; j++) {
-            if (axes[i].mst_id == axes[j].mst_id ||
-                axes[i].esc_id == axes[j].esc_id) {
-                ESP_LOGE(TAG, "轴%u 与轴%u ID 重复，无法区分反馈", (unsigned)i, (unsigned)j);
+            // 控制帧按 ESC_ID 发送、反馈帧按 MST_ID 分发；ESC 与 MST 交叉相同
+            // 也会让帧被错误归属到另一轴，这里按整体不重复校验。
+            if (axes[i].esc_id == axes[j].esc_id ||
+                axes[i].esc_id == axes[j].mst_id ||
+                axes[i].mst_id == axes[j].esc_id ||
+                axes[i].mst_id == axes[j].mst_id) {
+                ESP_LOGE(TAG, "轴%u 与轴%u ID 重复，无法区分收发帧", (unsigned)i, (unsigned)j);
                 return ESP_ERR_INVALID_ARG;
             }
         }
