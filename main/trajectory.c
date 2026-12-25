@@ -220,6 +220,10 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
         snprintf(msg, msg_len, "没有可用轨迹（至少需要 2 个点）");
         return false;
     }
+    if (s_error[0] != '\0') {
+        snprintf(msg, msg_len, "示教记录有错误，拒绝回放: %s；请重新示教或 teach clear", s_error);
+        return false;
+    }
     if (axis != s_axis) {
         snprintf(msg, msg_len, "轨迹由轴%u记录，当前轴是轴%u", (unsigned)s_axis, (unsigned)axis);
         return false;
