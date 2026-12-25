@@ -166,7 +166,7 @@ dm> disable
 - `spin <rad/s>` 使用 MIT 恒速：`kp=0, kd=0.5, v_des=<值>`；**限幅 0.5 rad/s**。
 - `stop` 把速度目标归零并用 `kd=0.5` 阻尼保持，不发送失能帧。
 - `disable` 发送失能帧并清零目标；再次 `enable` 前目标保持为 0。
-- `status` 显示 ESC_ID/MST_ID、在线状态、反馈 ERR、位置/速度/力矩/温度，以及读到的 PMAX/VMAX/TMAX。
+- `status` 显示 ESC_ID/MST_ID、在线状态、反馈 ERR、位置/速度/力矩/温度，以及读到的 PMAX/VMAX/TMAX；新增 `TWAI RX队列丢帧累计`，正常应为 0，持续增长说明总线/队列压力异常。
 - 还有 `pos <rad>`（kp=5.0）、`zero`（当前角度存零，危险）、`clearerr`、`setid <esc> <mst>`（写 ID 并保存；前提是当前 ID 已能和固件对上）。
 - `setid` 成功后会把当前轴 ID 保存到 NVS；重启后自动恢复，不需要重新编译 `main.c`。
 

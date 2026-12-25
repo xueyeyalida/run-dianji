@@ -32,6 +32,9 @@ esp_err_t twai_bus_receive(twai_message_t *msg,
 // 反初始化：停止并删除 TWAI 节点、释放内部队列/互斥锁。供 dm_link 初始化失败回滚使用。
 esp_err_t twai_bus_deinit(void);
 
+// ISR 里因 RX 队列满而丢弃的帧累计数（仅诊断用）。
+uint32_t twai_bus_rx_drops(void);
+
 #ifdef __cplusplus
 }
 #endif

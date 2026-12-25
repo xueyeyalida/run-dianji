@@ -12,6 +12,11 @@
 
 static const char *TAG = "dm_link";
 
+// 控制/回放/正弦/多圈/遥测都依赖 pdMS_TO_TICKS(5)；tick<1000Hz 时它等于 0，
+// ctrl_task 会被悄悄降成 100Hz，其余任务变成忙循环。
+_Static_assert(configTICK_RATE_HZ >= 1000,
+               "需要 CONFIG_FREERTOS_HZ>=1000 才能保证 200Hz 控制周期");
+
 typedef struct {
     float p_des, v_des, kp, kd, t_ff;
 } ctrl_target_t;
@@ -227,8 +232,14 @@ static void rx_task(void *arg)
         uint8_t fb_id_nibble = msg.data[0] & 0x0F;
         uint8_t expect_nibble = (uint8_t)(esc_id_snapshot & 0x0F);
         if (fb_id_nibble != expect_nibble) {
-            ESP_LOGW(TAG, "轴%d: 反馈帧数据ID低4位(%u)与ESC_ID低4位(%u)不符，仍按反馈处理",
-                     axis, fb_id_nibble, expect_nibble);
+            // 每个反馈帧都会走到这里(200Hz×轴数)，必须限频，避免日志阻塞 rx_task。
+            static int64_t s_nibble_warn_us[DM_LINK_MAX_AXES];
+            if (s_nibble_warn_us[axis] == 0 || now_us - s_nibble_warn_us[axis] > 5000000) {
+                s_nibble_warn_us[axis] = now_us;
+                ESP_LOGW(TAG, "轴%d: 反馈帧数据ID低4位(%u)与ESC_ID低4位(%u)不符，仍按反馈处理"
+                              "(该警告每 5 秒最多一次)",
+                         axis, fb_id_nibble, expect_nibble);
+            }
         }
 
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);

@@ -3,6 +3,7 @@
 #include "config_store.h"
 #include "trajectory.h"
 #include "telemetry.h"
+#include "twai_bus.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -483,6 +484,7 @@ static int cmd_status(int argc, char **argv)
            m.p_max, m.v_max, m.t_max, dm_link_get_spin_limit());
     printf("遥测(log): %s\n", telemetry_is_enabled() ? "on (200Hz, 前缀 TEL,)" : "off");
     printf("急停锁存: %s\n", dm_link_is_estopped() ? "ON（estop clear 解除）" : "OFF");
+    printf("TWAI RX队列丢帧累计: %u\n", (unsigned)twai_bus_rx_drops());
     printf("运动任务: %s%s\n", s_job_busy ? "RUNNING " : "IDLE",
            s_job_busy ? motion_job_name(s_job.kind) : "");
     printf("示教记录: %s，轨迹点=%u\n",

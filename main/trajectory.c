@@ -333,10 +333,11 @@ bool trajectory_save(char *msg, size_t msg_len)
         snprintf(msg, msg_len, "擦除轨迹分区失败: %s", esp_err_to_name(err));
         return false;
     }
-    err = esp_partition_write(part, 0, &hdr, sizeof(hdr));
+    // 先写数据、最后写头(含 magic)：头是提交记录，写到一半掉电时
+    // 擦除后的 magic 仍是 0xFF，load 会判定为"没有数据"，不会读到半成品。
+    err = esp_partition_write(part, TRAJ_FLASH_HEADER_SIZE, s_points, data_len);
     if (err == ESP_OK) {
-        err = esp_partition_write(part, TRAJ_FLASH_HEADER_SIZE,
-                                  s_points, data_len);
+        err = esp_partition_write(part, 0, &hdr, sizeof(hdr));
     }
     if (err != ESP_OK) {
         snprintf(msg, msg_len, "写入轨迹失败: %s", esp_err_to_name(err));

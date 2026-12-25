@@ -46,6 +46,7 @@ static SemaphoreHandle_t s_tx_mutex = NULL;
 
 static int64_t s_last_recover_attempt_us = 0;
 static int64_t s_last_send_fail_log_us = 0;
+static volatile uint32_t s_rx_drops = 0; /* ISR 内 RX 队列满导致的丢帧计数 */
 
 typedef struct {
     twai_frame_t frame;
@@ -163,7 +164,9 @@ static bool IRAM_ATTR rx_done_cb(
     BaseType_t high_task_woken = pdFALSE;
 
     /* RX 队列满时丢弃当前帧，ISR 内不阻塞。 */
-    xQueueSendFromISR(queue, &msg, &high_task_woken);
+    if (xQueueSendFromISR(queue, &msg, &high_task_woken) != pdTRUE) {
+        s_rx_drops++;
+    }
 
     return high_task_woken == pdTRUE;
 }
@@ -497,4 +500,9 @@ esp_err_t twai_bus_receive(twai_message_t *msg,
     }
 
     return ESP_OK;
+}
+
+uint32_t twai_bus_rx_drops(void)
+{
+    return s_rx_drops;
 }
