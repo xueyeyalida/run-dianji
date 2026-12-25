@@ -20,12 +20,22 @@ typedef struct {
 void config_store_init(void)
 {
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "NVS 需要擦除重建: %s", esp_err_to_name(err));
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
+        // 无空闲页只能擦除重建，否则 NVS 无法继续写入。
+        ESP_LOGW(TAG, "NVS 无空闲页，擦除重建: %s", esp_err_to_name(err));
         err = nvs_flash_erase();
         if (err == ESP_OK) {
             err = nvs_flash_init();
         }
+    } else if (err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        // 版本不兼容通常是更新固件写过 NVS；整片擦除会丢失轴 ID/kp/kd/轴数量。
+        // 这里保守处理：不自动擦除，按默认 1 轴启动，保留 NVS 数据待人工处理。
+        ESP_LOGE(TAG, "NVS 版本不兼容(%s)，为避免擦除轴配置本次不自动整片擦除；"
+                      "将以默认 1 轴配置启动，NVS 配置暂不可用。"
+                      "如确认要清空 NVS，请手动执行 idf.py erase-flash 后重新烧录",
+                 esp_err_to_name(err));
+        s_ready = false;
+        return;
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "NVS 初始化失败: %s；将只使用 main.c 默认配置",
@@ -164,7 +174,7 @@ bool config_store_set_axis_count(uint8_t count, char *msg, size_t msg_len)
         snprintf(msg, msg_len, "保存轴数量失败: %s", esp_err_to_name(err));
         return false;
     }
-    snprintf(msg, msg_len, "轴数量已保存为 %u；需要重启后生效", (unsigned)count);
+    snprintf(msg, msg_len, "轴数量已保存为 %u；与当前运行轴数量不同时需重启后生效", (unsigned)count);
     return true;
 }
 

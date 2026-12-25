@@ -16,7 +16,7 @@
 static const char *HELP_TEXT =
     "可用命令(help 为 console 组件内置命令):\n"
     "  status               打印当前轴最近反馈状态\n"
-    "  axis [n]             查看/选择当前轴；axis add/count/cfg/kp/kd 配置多轴（add/count 需重启生效）\n"
+    "  axis [n]             查看/选择当前轴；axis add/count/cfg/kp/kd 配置多轴（add/count 写 NVS 后需重启生效；kp/kd 可写 axis kp [n] <v>）\n"
     "  enable               发送使能帧（量程/模式未确认时会被拒绝）\n"
     "  disable              发送失能帧（同时清零控制目标）\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
@@ -222,21 +222,29 @@ static bool axis_id_conflicts_runtime(uint8_t limit, uint32_t esc_id, uint32_t m
 static int cmd_axis(int argc, char **argv)
 {
     uint8_t count = dm_link_get_axis_count();
-    if (count == 0) {
-        printf("dm_link 尚未初始化（轴数量=0），请检查初始化日志\n");
-        return 1;
-    }
+    uint8_t saved_total = config_store_get_axis_count();
     if (motion_reject_if_busy()) {
         return 1;
     }
     if (argc == 1) {
-        printf("轴数量=%u 当前轴=%u\n", (unsigned)count, (unsigned)dm_link_get_active_axis());
-        for (uint8_t i = 0; i < count; i++) {
-            dm_motor_t m;
-            dm_link_get_status_axis(i, &m);
-            printf("  轴%u: ESC_ID=0x%02X MST_ID=0x%02X online=%s enabled=%s\n",
-                   (unsigned)i, (unsigned)m.esc_id, (unsigned)m.mst_id,
-                   m.online ? "yes" : "no", m.enabled ? "yes" : "no");
+        printf("运行轴数量=%u 当前轴=%u NVS保存轴数量=%u\n",
+               (unsigned)count, (unsigned)dm_link_get_active_axis(),
+               (unsigned)saved_total);
+        if (count == 0) {
+            printf("dm_link 尚未初始化（轴数量=0），请检查初始化日志；"
+                   "可用 axis count/add/cfg 修正 NVS 后重启\n");
+        } else {
+            for (uint8_t i = 0; i < count; i++) {
+                dm_motor_t m;
+                dm_link_get_status_axis(i, &m);
+                printf("  轴%u: ESC_ID=0x%02X MST_ID=0x%02X online=%s enabled=%s\n",
+                       (unsigned)i, (unsigned)m.esc_id, (unsigned)m.mst_id,
+                       m.online ? "yes" : "no", m.enabled ? "yes" : "no");
+            }
+            if (saved_total != count) {
+                printf("注意: NVS 轴数量(%u)与当前运行(%u)不一致，NVS 改动需重启后生效\n",
+                       (unsigned)saved_total, (unsigned)count);
+            }
         }
         return 0;
     }
@@ -263,6 +271,10 @@ static int cmd_axis(int argc, char **argv)
         char msg[160];
         bool ok = config_store_set_axis_count((uint8_t)v, msg, sizeof(msg));
         printf("%s\n", msg);
+        if (ok && (uint8_t)v != count) {
+            printf("当前运行轴数量仍为 %u，重启后变为 %u。\n",
+                   (unsigned)count, (unsigned)v);
+        }
         return ok ? 0 : 1;
     }
 
@@ -281,6 +293,10 @@ static int cmd_axis(int argc, char **argv)
         }
         if (axis_config_reject_if_enabled()) return 1;
         uint8_t saved_count = config_store_get_axis_count();
+        if (saved_count != count) {
+            printf("注意: NVS 轴数量=%u 与当前运行=%u 不一致；本次按 NVS 配置继续，完成后仍需重启生效\n",
+                   (unsigned)saved_count, (unsigned)count);
+        }
         if (saved_count >= DM_LINK_MAX_AXES) {
             printf("轴数量已达上限 %u\n", (unsigned)DM_LINK_MAX_AXES);
             return 1;
@@ -315,11 +331,15 @@ static int cmd_axis(int argc, char **argv)
         printf("%s\n", msg);
         if (!config_store_set_axis_count(saved_count + 1, msg, sizeof(msg))) {
             printf("%s\n", msg);
+            printf("轴%u 的 ID 已写入 NVS，但轴数量仍为 %u，重启不会启用该轴；"
+                   "请重试 axis add 或 axis count\n",
+                   (unsigned)saved_count, (unsigned)saved_count);
             return 1;
         }
         printf("%s\n", msg);
-        printf("轴%u 已添加；重启后生效。提示: 先用 setid/驱动器工具把电机 ID 改成这个值。\n",
-               (unsigned)saved_count);
+        printf("轴%u 已添加；NVS 轴数量=%u（当前运行=%u），重启后生效。"
+               "提示: 先用 setid/驱动器工具把电机 ID 改成这个值。\n",
+               (unsigned)saved_count, (unsigned)(saved_count + 1), (unsigned)count);
         return 0;
     }
 
@@ -351,13 +371,26 @@ static int cmd_axis(int argc, char **argv)
     }
 
     if (strcmp(argv[1], "kp") == 0 || strcmp(argv[1], "kd") == 0) {
-        if (argc != 3) {
-            printf("用法: axis kp <v> | axis kd <v>\n");
+        if (argc != 3 && argc != 4) {
+            printf("用法: axis kp [n] <v> | axis kd [n] <v>（不带 n 时作用于当前轴）\n");
             return 1;
         }
         if (axis_config_reject_if_enabled()) return 1;
+        uint8_t idx = dm_link_get_active_axis();
+        const char *val_str = argv[2];
+        if (argc == 4) {
+            char *end = NULL;
+            long a = strtol(argv[2], &end, 0);
+            if (end == argv[2] || *end != '\0' ||
+                a < 0 || a >= DM_LINK_MAX_AXES) {
+                printf("轴号必须为 0..%u\n", (unsigned)(DM_LINK_MAX_AXES - 1));
+                return 1;
+            }
+            idx = (uint8_t)a;
+            val_str = argv[3];
+        }
         float v;
-        if (!parse_float_strict(argv[2], &v)) {
+        if (!parse_float_strict(val_str, &v)) {
             printf("参数非法: 必须是有限数字\n");
             return 1;
         }
@@ -367,26 +400,46 @@ static int cmd_axis(int argc, char **argv)
             printf("范围: kp 0..500，kd 0..5\n");
             return 1;
         }
-        uint8_t idx = dm_link_get_active_axis();
         axis_config_t cfg;
         if (!config_store_load_axis_config(idx, &cfg)) {
             dm_motor_t m;
+            memset(&m, 0, sizeof(m));
             dm_link_get_status_axis(idx, &m);
-            config_store_default_axis_config(idx, &cfg);
-            cfg.esc_id = m.esc_id;
-            cfg.mst_id = m.mst_id;
+            if (m.esc_id > 0) {
+                config_store_default_axis_config(idx, &cfg);
+                cfg.esc_id = m.esc_id;
+                cfg.mst_id = m.mst_id;
+            } else if (idx == 0) {
+                config_store_default_axis_config(0, &cfg);
+            } else {
+                printf("拒绝: 轴%u 还没有 NVS 配置，请先 axis add 添加该轴后再设置 kp/kd\n",
+                       (unsigned)idx);
+                return 1;
+            }
         }
         if (is_kp) cfg.kp = v; else cfg.kd = v;
         char msg[160];
         bool ok = config_store_save_axis_config(idx, &cfg, msg, sizeof(msg));
         printf("%s\n", msg);
-        if (ok) printf("play 不带参数时，下次会用这组 kp/kd。\n");
+        if (ok) {
+            if (idx == dm_link_get_active_axis()) {
+                printf("play 不带参数时，下次会用这组 kp/kd。\n");
+            } else {
+                printf("轴%u 的默认 kp/kd 已保存；该轴成为当前轴时，play 不带参数会使用它。\n",
+                       (unsigned)idx);
+            }
+        }
         return ok ? 0 : 1;
     }
 
     if (argc != 2) {
         printf("用法: axis [n] | axis count [n] | axis add <esc> <mst> | "
-               "axis cfg [n] | axis kp <v> | axis kd <v>\n");
+               "axis cfg [n] | axis kp [n] <v> | axis kd [n] <v>\n");
+        return 1;
+    }
+    if (count == 0) {
+        printf("dm_link 尚未初始化（轴数量=0），无法选择轴；"
+               "请先用 axis count/add/cfg 修正 NVS 配置后重启\n");
         return 1;
     }
     char *end = NULL;
@@ -983,7 +1036,7 @@ void console_cmds_register(void)
 
     register_cmd("cmdlist", "打印中文命令清单", &cmd_help2);
     register_cmd("status", "打印当前轴状态", &cmd_status);
-    register_cmd("axis", "axis [n]|count|add|cfg|kp|kd 多轴配置/选择", &cmd_axis);
+    register_cmd("axis", "axis [n]|count|add|cfg|kp [n]|kd [n] 多轴配置/选择", &cmd_axis);
     register_cmd("enable", "发送使能帧", &cmd_enable);
     register_cmd("disable", "发送失能帧", &cmd_disable);
     register_cmd("spin", "spin <rad/s> 恒速转动", &cmd_spin);

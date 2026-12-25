@@ -105,20 +105,23 @@ idf.py -p COMx flash monitor
 ## 电机 ID 与模式
 
 - 固件默认：**ESC_ID = 0x01，MST_ID = 0x00**（见 `main/main.c`）。
-- 用串口 `setid <esc> <mst>` 改 ID 成功后，会同时写入电机并保存到 NVS；下次上电会优先使用 NVS 中按轴保存的 ID，不需要重新编译 `main.c`。
+- 用串口 `setid <esc> <mst>` 改 ID 成功后，会同时写入电机并保存到 NVS（保留该轴已有 kp/kd）；下次上电会优先使用 NVS 中按轴保存的 ID，不需要重新编译 `main.c`。若电机保存成功但 NVS 保存失败，命令会打印警告，下次上电该轴会回到旧 NVS 配置或默认 ID。
 - 没有保存过配置时继续使用 `main.c` 的默认值。当前优先读 `cfg0`..`cfg7`，旧版的 `axis0`..`axis7` ID key 会自动迁移；轴数量由 `axis_count` 保存，默认 1 轴，最多 8 轴。
-- 运行期新增轴：
+- NVS 初始化：分区无空闲页时会擦除重建；若遇到 `ESP_ERR_NVS_NEW_VERSION_FOUND`（NVS 版本不兼容），固件**不会自动整片擦除**，而是按默认 1 轴启动并在日志报错，避免丢失轴 ID/kp/kd；确认要清空时手动执行 `idf.py erase-flash` 后重新烧录。
+- 运行期新增/修改轴配置：
 
 ```text
-axis add <esc_id> <mst_id>   # 追加一个轴，保存后重启生效
-axis count                  # 查看保存的轴数量
-axis count <n>              # 修改轴数量，保存后重启生效
+axis add <esc_id> <mst_id>   # 追加一个轴（写入 NVS），保存后重启生效
+axis count                  # 查看 NVS 保存的轴数量和当前运行轴数量
+axis count <n>              # 修改 NVS 轴数量，保存后重启生效
 axis cfg [n]                # 查看指定轴保存的 ID/kp/kd
-axis kp <v>
-axis kd <v>                 # 修改当前轴默认 kp/kd，play 不带参数时使用
+axis kp [n] <v>
+axis kd [n] <v>              # 修改指定轴（缺省当前轴）默认 kp/kd，play 不带参数时使用
 ```
 
+- `axis add`/`axis count` 只写 NVS，运行期轴数量要重启后才变化；修改配置前要求所有轴失能。存在“NVS 已保存但尚未重启生效”的状态时，`axis` / `axis count` 会同时显示 NVS 轴数量和当前运行轴数量，再次 `axis add` 会按 NVS 轴数量继续追加。
 - 增加第二轴时 ESC_ID/MST_ID 必须和已有轴都不同（MST_ID=0 不能重复）；改完后重启，再用 `axis 1` 选择。电机本身的 ID 仍用 `setid` 或达妙工具写入。
+- 如果上电时因 NVS 中 ESC/MST 交叉冲突导致 `dm_link_init_axes` 失败，控制台仍会启动（运行轴数量=0），可先用 `axis count 1` 降到 1 轴，再用 `axis add <esc> <mst>` 重新写入冲突轴配置后重启（或修正 NVS）；冲突检查保持严格，不会自动放宽。
 - 上电流程：初始化 CAN1 → 读 PMAX/VMAX/TMAX（读失败或读数非法会标记 `ranges_ok=false`，之后拒绝 `enable`）→ 发失能 → 写 `CTRL_MODE=1`（MIT）→ **保持失能**，等待你手动 `enable`。
 - `S3519/S2325` 是电机 + DM3520 驱动器；`J4340P/J6248P` 为集成驱动。J 系列手册明确列出 `FF..FC/FF..FD/FF..FE/FF..FB` 特殊帧；S 系列网页手册没有展开这一节，按同协议族实现，**首次上电需确认 S 系列是否接受这些使能/存零/清错帧**。
 
@@ -133,7 +136,7 @@ axis kd <v>                 # 修改当前轴默认 kp/kd，play 不带参数时
   axis 0        选择轴0；之后 enable/mit/pos/sine/turns 等命令都作用于它
   status        打印当前轴状态
   ```
-- 新增轴（保存后重启）：`axis add <esc_id> <mst_id>`；修改数量：`axis count <n>`；每轴 kp/kd：`axis kp <v>` / `axis kd <v>`。配置命令修改 NVS 前要求所有轴失能。
+- 新增轴（保存后重启）：`axis add <esc_id> <mst_id>`；修改数量：`axis count <n>`；每轴 kp/kd：`axis kp [n] <v>` / `axis kd [n] <v>`（省略 n 为当前轴）。配置命令修改 NVS 前要求所有轴失能。
 - 当前 `axis` 选择只影响命令接口；控制任务始终遍历全部轴。遥测（TEL 行）目前仍只输出**当前轴**。
 - 端到端多轴记录和同步回放还没写；当前示教/回放仍只针对当前轴和一条轨迹。**多电机同时运行的时序、总线负载和整机安全尚未实机验证。**
 
@@ -273,7 +276,7 @@ play [kp] [kd]
 当前限制：
 
 - 轨迹最多 6000 点、约 120 秒；RAM 中保留当前轨迹，Flash `traj` 分区保存一份轨迹（256KB）。
-- Flash 保存/加载/擦除期间必须所有电机失能，避免 Flash 操作拖慢 200Hz 控制；上电自动加载发生在默认失能阶段。
+- Flash 保存/加载/擦除期间必须所有电机失能（命令和固件都会拒绝电机使能时操作），以降低 Flash 擦写关闭 cache 对 200Hz 控制/RX 的抖动影响；上电自动加载发生在默认失能阶段。当前实现只做“要求全轴失能 + 按需擦除扇区”，不暂停 ctrl_task，避免引入高风险的控制状态切换。
 - 轨迹记录的是相对示教起点的位置，位置跨过 PMAX 时按电机量程回绕处理；回放要求当前轴与示教起点相差不超过 0.2 rad，并以当前位置为原点复现相对轨迹，避免首帧目标跳变。
 - 示教时如果手动速度超过当前 spin 限幅，回放时会整体慢放，保持速度前馈不超过限幅；慢放后总时长超过 1 小时会拒绝回放。
 - 轨迹缓冲区满（6000 点）会自动停止记录，但已记录的数据仍可回放；示教中触发急停/电机使能/离线/反馈故障会中止记录并禁止回放。

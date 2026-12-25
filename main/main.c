@@ -32,6 +32,28 @@ static dm_axis_cfg_t s_axis_cfgs[DM_LINK_MAX_AXES] = {
 
 static const char *TAG = "app_main";
 
+static void start_console(void)
+{
+    // ---- USB Serial/JTAG 控制台 ----
+    esp_console_repl_t *repl = NULL;
+    esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    repl_config.prompt = "dm>";
+    repl_config.max_cmdline_length = 256;
+
+    esp_console_dev_usb_serial_jtag_config_t hw_config =
+        ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+
+    ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&hw_config, &repl_config, &repl));
+
+    console_cmds_register();
+
+    ESP_ERROR_CHECK(esp_console_start_repl(repl));
+
+    ESP_LOGW(TAG, "控制台已启动。输入 help 查看命令；enable 之后再 spin/pos，"
+                  "或输入 safespin 做一次 0.2rad/s/3秒的安全低速转动测试。"
+                  "输入 log on 可开启200Hz反馈遥测(默认关闭，不影响电机)。");
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "T-0008 达妙 MIT 最小驱动 (CAN1=GPIO9/10, 1Mbps)");
@@ -64,8 +86,11 @@ void app_main(void)
                                       s_axis_cfgs, axis_count);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "dm_link_init_axes 失败: %s，系统停止；"
-                      "请检查 NVS 轴配置(axis_count/axisN ID 冲突或非法)与电机接线",
-                 esp_err_to_name(err));
+                      "请检查 NVS 轴配置(axis_count/axisN ID 冲突或非法)与电机接线。"
+                      "控制台仍会启动：可用 axis cfg/count/add 修正 NVS 后重启"
+                      "(例如先 axis count 1 降到 1 轴，再 axis add <esc> <mst> 重写冲突轴；"
+                      "冲突检查不会放宽)", esp_err_to_name(err));
+        start_console();
         return;
     }
 
@@ -101,22 +126,5 @@ void app_main(void)
     }
 #endif
 
-    // ---- USB Serial/JTAG 控制台 ----
-    esp_console_repl_t *repl = NULL;
-    esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
-    repl_config.prompt = "dm>";
-    repl_config.max_cmdline_length = 256;
-
-    esp_console_dev_usb_serial_jtag_config_t hw_config =
-        ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
-
-    ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&hw_config, &repl_config, &repl));
-
-    console_cmds_register();
-
-    ESP_ERROR_CHECK(esp_console_start_repl(repl));
-
-    ESP_LOGW(TAG, "上电默认失能电机。输入 help 查看命令；enable 之后再 spin/pos，"
-                  "或输入 safespin 做一次 0.2rad/s/3秒的安全低速转动测试。"
-                  "输入 log on 可开启200Hz反馈遥测(默认关闭，不影响电机)。");
+    start_console();
 }
