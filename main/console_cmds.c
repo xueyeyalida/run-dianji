@@ -31,7 +31,7 @@ static const char *HELP_TEXT =
     "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff]\n"
     "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
     "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
-    "  teach start|stop|status|clear  单轴示教记录（失能下 50Hz 记录位置）\n"
+    "  teach start|stop|status|clear|save|load|erase  单轴示教记录/Flash持久化（失能下 50Hz）\n"
     "  play [kp] [kd]       回放示教轨迹（默认 kp=5.0 kd=0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
     "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
     "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
@@ -678,7 +678,7 @@ static int cmd_teach(int argc, char **argv)
 {
     char msg[192];
     if (argc != 2) {
-        printf("用法: teach start | teach stop | teach status | teach clear\n");
+        printf("用法: teach start | stop | status | clear | save | load | erase\n");
         return 1;
     }
     if (strcmp(argv[1], "start") == 0) {
@@ -710,10 +710,28 @@ static int cmd_teach(int argc, char **argv)
             return 1;
         }
         trajectory_clear();
-        printf("轨迹数据已清除\n");
+        printf("轨迹数据已清除（Flash 中的副本不受影响）\n");
         return 0;
     }
-    printf("用法: teach start | teach stop | teach status | teach clear\n");
+    if (strcmp(argv[1], "save") == 0 ||
+        strcmp(argv[1], "load") == 0 ||
+        strcmp(argv[1], "erase") == 0) {
+        if (s_job_busy || trajectory_is_recording()) {
+            printf("拒绝: 运动测试或示教记录运行中\n");
+            return 1;
+        }
+        bool ok;
+        if (strcmp(argv[1], "save") == 0) {
+            ok = trajectory_save(msg, sizeof(msg));
+        } else if (strcmp(argv[1], "load") == 0) {
+            ok = trajectory_load(msg, sizeof(msg));
+        } else {
+            ok = trajectory_erase(msg, sizeof(msg));
+        }
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    printf("用法: teach start | stop | status | clear | save | load | erase\n");
     return 1;
 }
 
@@ -785,7 +803,7 @@ void console_cmds_register(void)
     register_cmd("gain", "gain <kp> <kd> [tff] 更新当前目标增益", &cmd_gain);
     register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 异步安全位置正弦", &cmd_sine);
     register_cmd("turns", "turns <n> [speed] 异步安全多圈速度测试", &cmd_turns);
-    register_cmd("teach", "teach start|stop|status|clear 单轴示教记录", &cmd_teach);
+    register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);
     register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);
     register_cmd("estop", "estop [clear] 全轴急停锁存/清除", &cmd_estop);
     register_cmd("log", "log on|off 开启/关闭200Hz遥测(前缀 TEL,)", &cmd_log);

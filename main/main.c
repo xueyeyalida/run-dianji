@@ -3,6 +3,7 @@
 #include "esp_console.h"
 #include "dm_link.h"
 #include "console_cmds.h"
+#include "trajectory.h"
 #include "telemetry.h"
 
 // ---- 硬件/协议默认配置 ----
@@ -44,6 +45,10 @@ void app_main(void)
 
     dm_link_set_spin_limit(DEFAULT_SPIN_LIMIT_RAD_S);
     dm_link_start(CTRL_RATE_HZ);
+
+    // 从 Flash 的 traj 分区加载上次保存的轨迹；没有数据时保持空。
+    // 此时上电默认失能，Flash 读写不会发生在电机运动期间。
+    trajectory_init();
 
     // 200Hz 反馈遥测任务：默认禁用，不自动开始记录，不影响控制/安全逻辑；
     // 通过串口 "log on" / "log off" 控制。

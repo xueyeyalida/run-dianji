@@ -8,12 +8,31 @@
 #include "freertos/task.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_partition.h"
+#include "esp_crc.h"
 
 static const char *TAG = "traj";
 
 #define TRAJ_MAX_POINTS 6000
 #define TRAJ_SAMPLE_MS  20
 #define TRAJ_MAX_PLAY_MS (60u * 60u * 1000u) // 慢放后最长 1 小时，防止时长溢出/无休止回放
+#define TRAJ_FLASH_PARTITION "traj"
+#define TRAJ_FLASH_MAGIC 0x544A5241u
+#define TRAJ_FLASH_VERSION 1u
+#define TRAJ_FLASH_HEADER_SIZE 256u
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t header_size;
+    uint32_t point_count;
+    uint32_t sample_ms;
+    uint32_t axis;
+    float pmax;
+    float first_raw;
+    uint32_t data_crc32;
+    uint32_t reserved[8];
+} traj_flash_header_t;
 
 typedef struct {
     uint32_t t_ms;
@@ -237,6 +256,207 @@ void trajectory_clear(void)
     s_count = 0;
     s_error[0] = '\0';
     s_buffer_full = false;
+}
+
+static const esp_partition_t *find_traj_partition(void)
+{
+    return esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                    (esp_partition_subtype_t)0x40,
+                                    TRAJ_FLASH_PARTITION);
+}
+
+static bool any_motor_enabled(void)
+{
+    for (uint8_t a = 0; a < dm_link_get_axis_count(); a++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(a, &m);
+        if (m.enabled) return true;
+    }
+    return false;
+}
+
+static bool flash_motor_safe(char *msg, size_t msg_len)
+{
+    if (any_motor_enabled()) {
+        snprintf(msg, msg_len, "拒绝操作 Flash: 请先 disable 所有电机");
+        return false;
+    }
+    return true;
+}
+
+bool trajectory_save(char *msg, size_t msg_len)
+{
+    if (s_recording) {
+        snprintf(msg, msg_len, "示教记录进行中，不能保存");
+        return false;
+    }
+    if (!flash_motor_safe(msg, msg_len)) return false;
+    if (!trajectory_has_data()) {
+        snprintf(msg, msg_len, "没有可保存的轨迹");
+        return false;
+    }
+    if (s_error[0] != '\0') {
+        snprintf(msg, msg_len, "轨迹有错误，拒绝保存: %s", s_error);
+        return false;
+    }
+    const esp_partition_t *part = find_traj_partition();
+    if (!part) {
+        snprintf(msg, msg_len, "未找到 Flash 分区 '%s'（需要重新烧录分区表）",
+                 TRAJ_FLASH_PARTITION);
+        return false;
+    }
+    size_t data_len = (size_t)s_count * sizeof(traj_point_t);
+    if (TRAJ_FLASH_HEADER_SIZE + data_len > part->size) {
+        snprintf(msg, msg_len, "Flash 分区空间不足");
+        return false;
+    }
+
+    traj_flash_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = TRAJ_FLASH_MAGIC;
+    hdr.version = TRAJ_FLASH_VERSION;
+    hdr.header_size = TRAJ_FLASH_HEADER_SIZE;
+    hdr.point_count = (uint32_t)s_count;
+    hdr.sample_ms = TRAJ_SAMPLE_MS;
+    hdr.axis = s_axis;
+    hdr.pmax = s_pmax;
+    hdr.first_raw = s_first_raw;
+    hdr.data_crc32 = esp_crc32_le(0, (const uint8_t *)s_points, (uint32_t)data_len);
+
+    esp_err_t err = esp_partition_erase_range(part, 0, part->size);
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "擦除轨迹分区失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    err = esp_partition_write(part, 0, &hdr, sizeof(hdr));
+    if (err == ESP_OK) {
+        err = esp_partition_write(part, TRAJ_FLASH_HEADER_SIZE,
+                                  s_points, data_len);
+    }
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "写入轨迹失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    snprintf(msg, msg_len, "轨迹已保存到 Flash: %u 点，%.1f 秒，轴%u",
+             (unsigned)s_count,
+             (double)(s_points[s_count - 1].t_ms) / 1000.0,
+             (unsigned)s_axis);
+    return true;
+}
+
+bool trajectory_load(char *msg, size_t msg_len)
+{
+    if (s_recording) {
+        snprintf(msg, msg_len, "示教记录进行中，不能加载");
+        return false;
+    }
+    if (!flash_motor_safe(msg, msg_len)) return false;
+    const esp_partition_t *part = find_traj_partition();
+    if (!part) {
+        snprintf(msg, msg_len, "未找到 Flash 分区 '%s'（需要重新烧录分区表）",
+                 TRAJ_FLASH_PARTITION);
+        return false;
+    }
+
+    traj_flash_header_t hdr;
+    esp_err_t err = esp_partition_read(part, 0, &hdr, sizeof(hdr));
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "读取轨迹头失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    if (hdr.magic != TRAJ_FLASH_MAGIC) {
+        snprintf(msg, msg_len, "Flash 中没有轨迹数据");
+        return false;
+    }
+    if (hdr.version != TRAJ_FLASH_VERSION ||
+        hdr.header_size != TRAJ_FLASH_HEADER_SIZE ||
+        hdr.point_count < 2 || hdr.point_count > TRAJ_MAX_POINTS ||
+        hdr.axis >= dm_link_get_axis_count() ||
+        !isfinite(hdr.pmax) || hdr.pmax <= 0.0f ||
+        !isfinite(hdr.first_raw) ||
+        hdr.sample_ms == 0) {
+        snprintf(msg, msg_len, "Flash 轨迹头无效或版本不匹配");
+        return false;
+    }
+    size_t data_len = (size_t)hdr.point_count * sizeof(traj_point_t);
+    if (TRAJ_FLASH_HEADER_SIZE + data_len > part->size) {
+        snprintf(msg, msg_len, "Flash 轨迹长度越界");
+        return false;
+    }
+
+    // 先流式校验 CRC，校验通过后再覆盖 RAM 里的当前轨迹。
+    uint8_t chunk[256];
+    uint32_t crc = 0;
+    for (size_t off = 0; off < data_len; off += sizeof(chunk)) {
+        size_t n = data_len - off;
+        if (n > sizeof(chunk)) n = sizeof(chunk);
+        err = esp_partition_read(part, TRAJ_FLASH_HEADER_SIZE + off,
+                                 chunk, n);
+        if (err != ESP_OK) {
+            snprintf(msg, msg_len, "读取轨迹数据失败: %s", esp_err_to_name(err));
+            return false;
+        }
+        crc = esp_crc32_le(crc, chunk, (uint32_t)n);
+    }
+    if (crc != hdr.data_crc32) {
+        snprintf(msg, msg_len, "Flash 轨迹 CRC 校验失败");
+        return false;
+    }
+    err = esp_partition_read(part, TRAJ_FLASH_HEADER_SIZE, s_points, data_len);
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "读取轨迹数据失败: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    s_axis = (uint8_t)hdr.axis;
+    s_first_raw = hdr.first_raw;
+    s_pmax = hdr.pmax;
+    s_count = hdr.point_count;
+    s_buffer_full = (s_count >= TRAJ_MAX_POINTS);
+    s_error[0] = '\0';
+    snprintf(msg, msg_len,
+             "轨迹已从 Flash 加载: %u 点，%.1f 秒，轴%u；需回到示教起点附近才能 play",
+             (unsigned)s_count,
+             (double)(s_points[s_count - 1].t_ms) / 1000.0,
+             (unsigned)s_axis);
+    return true;
+}
+
+bool trajectory_erase(char *msg, size_t msg_len)
+{
+    if (s_recording) {
+        snprintf(msg, msg_len, "示教记录进行中，不能擦除 Flash");
+        return false;
+    }
+    if (!flash_motor_safe(msg, msg_len)) return false;
+    const esp_partition_t *part = find_traj_partition();
+    if (!part) {
+        snprintf(msg, msg_len, "未找到 Flash 分区 '%s'（需要重新烧录分区表）",
+                 TRAJ_FLASH_PARTITION);
+        return false;
+    }
+    esp_err_t err = esp_partition_erase_range(part, 0, part->size);
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "擦除轨迹分区失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    snprintf(msg, msg_len, "Flash 轨迹已擦除；RAM 当前轨迹保留，可用 teach clear 清除");
+    return true;
+}
+
+void trajectory_init(void)
+{
+    const esp_partition_t *part = find_traj_partition();
+    if (!part) {
+        ESP_LOGW(TAG, "未找到 Flash 分区 '%s'；轨迹持久化不可用", TRAJ_FLASH_PARTITION);
+        return;
+    }
+    char msg[192];
+    if (trajectory_load(msg, sizeof(msg))) {
+        ESP_LOGI(TAG, "上电自动加载轨迹: %s", msg);
+    } else {
+        ESP_LOGI(TAG, "上电未加载轨迹: %s", msg);
+    }
 }
 
 void trajectory_status(char *msg, size_t msg_len)

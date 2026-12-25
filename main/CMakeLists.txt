@@ -10,6 +10,8 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES
         esp_driver_twai
+        esp_partition
+        esp_hw_support
         console
         esp_timer
 )

@@ -3,7 +3,7 @@
 当前阶段目标：**让一台达妙电机转起来**。
 已用 **ESP-IDF v6.1.1 + esp32c5** 编译通过；单电机已完成台架转动/多圈测试，装车后的负载调参尚未开始。
 **多轴数据结构与调度框架已加入，但当前只配置 1 个轴，多电机实体联调未做。**
-多总线、Flash 存轨迹、L12 等仍未包含。
+多总线、L12 等仍未包含。
 
 ## 谁写的 + 整合记录
 
@@ -41,7 +41,8 @@ main/
   main.c                 板级引脚/默认 ID/200Hz 主入口
   dm_motor.c/.h          达妙 MIT 帧与反馈的纯编解码
   dm_link.c/.h           多轴链路（当前1轴）：量程探测、200Hz 遍历发送、反馈/ID 分发
-  trajectory.c/.h        单轴示教/回放（RAM，相对轨迹）
+  trajectory.c/.h        单轴示教/回放（RAM + traj 分区，相对轨迹）
+  partitions.csv         自定义分区表：factory 后增加 256KB traj
   twai_bus.c/.h          GPT 的新 API TWAI 收发层（CAN1）
   console_cmds.c/.h      USB Serial/JTAG 命令
 prebuilt/
@@ -86,6 +87,8 @@ idf.py build
 ```powershell
 python -m esptool --chip esp32c5 -b 460800 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-size 4MB --flash-freq 80m 0x0 prebuilt\dm_mit_min_merged.bin
 ```
+
+注意：这一版新增了自定义分区 `traj`（位于 `partitions.csv`），必须烧完整的 merged 镜像或 `idf.py flash`，**只烧 0x10000 的 app 不会更新分区表**，`teach save/load/erase` 会提示找不到 `traj` 分区。
 
 方式 A 烧完后，可以用任意串口终端（115200 8N1）看输出；如果走 IDF 环境，也可以先 `idf.py build`，再用 `idf.py -p COMx monitor`。串口提示符为 `dm>`。如果找不到串口或进不了下载模式：
 按住 **BOOT0（SW9）**，点按 **EN（SW5）**，释放 BOOT0，再试。  
@@ -228,7 +231,7 @@ GUI 左侧“发送到”单选项决定底部输入框把内容发到哪里：
 
 注意：`enable` 现在会等待电机反馈 `fb_err=1` 确认，所以从输入命令到电机使能会有最多约 0.5 秒延迟；没有确认就会保持失能。
 
-## 单轴示教/回放（第一版，RAM）
+## 单轴示教/回放（RAM + Flash 持久化）
 
 命令：
 
@@ -237,6 +240,9 @@ teach start
 teach stop
 teach status
 teach clear
+teach save
+teach load
+teach erase
 play [kp] [kd]
 ```
 
@@ -247,14 +253,16 @@ play [kp] [kd]
 3. 输入 `teach stop`，显示记录点数和时长。**然后手动把轴转回示教起点附近**（误差约 0.2 rad 内）。
 4. 输入 `play` 或 `play 5 0.5`。默认 Kp=5.0、Kd=0.5；程序自动使能，按 200Hz 线性插值回放位置，并带速度前馈；回放以当前轴位置为原点复现相对轨迹（要求与示教起点相差 ≤0.2 rad），避免首帧目标跳变。
 5. 回放中可输入 `estop` 立即停止；结束后自动清零目标并失能。示教中按 `estop` 也会中止记录（该轨迹不能回放，需重新示教或 `teach clear`）。用 `job` 查看是否完成/中止。
+6. 需要掉电保留时，先把所有电机 `disable`，再输入 `teach save`；下次上电会自动从 `traj` 分区加载。也可手动 `teach load`。`teach clear` 只清 RAM，`teach erase` 擦除 Flash 副本。
 
 当前限制：
 
-- 轨迹只保存在 RAM，最多 6000 点、约 120 秒；断电丢失，还没有 Flash 保存。
+- 轨迹最多 6000 点、约 120 秒；RAM 中保留当前轨迹，Flash `traj` 分区保存一份轨迹（256KB）。
+- Flash 保存/加载/擦除期间必须所有电机失能，避免 Flash 操作拖慢 200Hz 控制；上电自动加载发生在默认失能阶段。
 - 轨迹记录的是相对示教起点的位置，位置跨过 PMAX 时按电机量程回绕处理；回放要求当前轴与示教起点相差不超过 0.2 rad，并以当前位置为原点复现相对轨迹，避免首帧目标跳变。
 - 示教时如果手动速度超过当前 spin 限幅，回放时会整体慢放，保持速度前馈不超过限幅；慢放后总时长超过 1 小时会拒绝回放。
 - 轨迹缓冲区满（6000 点）会自动停止记录，但已记录的数据仍可回放；示教中触发急停/电机使能/离线/反馈故障会中止记录并禁止回放。
-- 第一版只做**当前单轴**；多轴独立轨迹、示教 UI、Flash/NVS 持久化和机构负载参数还没做。
+- 第一版只做**当前单轴、单条轨迹**；多轴独立轨迹、示教 UI、轨迹命名/多条管理、NVS 参数和机构负载参数还没做。
 
 ## 测试数据与发布包
 
@@ -265,7 +273,7 @@ play [kp] [kd]
 
 - 上电默认失能，必须 `enable` 后才可能转；`enable` 需要反馈 `fb_err=1` 确认；`spin` 限幅 0.5 rad/s。
 - **首次测试请空载、固定好电机/联轴器**，尤其 J4340P/J6248P 额定扭矩大；不要直接装在未完成的机构上试。
-- 本版本已有多轴数据结构/周期发送/反馈分发框架，但只配置和验证 1 轴；单轴示教/回放已实现（RAM 第一版），多电机实体联调、多轴示教、轨迹 Flash、CAN2、无线和物理急停均未实现。
+- 本版本已有多轴数据结构/周期发送/反馈分发框架，但只配置和验证 1 轴；单轴示教/回放已实现（RAM + Flash 第一版），多电机实体联调、多轴示教、轨迹命名/多轨迹、CAN2、无线和物理急停均未实现。
 - 还没配置电机驱动器内部的 `TIMEOUT` 寄存器；目前断线保护依赖主控 200Hz 控制帧和 500ms 反馈看门狗。
 - 板子状态：原理图/BOM 上 U9 写的是 ESP32-C5-WROOM-1，不是 -1U；Flash/PSRAM 大小未知，按 4MB 保守配置。后续接 1U 模组/外置天线需核对射频路径。
 - 单电机已做过实机验证（2 圈转动、异步 `turns` 中止和 `estop` 锁存测试）；多轴实体联调仍未进行。第一次上电请先看 `status` 是否在线、反馈 ERR 是否正常，再 `enable` + 小速度 `spin`。

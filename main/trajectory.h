@@ -26,6 +26,14 @@ void trajectory_clear(void);
 // 当前轨迹的摘要（轴、点数、时长、错误等）。
 void trajectory_status(char *msg, size_t msg_len);
 
+// Flash 分区 traj 的保存/加载/擦除。
+bool trajectory_save(char *msg, size_t msg_len);
+bool trajectory_load(char *msg, size_t msg_len);
+bool trajectory_erase(char *msg, size_t msg_len);
+
+// 上电时自动加载 Flash 中保存的轨迹（没有数据时保持空轨迹）。
+void trajectory_init(void);
+
 // 阻塞式轨迹回放，由异步 motion worker 调用。
 // 当前轴必须等于记录的轴；回放前需把轴手动带回示教起点附近。
 bool trajectory_play(uint8_t axis, float kp, float kd,
