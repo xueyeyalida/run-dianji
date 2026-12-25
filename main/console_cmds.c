@@ -1,5 +1,6 @@
 #include "console_cmds.h"
 #include "dm_link.h"
+#include "config_store.h"
 #include "trajectory.h"
 #include "telemetry.h"
 
@@ -23,7 +24,7 @@ static const char *HELP_TEXT =
     "  pos <rad>            MIT 位置控制: kp=5.0 kd=0.5 p_des=<值>，按PMAX限幅\n"
     "  zero                 [危险] 当前位置存零 (FF..FE)\n"
     "  clearerr             发送清错帧 (FF..FB)\n"
-    "  setid <esc> <mst>    写 ESC_ID/MST_ID 并保存，要求电机当前失能且在线\n"
+    "  setid <esc> <mst>    写 ESC_ID/MST_ID，并保存到电机和固件NVS，要求当前失能且在线\n"
     "  safespin              异步安全低速转动测试: 0.2 rad/s 运行3秒后自动停止失能\n"
     "  job                   查看运动测试是否运行及最近一次结果\n"
     "  mit <p> <v> <kp> <kd> <tff>  直接下发MIT目标，用于在线调增益/前馈\n"
@@ -391,8 +392,16 @@ static int cmd_setid(int argc, char **argv)
     bool ok = dm_link_setid((uint32_t)esc, (uint32_t)mst, msg, sizeof(msg));
     printf("%s\n", msg);
     if (ok) {
-        printf("注意: 固件里配置的 DEFAULT_ESC_ID/DEFAULT_MST_ID 不会自动跟着变，"
-               "需要修改 main.c 重新编译烧录，或后续版本加入运行期重新绑定。\n");
+        char cfg_msg[160];
+        uint8_t axis = dm_link_get_active_axis();
+        if (config_store_save_axis(axis, (uint32_t)esc, (uint32_t)mst,
+                                   cfg_msg, sizeof(cfg_msg))) {
+            printf("%s\n", cfg_msg);
+            printf("下次上电会使用新的 ID，不需要重新编译 main.c。\n");
+        } else {
+            printf("警告: 电机 ID 已保存，但固件本机配置保存失败: %s\n", cfg_msg);
+            printf("下次上电可能回退到 main.c 的默认 ID，请检查 NVS。\n");
+        }
     }
     return ok ? 0 : 1;
 }

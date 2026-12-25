@@ -2,6 +2,7 @@
 #include "esp_log.h"
 #include "esp_console.h"
 #include "dm_link.h"
+#include "config_store.h"
 #include "console_cmds.h"
 #include "trajectory.h"
 #include "telemetry.h"
@@ -16,7 +17,7 @@
 
 // 当前只配置一个轴，保持“让一台电机动起来”的验证阶段。
 // 后续每装一个机构就在这里加一项；ID 必须唯一，最多 DM_LINK_MAX_AXES 项。
-static const dm_axis_cfg_t s_axis_cfgs[] = {
+static dm_axis_cfg_t s_axis_cfgs[] = {
     { .esc_id = DEFAULT_ESC_ID, .mst_id = DEFAULT_MST_ID },
 };
 
@@ -34,6 +35,17 @@ static const char *TAG = "app_main";
 void app_main(void)
 {
     ESP_LOGI(TAG, "T-0008 达妙 MIT 最小驱动 (CAN1=GPIO9/10, 1Mbps)");
+
+    // 先初始化 NVS；如果之前用 setid 改过 ID，就用保存值覆盖默认配置。
+    config_store_init();
+    for (size_t i = 0; i < sizeof(s_axis_cfgs) / sizeof(s_axis_cfgs[0]); i++) {
+        dm_axis_cfg_t cfg = s_axis_cfgs[i];
+        if (config_store_load_axis((uint8_t)i, &cfg)) {
+            s_axis_cfgs[i] = cfg;
+            ESP_LOGI(TAG, "轴%u 使用 NVS 配置: ESC=0x%02X MST=0x%02X",
+                     (unsigned)i, (unsigned)cfg.esc_id, (unsigned)cfg.mst_id);
+        }
+    }
 
     esp_err_t err = dm_link_init_axes(CAN1_TX_GPIO, CAN1_RX_GPIO,
                                       s_axis_cfgs,
