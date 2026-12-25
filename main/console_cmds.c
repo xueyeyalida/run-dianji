@@ -32,7 +32,7 @@ static const char *HELP_TEXT =
     "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
     "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
     "  teach start|stop|status|clear  单轴示教记录（失能下 50Hz 记录位置）\n"
-    "  play [kp] [kd]       回放示教轨迹（默认 kp=5.0 kd=0.5；先回到示教起点附近）\n"
+    "  play [kp] [kd]       回放示教轨迹（默认 kp=5.0 kd=0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
     "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
     "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
     "                       （阶跃/正弦测试：先 log on，再 enable + mit/sine）\n"
@@ -740,9 +740,13 @@ static int cmd_play(int argc, char **argv)
         printf("参数非法: kd 必须是有限数字\n");
         return 1;
     }
+    if (kp < 0.0f || kp > 500.0f || kd < 0.0f || kd > 5.0f) {
+        printf("拒绝: kp 必须在 0..500，kd 必须在 0..5\n");
+        return 1;
+    }
     s_job.f1 = kp;
     s_job.f2 = kd;
-    printf("play: 启动轨迹回放；默认从当前示教起点附近开始；"
+    printf("play: 启动轨迹回放（以当前位置为原点复现相对轨迹，需在示教起点0.2rad内）；"
            "输入 job 查看结果，输入 estop 可急停。\n");
     return motion_job_start(JOB_PLAY) ? 0 : 1;
 }

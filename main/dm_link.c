@@ -618,6 +618,12 @@ void dm_link_enable(void)
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     xSemaphoreGive(s_target_mutex);
 
+    if (s_estop_latched) {
+        ESP_LOGE(TAG, "轴%u 拒绝使能: 发送使能帧前检测到急停锁存", (unsigned)axis);
+        axis_unlock();
+        return;
+    }
+
     uint8_t frame[8];
     dm_motor_build_enable(frame);
     esp_err_t err = twai_bus_send(esc_id, frame, 8, 20);
@@ -642,6 +648,10 @@ void dm_link_enable(void)
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
+        if (s_estop_latched) {
+            ESP_LOGE(TAG, "轴%u 使能确认被急停打断", (unsigned)axis);
+            break;
+        }
         dm_link_get_status_axis(axis, &m);
         if (m.online && m.fb_err == 1) {
             confirmed = true;
@@ -663,6 +673,15 @@ void dm_link_enable(void)
         }
     }
     if (!confirmed) {
+        uint8_t dis[8];
+        dm_motor_build_disable(dis);
+        esp_err_t derr = twai_bus_send(esc_id, dis, 8, 20);
+        if (derr != ESP_OK) {
+            ESP_LOGW(TAG, "轴%u 使能未确认，补发失能帧也失败: %s",
+                     (unsigned)axis, esp_err_to_name(derr));
+        } else {
+            ESP_LOGW(TAG, "轴%u 使能未确认，已补发失能帧确保硬件失能", (unsigned)axis);
+        }
         ESP_LOGE(TAG, "轴%u 使能未获反馈确认(fb_err!=1/离线或急停锁存)，保持失能；请检查 CAN/供电/ID",
                  (unsigned)axis);
     }
@@ -814,10 +833,21 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
         ESP_LOGW(TAG, "dm_link 尚未初始化，目标设置被忽略");
         return;
     }
+    if (!isfinite(p_des) || !isfinite(v_des) || !isfinite(kp) ||
+        !isfinite(kd) || !isfinite(t_ff)) {
+        ESP_LOGE(TAG, "拒绝设置非有限控制目标(p=%.3f v=%.3f kp=%.3f kd=%.3f tff=%.3f)",
+                 (double)p_des, (double)v_des, (double)kp, (double)kd, (double)t_ff);
+        return;
+    }
     if (v_des > s_spin_limit) v_des = s_spin_limit;
     if (v_des < -s_spin_limit) v_des = -s_spin_limit;
 
     axis_lock();
+    if (s_estop_latched) {
+        ESP_LOGW(TAG, "急停锁存中，忽略控制目标设置");
+        axis_unlock();
+        return;
+    }
     uint8_t axis = snapshot_active_axis();
     bool enabled;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
@@ -1181,6 +1211,10 @@ fail:
 
 void dm_link_set_spin_limit(float max_abs_rad_s)
 {
+    if (!isfinite(max_abs_rad_s)) {
+        ESP_LOGE(TAG, "拒绝设置非有限 spin 限幅，保持 %.3f rad/s", (double)s_spin_limit);
+        return;
+    }
     if (max_abs_rad_s < 0) max_abs_rad_s = -max_abs_rad_s;
     s_spin_limit = max_abs_rad_s;
 }
