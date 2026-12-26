@@ -30,6 +30,20 @@ typedef struct {
     axis_config_t axes[DM_LINK_MAX_AXES];
 } config_blob_t;
 
+#define GROUP_PRESET_MAGIC 0x47525038u // "GRP8"
+#define GROUP_PRESET_VERSION 1u
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t id;
+    uint8_t mask;
+    float p[DM_LINK_MAX_AXES];
+    float v[DM_LINK_MAX_AXES];
+    float kp[DM_LINK_MAX_AXES];
+    float kd[DM_LINK_MAX_AXES];
+    float t_ff[DM_LINK_MAX_AXES];
+} group_preset_blob_t;
+
 static void migrate_legacy_if_needed(void);
 
 void config_store_init(void)
@@ -138,10 +152,7 @@ static cfg_blob_state_t read_config_blob_state(nvs_handle_t h, config_blob_t *bl
     return CFG_BLOB_OK;
 }
 
-static bool read_config_blob(nvs_handle_t h, config_blob_t *blob)
-{
-    return read_config_blob_state(h, blob) == CFG_BLOB_OK;
-}
+
 
 static bool write_config_blob(nvs_handle_t h, const config_blob_t *blob)
 {
@@ -481,4 +492,135 @@ bool config_store_save_axis(uint8_t axis, uint32_t esc_id, uint32_t mst_id,
     cfg.esc_id = esc_id;
     cfg.mst_id = mst_id;
     return config_store_save_axis_config(axis, &cfg, msg, msg_len);
+}
+
+static void make_group_preset_key(uint8_t id, char *key, size_t key_len)
+{
+    snprintf(key, key_len, "grp%u", (unsigned)id);
+}
+
+static bool group_preset_valid(const group_preset_t *p)
+{
+    if (!p || p->mask == 0) {
+        return false;
+    }
+    for (uint8_t i = 0; i < DM_LINK_MAX_AXES; i++) {
+        if (!isfinite(p->p[i]) || !isfinite(p->v[i]) ||
+            !isfinite(p->kp[i]) || !isfinite(p->kd[i]) ||
+            !isfinite(p->t_ff[i])) {
+            return false;
+        }
+        if (p->kp[i] > 0.0f || p->kp[i] < 0.0f ||
+            p->kd[i] < 0.0f || p->kd[i] > 5.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool config_store_save_group_preset(uint8_t id, const group_preset_t *preset,
+                                    char *msg, size_t msg_len)
+{
+    if (!s_ready) {
+        snprintf(msg, msg_len, "NVS 未初始化，组预设未保存");
+        return false;
+    }
+    if (id >= GROUP_PRESET_MAX || !group_preset_valid(preset)) {
+        snprintf(msg, msg_len, "组预设 id 或 mask/参数非法，未保存");
+        return false;
+    }
+    group_preset_blob_t blob;
+    memset(&blob, 0, sizeof(blob));
+    blob.magic = GROUP_PRESET_MAGIC;
+    blob.version = GROUP_PRESET_VERSION;
+    blob.id = id;
+    blob.mask = preset->mask;
+    memcpy(blob.p, preset->p, sizeof(blob.p));
+    memcpy(blob.v, preset->v, sizeof(blob.v));
+    memcpy(blob.kp, preset->kp, sizeof(blob.kp));
+    memcpy(blob.kd, preset->kd, sizeof(blob.kd));
+    memcpy(blob.t_ff, preset->t_ff, sizeof(blob.t_ff));
+    char key[12];
+    make_group_preset_key(id, key, sizeof(key));
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "打开 NVS 失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    err = nvs_set_blob(h, key, &blob, sizeof(blob));
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "保存组预设%u失败: %s", (unsigned)id, esp_err_to_name(err));
+        return false;
+    }
+    snprintf(msg, msg_len, "组预设%u 已保存: mask=0x%02X", (unsigned)id,
+             (unsigned)preset->mask);
+    return true;
+}
+
+bool config_store_load_group_preset(uint8_t id, group_preset_t *preset,
+                                    char *msg, size_t msg_len)
+{
+    if (!s_ready || !preset || id >= GROUP_PRESET_MAX) {
+        if (msg && msg_len) snprintf(msg, msg_len, "组预设参数非法");
+        return false;
+    }
+    char key[12];
+    make_group_preset_key(id, key, sizeof(key));
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        if (msg && msg_len) snprintf(msg, msg_len, "打开 NVS 失败");
+        return false;
+    }
+    group_preset_blob_t blob;
+    size_t len = sizeof(blob);
+    esp_err_t err = nvs_get_blob(h, key, &blob, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len != sizeof(blob) ||
+        blob.magic != GROUP_PRESET_MAGIC || blob.version != GROUP_PRESET_VERSION ||
+        blob.id != id) {
+        if (msg && msg_len) snprintf(msg, msg_len, "组预设%u 不存在或格式不匹配", (unsigned)id);
+        return false;
+    }
+    memset(preset, 0, sizeof(*preset));
+    preset->mask = blob.mask;
+    memcpy(preset->p, blob.p, sizeof(preset->p));
+    memcpy(preset->v, blob.v, sizeof(preset->v));
+    memcpy(preset->kp, blob.kp, sizeof(preset->kp));
+    memcpy(preset->kd, blob.kd, sizeof(preset->kd));
+    memcpy(preset->t_ff, blob.t_ff, sizeof(preset->t_ff));
+    if (!group_preset_valid(preset)) {
+        if (msg && msg_len) snprintf(msg, msg_len, "组预设%u 内容非法", (unsigned)id);
+        return false;
+    }
+    if (msg && msg_len) snprintf(msg, msg_len, "组预设%u 已加载: mask=0x%02X",
+                                 (unsigned)id, (unsigned)preset->mask);
+    return true;
+}
+
+bool config_store_erase_group_preset(uint8_t id, char *msg, size_t msg_len)
+{
+    if (!s_ready || id >= GROUP_PRESET_MAX) {
+        if (msg && msg_len) snprintf(msg, msg_len, "组预设参数非法");
+        return false;
+    }
+    char key[12];
+    make_group_preset_key(id, key, sizeof(key));
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        if (msg && msg_len) snprintf(msg, msg_len, "打开 NVS 失败");
+        return false;
+    }
+    esp_err_t err = nvs_erase_key(h, key);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        if (msg && msg_len) snprintf(msg, msg_len, "清除组预设%u失败: %s",
+                                     (unsigned)id, esp_err_to_name(err));
+        return false;
+    }
+    if (msg && msg_len) snprintf(msg, msg_len, "组预设%u 已清除", (unsigned)id);
+    return true;
 }

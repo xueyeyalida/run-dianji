@@ -42,3 +42,20 @@ void config_store_default_axis_config(uint8_t axis, axis_config_t *cfg);
 bool config_store_load_axis(uint8_t axis, dm_axis_cfg_t *cfg);
 bool config_store_save_axis(uint8_t axis, uint32_t esc_id, uint32_t mst_id,
                             char *msg, size_t msg_len);
+
+// 多轴 MIT 组目标预设（NVS grp0..grp7）。
+#define GROUP_PRESET_MAX 8
+typedef struct {
+    uint8_t mask;
+    float p[DM_LINK_MAX_AXES];
+    float v[DM_LINK_MAX_AXES];
+    float kp[DM_LINK_MAX_AXES];
+    float kd[DM_LINK_MAX_AXES];
+    float t_ff[DM_LINK_MAX_AXES];
+} group_preset_t;
+
+bool config_store_save_group_preset(uint8_t id, const group_preset_t *preset,
+                                    char *msg, size_t msg_len);
+bool config_store_load_group_preset(uint8_t id, group_preset_t *preset,
+                                    char *msg, size_t msg_len);
+bool config_store_erase_group_preset(uint8_t id, char *msg, size_t msg_len);

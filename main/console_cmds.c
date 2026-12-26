@@ -23,6 +23,7 @@ static const char *HELP_TEXT =
     "  all enable|disable|stop|status  多轴总控：全部使能/失能/速度归零/状态摘要\n"
     "  mitall <v> [kd] [tff] 多轴总控 MIT 速度目标（kp=0，需先 all enable）\n"
     "  mitgroup <v0> ... <vN-1> [kd] [tff] 逐轴 MIT 速度目标（kp=0，需先 all enable）\n"
+    "  preset save|load|show|clear <id>  多轴 MIT 组目标 NVS 预设(0..7)\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
     "  stop                 速度目标归零 + kd=0.5 阻尼保持（不发失能帧）\n"
     "  pos <rad>            MIT 位置控制（暂时封禁，等待驱动器坐标确认）\n"
@@ -647,6 +648,89 @@ static int cmd_mitgroup(int argc, char **argv)
     bool ok = dm_link_set_group_target(&target, msg, sizeof(msg));
     printf("%s\n", msg);
     return ok ? 0 : 1;
+}
+
+static int cmd_preset(int argc, char **argv)
+{
+    if (argc != 3) {
+        printf("用法: preset save|load|show|clear <id 0..%u>\n",
+               (unsigned)(GROUP_PRESET_MAX - 1));
+        return 1;
+    }
+    char *end = NULL;
+    long id_long = strtol(argv[2], &end, 0);
+    if (end == argv[2] || *end != '\0' || id_long < 0 ||
+        id_long >= GROUP_PRESET_MAX) {
+        printf("参数非法: 组预设 id 必须在 0..%u\n",
+               (unsigned)(GROUP_PRESET_MAX - 1));
+        return 1;
+    }
+    uint8_t id = (uint8_t)id_long;
+    char msg[160];
+    if (strcmp(argv[1], "save") == 0) {
+        uint8_t mask = dm_link_get_group_mask();
+        if (mask == 0) {
+            printf("拒绝: 当前没有活动组目标（先 mitall/mitgroup）\n");
+            return 1;
+        }
+        group_preset_t p;
+        memset(&p, 0, sizeof(p));
+        p.mask = mask;
+        for (uint8_t axis = 0; axis < DM_LINK_MAX_AXES; axis++) {
+            if (!(mask & (1u << axis))) continue;
+            dm_target_t t;
+            dm_link_get_target_axis(axis, &t);
+            p.p[axis] = t.p_des;
+            p.v[axis] = t.v_des;
+            p.kp[axis] = t.kp;
+            p.kd[axis] = t.kd;
+            p.t_ff[axis] = t.t_ff;
+        }
+        bool ok = config_store_save_group_preset(id, &p, msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "load") == 0) {
+        if (motion_reject_if_busy()) return 1;
+        group_preset_t p;
+        if (!config_store_load_group_preset(id, &p, msg, sizeof(msg))) {
+            printf("%s\n", msg);
+            return 1;
+        }
+        dm_link_group_target_t target;
+        memset(&target, 0, sizeof(target));
+        target.mask = p.mask;
+        memcpy(target.p, p.p, sizeof(target.p));
+        memcpy(target.v, p.v, sizeof(target.v));
+        memcpy(target.kp, p.kp, sizeof(target.kp));
+        memcpy(target.kd, p.kd, sizeof(target.kd));
+        memcpy(target.t_ff, p.t_ff, sizeof(target.t_ff));
+        bool ok = dm_link_set_group_target(&target, msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "show") == 0) {
+        group_preset_t p;
+        if (!config_store_load_group_preset(id, &p, msg, sizeof(msg))) {
+            printf("%s\n", msg);
+            return 1;
+        }
+        printf("组预设%u: mask=0x%02X\n", (unsigned)id, (unsigned)p.mask);
+        for (uint8_t axis = 0; axis < DM_LINK_MAX_AXES; axis++) {
+            if (!(p.mask & (1u << axis))) continue;
+            printf("  轴%u: p=%.3f v=%.3f kp=%.3f kd=%.3f tff=%.3f\n",
+                   (unsigned)axis, (double)p.p[axis], (double)p.v[axis],
+                   (double)p.kp[axis], (double)p.kd[axis], (double)p.t_ff[axis]);
+        }
+        return 0;
+    }
+    if (strcmp(argv[1], "clear") == 0) {
+        bool ok = config_store_erase_group_preset(id, msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    printf("用法: preset save|load|show|clear <id>\n");
+    return 1;
 }
 
 static int cmd_spin(int argc, char **argv)
@@ -1339,6 +1423,7 @@ void console_cmds_register(void)
     register_cmd("all", "all enable|disable|stop|status 多轴总控", &cmd_all);
     register_cmd("mitall", "mitall <v> [kd] [tff] 多轴 MIT 速度目标(需 all enable)", &cmd_mitall);
     register_cmd("mitgroup", "mitgroup <v0> ... <vN-1> [kd] [tff] 逐轴 MIT 速度目标", &cmd_mitgroup);
+    register_cmd("preset", "preset save|load|show|clear <id> 多轴 MIT 组目标预设", &cmd_preset);
     register_cmd("turnsall", "turnsall <n> [speed] [speed...] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);
     register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);

@@ -216,6 +216,18 @@ mitgroup <v0> ... <vN-1> [kd] [tff]  逐轴提交 MIT 速度目标；需先 all 
 的 `mask` 和逐轴 `p/v/kp/kd/t_ff`；后续多轴轨迹/组合运动应通过这个入口提交，
 而不是逐轴单独改目标。当前位置模式仍封禁，所以组目标的 `kp` 必须为 0。
 
+多轴组目标可以保存为 NVS 预设：
+
+```text
+preset save <id>       保存当前活动组目标的 mask/逐轴 p、v、kp、kd、t_ff
+preset load <id>       加载并提交预设（需所有轴已 all enable）
+preset show <id>       查看预设内容
+preset clear <id>      清除预设
+```
+
+监视器 GUI 底部提供“全部使能 / 全部失能 / 全部停止 / 急停”快捷按钮，发送的
+仍是同一个串口命令，不绕过固件校验。
+
 
 1. 空载固定两台电机。用 `axis` 确认运行轴数和 ID，分别用 `status` 确认两轴在线、量程已确认、失能且 `fb_err=0`。用 `job` 确认空闲、急停为 OFF。
 2. 输入 `log on`、`turnsall 1 0.4`，用 `job` 查看进度。用 CAN 抓包核对两轴首个非零速度目标在同一控制轮次，并用 `TEL2` 核对速度、增益和实际起停时间。

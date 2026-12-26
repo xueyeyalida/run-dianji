@@ -1052,6 +1052,23 @@ def run_live(port, baud, csv_path, gui_mode=False):
                     box.set_val("")
 
                 cmd_box.on_submit(on_submit)
+
+                # 多电机总控快捷按钮：只发串口命令，不绕过固件的使能/急停校验。
+                group_buttons = [
+                    ("全部使能", "all enable"),
+                    ("全部失能", "all disable"),
+                    ("全部停止", "all stop"),
+                    ("急停", "estop"),
+                ]
+                plot.group_buttons = []
+                for idx, (label, command) in enumerate(group_buttons):
+                    btn_ax = plot.fig.add_axes([0.31 + idx * 0.105, 0.012, 0.095, 0.038])
+                    btn = Button(btn_ax, label)
+                    btn.on_clicked(
+                        lambda _event, reader=reader, command=command:
+                        reader.send_cmd(command))
+                    plot.group_buttons.append(btn)
+
                 fit_matplotlib_window(plot.fig)
 
             def update(_frame):
