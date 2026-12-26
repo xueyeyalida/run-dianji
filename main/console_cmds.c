@@ -22,7 +22,7 @@ static const char *HELP_TEXT =
     "  disable              发送失能帧（同时清零控制目标）\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
     "  stop                 速度目标归零 + kd=0.5 阻尼保持（不发失能帧）\n"
-    "  pos <rad>            MIT 位置控制: kp=5.0 kd=0.5 p_des=<值>，按PMAX限幅\n"
+    "  pos <rad>            MIT 位置控制（暂时封禁，等待驱动器坐标确认）\n"
     "  zero                 [危险] 当前位置存零 (FF..FE)\n"
     "  clearerr             发送清错帧 (FF..FB)\n"
     "  setid <esc> <mst>    写 ESC_ID/MST_ID，并保存到电机和固件NVS，要求当前失能且在线\n"
@@ -30,7 +30,7 @@ static const char *HELP_TEXT =
     "  job                   查看运动测试是否运行及最近一次结果\n"
     "  mit <p> <v> <kp> <kd> <tff>  直接下发MIT目标，用于在线调增益/前馈\n"
     "  gain <kp> <kd> [tff]  只改当前目标的增益/前馈，保留p/v\n"
-    "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff]\n"
+    "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff] 位置正弦（暂时封禁）\n"
     "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
     "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
     "  turnsall <n> [speed] [speed...] 所有轴同时多圈；缺省0.3同速，逐轴速度可正可负（数量=轴数）\n"
@@ -562,12 +562,21 @@ static int cmd_stop(int argc, char **argv)
     return 0;
 }
 
+static int reject_position_mode(const char *cmd)
+{
+    printf("拒绝: %s 使用 MIT 位置模式；该模式此前复现过目标内外都可能自行加速，"
+           "在驱动器多圈坐标未确认前暂时封禁。"
+           "当前可用的安全路径是 MIT 速度模式(kp=0)和转速/多轴测试。\n", cmd);
+    return 1;
+}
+
 static int cmd_pos(int argc, char **argv)
 {
     if (motion_reject_if_busy()) {
         return 1;
     }
-    if (argc != 2) { printf("用法: pos <rad>\n"); return 1; }
+    if (argc != 2) { printf("用法: pos <rad>（当前已暂时封禁）\n"); return 1; }
+    return reject_position_mode("pos");
 
     float p;
     if (!parse_float_strict(argv[1], &p)) {
@@ -751,6 +760,9 @@ static int cmd_mit(int argc, char **argv)
         printf("拒绝: kd 必须在 0~5 之间\n");
         return 1;
     }
+    if (kp > 0.0f) {
+        return reject_position_mode("mit（kp>0）");
+    }
     if (fabsf(tff) > m.t_max) {
         printf("拒绝: |t_ff|=%.3f 超过当前 TMAX=%.3f Nm\n",
                (double)fabsf(tff), (double)m.t_max);
@@ -829,9 +841,11 @@ static int cmd_sine(int argc, char **argv)
         return 1;
     }
     if (argc < 4 || argc > 7) {
-        printf("用法: sine <amp_rad> <freq_hz> <duration_s> [kp] [kd] [t_ff]\n");
+        printf("用法: sine <amp_rad> <freq_hz> <duration_s> [kp] [kd] [t_ff]"
+               "（当前已暂时封禁）\n");
         return 1;
     }
+    return reject_position_mode("sine");
 
     float amp, freq, duration_s;
     if (!parse_float_strict(argv[1], &amp) ||
@@ -1171,7 +1185,7 @@ void console_cmds_register(void)
     register_cmd("disable", "发送失能帧", &cmd_disable);
     register_cmd("spin", "spin <rad/s> 恒速转动", &cmd_spin);
     register_cmd("stop", "速度目标归零+阻尼保持", &cmd_stop);
-    register_cmd("pos", "pos <rad> 位置控制", &cmd_pos);
+    register_cmd("pos", "pos <rad> 位置控制（暂时封禁）", &cmd_pos);
     register_cmd("zero", "[危险] 当前位置存零", &cmd_zero);
     register_cmd("clearerr", "发送清错帧", &cmd_clearerr);
     register_cmd("setid", "setid <esc> <mst> 改写ID并保存", &cmd_setid);
@@ -1179,7 +1193,7 @@ void console_cmds_register(void)
     register_cmd("safespin", "异步安全低速转动测试(0.2rad/s, 3秒, 自动停)", &cmd_safespin);
     register_cmd("mit", "mit <p> <v> <kp> <kd> <tff> 直接MIT目标", &cmd_mit);
     register_cmd("gain", "gain <kp> <kd> [tff] 更新当前目标增益", &cmd_gain);
-    register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 异步安全位置正弦", &cmd_sine);
+    register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 位置正弦（暂时封禁）", &cmd_sine);
     register_cmd("turns", "turns <n> [speed] 异步安全多圈速度测试", &cmd_turns);
     register_cmd("turnsall", "turnsall <n> [speed] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);

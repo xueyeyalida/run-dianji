@@ -918,6 +918,13 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
                  (double)p_des, (double)v_des, (double)kp, (double)kd, (double)t_ff);
         return;
     }
+    // 位置模式硬封禁（命令行之外的最后一道保护）：此前 MIT 位置模式在
+    // 目标等于反馈、位于 ±PMAX 内时仍出现过自加速。未完成驱动器坐标诊断前，
+    // 任何 kp>0 的目标都不下发；只允许纯速度/阻尼/力矩。
+    if (kp > 0.0f) {
+        ESP_LOGE(TAG, "MIT 位置模式已暂时封禁，拒绝 kp=%.3f 的目标", (double)kp);
+        return;
+    }
     if (v_des > s_spin_limit) v_des = s_spin_limit;
     if (v_des < -s_spin_limit) v_des = -s_spin_limit;
 

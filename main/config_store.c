@@ -10,12 +10,26 @@
 static const char *TAG = "cfg";
 static const char *NVS_NAMESPACE = "t0008";
 static const char *AXIS_COUNT_KEY = "axis_count";
+static const char *ALL_CONFIG_KEY = "cfg_all";
+static const uint32_t CONFIG_BLOB_MAGIC = 0x54303038u; // "T008"
+static const uint16_t CONFIG_BLOB_VERSION = 1u;
 static bool s_ready = false;
 
 typedef struct {
     uint32_t esc_id;
     uint32_t mst_id;
 } axis_id_blob_t;
+
+// 统一配置：一次 NVS blob 保存全部轴的 ESC/MST/kp/kd 和运行轴数。
+// 旧版 cfg0..cfg7 + axis_count 仍可读取并自动迁移；迁移后以 cfg_all 为准。
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t count;
+    axis_config_t axes[DM_LINK_MAX_AXES];
+} config_blob_t;
+
+static void migrate_legacy_if_needed(void);
 
 void config_store_init(void)
 {
@@ -44,6 +58,7 @@ void config_store_init(void)
         return;
     }
     s_ready = true;
+    migrate_legacy_if_needed();
 }
 
 static void make_key(uint8_t axis, char *key, size_t key_len)
@@ -83,7 +98,39 @@ static bool id_pair_conflicts(uint32_t esc_a, uint32_t mst_a,
            mst_a == esc_b || mst_a == mst_b;
 }
 
-static bool read_axis_config(nvs_handle_t h, uint8_t axis, axis_config_t *cfg)
+static bool config_blob_valid(const config_blob_t *blob)
+{
+    if (!blob || blob->magic != CONFIG_BLOB_MAGIC ||
+        blob->version != CONFIG_BLOB_VERSION ||
+        blob->count < 1 || blob->count > DM_LINK_MAX_AXES) {
+        return false;
+    }
+    for (uint8_t i = 0; i < blob->count; i++) {
+        if (!config_valid(&blob->axes[i])) return false;
+    }
+    return true;
+}
+
+static bool read_config_blob(nvs_handle_t h, config_blob_t *blob)
+{
+    size_t len = sizeof(*blob);
+    memset(blob, 0, sizeof(*blob));
+    esp_err_t err = nvs_get_blob(h, ALL_CONFIG_KEY, blob, &len);
+    return err == ESP_OK && len == sizeof(*blob) && config_blob_valid(blob);
+}
+
+static bool write_config_blob(nvs_handle_t h, const config_blob_t *blob)
+{
+    esp_err_t err = nvs_set_blob(h, ALL_CONFIG_KEY, blob, sizeof(*blob));
+    if (err == ESP_OK) err = nvs_commit(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "保存统一配置失败: %s", esp_err_to_name(err));
+    }
+    return err == ESP_OK;
+}
+
+static bool read_legacy_axis_config(nvs_handle_t h, uint8_t axis,
+                                    axis_config_t *cfg)
 {
     char key[12];
     make_key(axis, key, sizeof(key));
@@ -93,7 +140,6 @@ static bool read_axis_config(nvs_handle_t h, uint8_t axis, axis_config_t *cfg)
         return len == sizeof(*cfg) && config_valid(cfg);
     }
     if (err != ESP_ERR_NVS_NOT_FOUND) {
-        // 新格式 key 存在但读取异常/长度不符：不静默回退到旧 key，避免用回旧 ID
         return false;
     }
 
@@ -113,21 +159,110 @@ static bool read_axis_config(nvs_handle_t h, uint8_t axis, axis_config_t *cfg)
     return false;
 }
 
+static bool read_legacy_axis_count(nvs_handle_t h, uint8_t *count)
+{
+    uint32_t c = 1;
+    esp_err_t err = nvs_get_u32(h, AXIS_COUNT_KEY, &c);
+    if (err != ESP_OK) {
+        *count = 1;
+        return false;
+    }
+    if (c < 1 || c > DM_LINK_MAX_AXES) {
+        ESP_LOGW(TAG, "NVS 轴数量非法(%u)，使用默认 1", (unsigned)c);
+        c = 1;
+    }
+    *count = (uint8_t)c;
+    return true;
+}
+
+// 读取当前生效配置；优先 cfg_all，否则用旧格式构造并返回内存中的统一结构。
+static void load_effective_blob(nvs_handle_t h, config_blob_t *blob)
+{
+    if (read_config_blob(h, blob)) {
+        return;
+    }
+    memset(blob, 0, sizeof(*blob));
+    blob->magic = CONFIG_BLOB_MAGIC;
+    blob->version = CONFIG_BLOB_VERSION;
+    uint8_t count = 1;
+    read_legacy_axis_count(h, &count);
+    blob->count = count;
+    for (uint8_t i = 0; i < DM_LINK_MAX_AXES; i++) {
+        if (!read_legacy_axis_config(h, i, &blob->axes[i])) {
+            config_store_default_axis_config(i, &blob->axes[i]);
+        }
+    }
+}
+
+static bool read_axis_config(nvs_handle_t h, uint8_t axis, axis_config_t *cfg)
+{
+    config_blob_t blob;
+    if (read_config_blob(h, &blob) && axis < DM_LINK_MAX_AXES &&
+        config_valid(&blob.axes[axis])) {
+        *cfg = blob.axes[axis];
+        return true;
+    }
+    return read_legacy_axis_config(h, axis, cfg);
+}
+
+static void migrate_legacy_if_needed(void)
+{
+    if (!s_ready) return;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
+
+    config_blob_t blob;
+    if (read_config_blob(h, &blob)) {
+        nvs_close(h);
+        return;
+    }
+
+    bool has_legacy = false;
+    uint32_t c = 0;
+    if (nvs_get_u32(h, AXIS_COUNT_KEY, &c) == ESP_OK) {
+        has_legacy = true;
+    } else {
+        for (uint8_t i = 0; i < DM_LINK_MAX_AXES && !has_legacy; i++) {
+            char key[12];
+            uint8_t probe[32];
+            size_t len = sizeof(probe);
+            make_key(i, key, sizeof(key));
+            if (nvs_get_blob(h, key, probe, &len) == ESP_OK) {
+                has_legacy = true;
+                break;
+            }
+            make_legacy_key(i, key, sizeof(key));
+            len = sizeof(probe);
+            if (nvs_get_blob(h, key, probe, &len) == ESP_OK) {
+                has_legacy = true;
+            }
+        }
+    }
+    if (has_legacy) {
+        load_effective_blob(h, &blob);
+        if (write_config_blob(h, &blob)) {
+            ESP_LOGI(TAG, "已将旧 NVS 轴配置迁移为 cfg_all（%u 轴）",
+                     (unsigned)blob.count);
+        }
+    }
+    nvs_close(h);
+}
+
 uint8_t config_store_get_axis_count(void)
 {
     if (!s_ready) return 1;
     nvs_handle_t h;
-    uint32_t count = 1;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &h);
-    if (err != ESP_OK) return 1;
-    err = nvs_get_u32(h, AXIS_COUNT_KEY, &count);
-    nvs_close(h);
-    if (err != ESP_OK) return 1;
-    if (count < 1 || count > DM_LINK_MAX_AXES) {
-        ESP_LOGW(TAG, "NVS 轴数量非法(%u)，使用默认 1", (unsigned)count);
-        return 1;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return 1;
+    config_blob_t blob;
+    if (read_config_blob(h, &blob)) {
+        uint8_t count = blob.count;
+        nvs_close(h);
+        return count;
     }
-    return (uint8_t)count;
+    uint8_t count = 1;
+    read_legacy_axis_count(h, &count);
+    nvs_close(h);
+    return count;
 }
 
 bool config_store_set_axis_count(uint8_t count, char *msg, size_t msg_len)
@@ -167,11 +302,13 @@ bool config_store_set_axis_count(uint8_t count, char *msg, size_t msg_len)
         snprintf(msg, msg_len, "打开配置命名空间失败: %s", esp_err_to_name(err));
         return false;
     }
-    err = nvs_set_u32(h, AXIS_COUNT_KEY, count);
-    if (err == ESP_OK) err = nvs_commit(h);
+    config_blob_t blob;
+    load_effective_blob(h, &blob);
+    blob.count = count;
+    bool ok = write_config_blob(h, &blob);
     nvs_close(h);
-    if (err != ESP_OK) {
-        snprintf(msg, msg_len, "保存轴数量失败: %s", esp_err_to_name(err));
+    if (!ok) {
+        snprintf(msg, msg_len, "保存统一配置失败");
         return false;
     }
     snprintf(msg, msg_len, "轴数量已保存为 %u；与当前运行轴数量不同时需重启后生效", (unsigned)count);
@@ -194,21 +331,19 @@ bool config_store_id_conflicts(uint8_t self_axis, uint32_t esc_id, uint32_t mst_
     if (!s_ready || self_axis >= DM_LINK_MAX_AXES) return false;
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
-    uint32_t limit = 1;
-    if (nvs_get_u32(h, AXIS_COUNT_KEY, &limit) != ESP_OK ||
-        limit < 1 || limit > DM_LINK_MAX_AXES) {
-        limit = 1;
-    }
+    config_blob_t blob;
+    load_effective_blob(h, &blob);
     bool conflict = false;
-    for (uint8_t i = 0; i < (uint8_t)limit && !conflict; i++) {
+    for (uint8_t i = 0; i < blob.count && !conflict; i++) {
         if (i == self_axis) continue;
-        axis_config_t other;
-        if (!read_axis_config(h, i, &other)) {
+        const axis_config_t *other = &blob.axes[i];
+        if (!config_valid(other)) {
             if (i != 0) continue;
-            // 轴0 没有 NVS 配置时上电会使用编译期默认 ID(0x01/0)，也要参与冲突检查
-            config_store_default_axis_config(0, &other);
+            axis_config_t fallback;
+            config_store_default_axis_config(0, &fallback);
+            other = &fallback;
         }
-        conflict = id_pair_conflicts(esc_id, mst_id, other.esc_id, other.mst_id);
+        conflict = id_pair_conflicts(esc_id, mst_id, other->esc_id, other->mst_id);
     }
     nvs_close(h);
     return conflict;
@@ -230,20 +365,19 @@ bool config_store_save_axis_config(uint8_t axis, const axis_config_t *cfg,
                  (unsigned)axis);
         return false;
     }
-    char key[12];
-    make_key(axis, key, sizeof(key));
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         snprintf(msg, msg_len, "打开配置命名空间失败: %s", esp_err_to_name(err));
         return false;
     }
-    err = nvs_set_blob(h, key, cfg, sizeof(*cfg));
-    if (err == ESP_OK) err = nvs_commit(h);
+    config_blob_t blob;
+    load_effective_blob(h, &blob);
+    blob.axes[axis] = *cfg;
+    bool ok = write_config_blob(h, &blob);
     nvs_close(h);
-    if (err != ESP_OK) {
-        snprintf(msg, msg_len, "保存轴%u 配置失败: %s",
-                 (unsigned)axis, esp_err_to_name(err));
+    if (!ok) {
+        snprintf(msg, msg_len, "保存轴%u配置失败", (unsigned)axis);
         return false;
     }
     snprintf(msg, msg_len, "轴%u 配置已保存: ESC=0x%02X MST=0x%02X kp=%.2f kd=%.2f",
