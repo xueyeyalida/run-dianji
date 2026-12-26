@@ -14,6 +14,7 @@ static const char *ALL_CONFIG_KEY = "cfg_all";
 static const uint32_t CONFIG_BLOB_MAGIC = 0x54303038u; // "T008"
 static const uint16_t CONFIG_BLOB_VERSION = 1u;
 static bool s_ready = false;
+static bool s_config_invalid = false;
 
 typedef struct {
     uint32_t esc_id;
@@ -107,16 +108,39 @@ static bool config_blob_valid(const config_blob_t *blob)
     }
     for (uint8_t i = 0; i < blob->count; i++) {
         if (!config_valid(&blob->axes[i])) return false;
+        for (uint8_t j = 0; j < i; j++) {
+            if (id_pair_conflicts(blob->axes[i].esc_id, blob->axes[i].mst_id,
+                                  blob->axes[j].esc_id, blob->axes[j].mst_id)) {
+                return false;
+            }
+        }
     }
     return true;
 }
 
-static bool read_config_blob(nvs_handle_t h, config_blob_t *blob)
+typedef enum {
+    CFG_BLOB_MISSING = 0,
+    CFG_BLOB_OK = 1,
+    CFG_BLOB_INVALID = 2,
+} cfg_blob_state_t;
+
+static cfg_blob_state_t read_config_blob_state(nvs_handle_t h, config_blob_t *blob)
 {
     size_t len = sizeof(*blob);
     memset(blob, 0, sizeof(*blob));
     esp_err_t err = nvs_get_blob(h, ALL_CONFIG_KEY, blob, &len);
-    return err == ESP_OK && len == sizeof(*blob) && config_blob_valid(blob);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return CFG_BLOB_MISSING;
+    }
+    if (err != ESP_OK || len != sizeof(*blob) || !config_blob_valid(blob)) {
+        return CFG_BLOB_INVALID;
+    }
+    return CFG_BLOB_OK;
+}
+
+static bool read_config_blob(nvs_handle_t h, config_blob_t *blob)
+{
+    return read_config_blob_state(h, blob) == CFG_BLOB_OK;
 }
 
 static bool write_config_blob(nvs_handle_t h, const config_blob_t *blob)
@@ -178,12 +202,23 @@ static bool read_legacy_axis_count(nvs_handle_t h, uint8_t *count)
 // 读取当前生效配置；优先 cfg_all，否则用旧格式构造并返回内存中的统一结构。
 static void load_effective_blob(nvs_handle_t h, config_blob_t *blob)
 {
-    if (read_config_blob(h, blob)) {
+    cfg_blob_state_t state = read_config_blob_state(h, blob);
+    if (state == CFG_BLOB_OK) {
+        s_config_invalid = false;
         return;
     }
     memset(blob, 0, sizeof(*blob));
     blob->magic = CONFIG_BLOB_MAGIC;
     blob->version = CONFIG_BLOB_VERSION;
+    if (state == CFG_BLOB_INVALID) {
+        // 统一配置存在但损坏/版本不兼容：绝不回退旧 key 去猜测 ID，
+        // 否则可能导致电机寻址到别的设备。
+        s_config_invalid = true;
+        ESP_LOGE(TAG, "cfg_all 损坏或版本不兼容，拒绝回退旧配置；本次按默认单轴启动");
+        blob->count = 1;
+        config_store_default_axis_config(0, &blob->axes[0]);
+        return;
+    }
     uint8_t count = 1;
     read_legacy_axis_count(h, &count);
     blob->count = count;
@@ -197,10 +232,17 @@ static void load_effective_blob(nvs_handle_t h, config_blob_t *blob)
 static bool read_axis_config(nvs_handle_t h, uint8_t axis, axis_config_t *cfg)
 {
     config_blob_t blob;
-    if (read_config_blob(h, &blob) && axis < DM_LINK_MAX_AXES &&
-        config_valid(&blob.axes[axis])) {
-        *cfg = blob.axes[axis];
-        return true;
+    cfg_blob_state_t state = read_config_blob_state(h, &blob);
+    if (state == CFG_BLOB_OK) {
+        if (axis < DM_LINK_MAX_AXES && config_valid(&blob.axes[axis])) {
+            *cfg = blob.axes[axis];
+            return true;
+        }
+        return false;
+    }
+    if (state == CFG_BLOB_INVALID) {
+        s_config_invalid = true;
+        return false;
     }
     return read_legacy_axis_config(h, axis, cfg);
 }
@@ -212,7 +254,15 @@ static void migrate_legacy_if_needed(void)
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
 
     config_blob_t blob;
-    if (read_config_blob(h, &blob)) {
+    cfg_blob_state_t state = read_config_blob_state(h, &blob);
+    if (state == CFG_BLOB_OK) {
+        nvs_close(h);
+        return;
+    }
+    if (state == CFG_BLOB_INVALID) {
+        // 有统一配置但读坏/版本不符：保留数据，不拿旧 key 覆盖。
+        s_config_invalid = true;
+        ESP_LOGE(TAG, "cfg_all 损坏，跳过旧配置迁移；保留原始 NVS 数据");
         nvs_close(h);
         return;
     }
@@ -254,10 +304,17 @@ uint8_t config_store_get_axis_count(void)
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return 1;
     config_blob_t blob;
-    if (read_config_blob(h, &blob)) {
+    cfg_blob_state_t state = read_config_blob_state(h, &blob);
+    if (state == CFG_BLOB_OK) {
         uint8_t count = blob.count;
         nvs_close(h);
         return count;
+    }
+    if (state == CFG_BLOB_INVALID) {
+        s_config_invalid = true;
+        ESP_LOGE(TAG, "cfg_all 损坏，轴数量按 1 轴安全启动");
+        nvs_close(h);
+        return 1;
     }
     uint8_t count = 1;
     read_legacy_axis_count(h, &count);
@@ -269,6 +326,10 @@ bool config_store_set_axis_count(uint8_t count, char *msg, size_t msg_len)
 {
     if (!s_ready) {
         snprintf(msg, msg_len, "NVS 未初始化，无法保存轴数量");
+        return false;
+    }
+    if (s_config_invalid) {
+        snprintf(msg, msg_len, "统一配置 cfg_all 损坏/版本不兼容，拒绝写入；请先备份并处理 NVS");
         return false;
     }
     if (count < 1 || count > DM_LINK_MAX_AXES) {
@@ -336,14 +397,12 @@ bool config_store_id_conflicts(uint8_t self_axis, uint32_t esc_id, uint32_t mst_
     bool conflict = false;
     for (uint8_t i = 0; i < blob.count && !conflict; i++) {
         if (i == self_axis) continue;
-        const axis_config_t *other = &blob.axes[i];
-        if (!config_valid(other)) {
+        axis_config_t other = blob.axes[i];
+        if (!config_valid(&other)) {
             if (i != 0) continue;
-            axis_config_t fallback;
-            config_store_default_axis_config(0, &fallback);
-            other = &fallback;
+            config_store_default_axis_config(0, &other);
         }
-        conflict = id_pair_conflicts(esc_id, mst_id, other->esc_id, other->mst_id);
+        conflict = id_pair_conflicts(esc_id, mst_id, other.esc_id, other.mst_id);
     }
     nvs_close(h);
     return conflict;
@@ -354,6 +413,10 @@ bool config_store_save_axis_config(uint8_t axis, const axis_config_t *cfg,
 {
     if (!s_ready) {
         snprintf(msg, msg_len, "NVS 未初始化，配置未保存");
+        return false;
+    }
+    if (s_config_invalid) {
+        snprintf(msg, msg_len, "统一配置 cfg_all 损坏/版本不兼容，拒绝写入；请先备份并处理 NVS");
         return false;
     }
     if (axis >= DM_LINK_MAX_AXES || !config_valid(cfg)) {

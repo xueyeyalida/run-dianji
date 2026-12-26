@@ -649,19 +649,22 @@ static int cmd_setid(int argc, char **argv)
     char msg[160];
     bool ok = dm_link_setid((uint32_t)esc, (uint32_t)mst, msg, sizeof(msg));
     printf("%s\n", msg);
+    bool saved = false;
     if (ok) {
         char cfg_msg[160];
         uint8_t axis = dm_link_get_active_axis();
-        if (config_store_save_axis(axis, (uint32_t)esc, (uint32_t)mst,
-                                   cfg_msg, sizeof(cfg_msg))) {
+        saved = config_store_save_axis(axis, (uint32_t)esc, (uint32_t)mst,
+                                       cfg_msg, sizeof(cfg_msg));
+        if (saved) {
             printf("%s\n", cfg_msg);
             printf("下次上电会使用新的 ID，不需要重新编译 main.c。\n");
         } else {
-            printf("警告: 电机 ID 已保存，但固件本机配置保存失败: %s\n", cfg_msg);
-            printf("下次上电该轴会使用旧的 NVS 配置或默认 ID，请检查 NVS。\n");
+            printf("错误: 电机端 ID 已写入，但固件本机配置保存失败: %s\n", cfg_msg);
+            printf("电机与本机配置现在不一致；请先处理 NVS，再继续运动。\n");
+            printf("注意: 下次上电该轴会使用旧的 NVS 配置或默认 ID。\n");
         }
     }
-    return ok ? 0 : 1;
+    return (ok && saved) ? 0 : 1;
 }
 
 static int cmd_safespin(int argc, char **argv)
@@ -816,6 +819,10 @@ static int cmd_gain(int argc, char **argv)
         printf("拒绝: kp 必须在 0~500 之间\n");
         return 1;
     }
+    if (kp > 0.0f) {
+        printf("拒绝: gain 不能设置正 kp；MIT 位置模式当前已暂时封禁\n");
+        return 1;
+    }
     if (kd < 0.0f || kd > 5.0f) {
         printf("拒绝: kd 必须在 0~5 之间\n");
         return 1;
@@ -823,6 +830,10 @@ static int cmd_gain(int argc, char **argv)
     if (fabsf(tff) > m.t_max) {
         printf("拒绝: |t_ff|=%.3f 超过当前 TMAX=%.3f Nm\n",
                (double)fabsf(tff), (double)m.t_max);
+        return 1;
+    }
+    if (kp == 0.0f && kd == 0.0f && fabsf(tff) > 0.5f) {
+        printf("拒绝: 纯力矩模式(gain 0 0) 的 |t_ff| 限制为 0.5 Nm\n");
         return 1;
     }
 
@@ -1145,6 +1156,10 @@ static int cmd_play(int argc, char **argv)
     }
     if (kp < 0.0f || kp > 500.0f || kd < 0.0f || kd > 5.0f) {
         printf("拒绝: kp 必须在 0..500，kd 必须在 0..5\n");
+        return 1;
+    }
+    if (argc == 3 && kd < 0.001f) {
+        printf("拒绝: 显式回放 kd 不能为 0；请给出 >=0.001 的阻尼\n");
         return 1;
     }
     // 未显式指定 kd 时使用至少 1.0 的阻尼，避免旧 NVS 中偏低 kd 导致

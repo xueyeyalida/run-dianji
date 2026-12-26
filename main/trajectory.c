@@ -633,8 +633,8 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
         return false;
     }
     if (!isfinite(kp) || !isfinite(kd) ||
-        kp < 0.0f || kp > 500.0f || kd < 0.0f || kd > 5.0f) {
-        snprintf(msg, msg_len, "kp 必须在 0..500，kd 必须在 0..5（且为有限数）");
+        kp < 0.0f || kp > 500.0f || kd < 0.001f || kd > 5.0f) {
+        snprintf(msg, msg_len, "kp 必须在 0..500，kd 必须在 0.001..5（且为有限数）");
         return false;
     }
 

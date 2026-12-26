@@ -34,6 +34,7 @@ static SemaphoreHandle_t s_target_mutex;   // 保护 s_axes[].target
 static SemaphoreHandle_t s_axis_mutex;     // 递归锁：串行化“选轴+多步操作”，防止多步操作中途换轴
 static bool s_ctrl_started = false;        // 由 s_motor_mutex 保护
 static volatile bool s_estop_latched = false; // 全轴急停锁存；只有显式 clear 才解除
+static bool dm_link_disable_axis(uint8_t axis);
 // 急停位由控制台/控制/接收任务共享，统一使用原子读写，避免跨核缓存时序。
 static inline bool estop_latched_load(void)
 {
@@ -151,18 +152,25 @@ static void force_safe_stop(uint8_t axis, const char *reason)
 {
     if (axis >= s_axis_count) return;
     bool was_enabled;
+    uint32_t esc_id = 0;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
     was_enabled = s_axes[axis].motor.enabled;
     s_axes[axis].motor.enabled = false;
+    esc_id = s_axes[axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     xSemaphoreGive(s_target_mutex);
 
+    // 反馈故障/超时路径也必须真正发送失能帧，不能只清本机标志。
+    uint8_t frame[8];
+    dm_motor_build_disable(frame);
+    esp_err_t err = twai_bus_send(esc_id, frame, 8, 20);
     if (was_enabled) {
-        ESP_LOGE(TAG, "轴%u: %s，已强制清零目标并标记失能，需重新手动 enable 才能继续运动",
-                 (unsigned)axis, reason);
+        ESP_LOGE(TAG, "轴%u: %s，已强制清零目标并发送失能帧(%s)，"
+                      "需重新手动 enable 才能继续运动",
+                 (unsigned)axis, reason, (err == ESP_OK) ? "OK" : "失败");
     }
 }
 
@@ -297,6 +305,7 @@ static void ctrl_task(void *arg)
         // 本周期发送时间预算：所有轴共享 period，避免多轴时逐轴 2ms 超时
         // 叠加拖垮控制周期（保留 1ms 余量；超预算后改为非阻塞尝试）。
         const int64_t cycle_deadline_us = esp_timer_get_time() + period_us - 1000;
+        bool need_disable[DM_LINK_MAX_AXES] = {false};
 
         // 每个轴独立检查反馈超时，并发送自己的 MIT 帧；一个轴离线不阻断其它轴。
         for (uint8_t axis = 0; axis < s_axis_count; axis++) {
@@ -323,8 +332,9 @@ static void ctrl_task(void *arg)
 
             if (timed_out) {
                 memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+                need_disable[axis] = true;
                 if (was_enabled) {
-                    ESP_LOGE(TAG, "轴%u: 电机反馈超时(>500ms)，已强制清零目标并标记失能，需重新手动 enable 才能继续运动",
+                    ESP_LOGE(TAG, "轴%u: 电机反馈超时(>500ms)，将清除目标并发送失能帧，需重新手动 enable 才能继续运动",
                              (unsigned)axis);
                 }
             }
@@ -340,7 +350,8 @@ static void ctrl_task(void *arg)
                     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
                     enabled = false;
                     s_overspeed_streak[axis] = 0;
-                    ESP_LOGE(TAG, "轴%u: 实际速度超限(%.3f rad/s > %.3f rad/s)，已强制清除目标并失能",
+                    need_disable[axis] = true;
+                    ESP_LOGE(TAG, "轴%u: 实际速度超限(%.3f rad/s > %.3f rad/s)，将清除目标并发送失能帧",
                              (unsigned)axis, (double)vel,
                              (double)(s_spin_limit * ACTUAL_SPEED_LIMIT_FACTOR));
                 }
@@ -356,6 +367,10 @@ static void ctrl_task(void *arg)
             } else {
                 // 失能时绝不发送非零运动目标：无论目标是否被清干净，这里强制归零。
                 p = v = kp = kd = tff = 0.0f;
+            }
+
+            if (need_disable[axis]) {
+                continue; // 本周期不发送 MIT 帧，统一在释放目标锁后发失能帧
             }
 
             uint8_t frame[8];
@@ -384,6 +399,14 @@ static void ctrl_task(void *arg)
             }
         }
         xSemaphoreGive(s_target_mutex);
+
+        // 超速/反馈超时后真正发送 FF..FD；不能在持有 s_target_mutex 时调用
+        // dm_link_disable_axis，否则会重复取锁而死锁。
+        for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+            if (need_disable[axis]) {
+                (void)dm_link_disable_axis(axis);
+            }
+        }
 
         vTaskDelayUntil(&last_wake, period);
     }
@@ -789,13 +812,19 @@ void dm_link_disable(void)
 
 void dm_link_estop_all(void)
 {
-    estop_latched_store(true);
     if (!link_ready()) {
+        estop_latched_store(true);
         ESP_LOGW(TAG, "全轴急停已锁存（dm_link 尚未初始化）");
         return;
     }
 
+    // 先取得轴锁和整轮目标锁，再置锁存位；这样急停生效前已经进入
+    // 控制周期的那一帧可以完成，但锁存之后 ctrl_task 不能再发送新帧。
+    // axis_lock 同时阻止 enable/disable 与急停交错。
     axis_lock();
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    estop_latched_store(true);
+
     uint8_t frame[8];
     dm_motor_build_disable(frame);
     for (uint8_t axis = 0; axis < s_axis_count; axis++) {
@@ -805,15 +834,13 @@ void dm_link_estop_all(void)
         esc_id = s_axes[axis].motor.esc_id;
         xSemaphoreGive(s_motor_mutex);
 
-        xSemaphoreTake(s_target_mutex, portMAX_DELAY);
         memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
-        xSemaphoreGive(s_target_mutex);
-
         esp_err_t err = twai_bus_send(esc_id, frame, 8, 20);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "轴%u 急停失能帧发送失败: %s", (unsigned)axis, esp_err_to_name(err));
         }
     }
+    xSemaphoreGive(s_target_mutex);
     axis_unlock();
     ESP_LOGW(TAG, "estop: 全轴急停已锁存，所有轴目标清零并保持失能；输入 estop clear 才能解除");
 }
@@ -923,6 +950,23 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
     // 任何 kp>0 的目标都不下发；只允许纯速度/阻尼/力矩。
     if (kp > 0.0f) {
         ESP_LOGE(TAG, "MIT 位置模式已暂时封禁，拒绝 kp=%.3f 的目标", (double)kp);
+        return;
+    }
+    if (kp < 0.0f || kd < 0.0f || kd > 5.0f) {
+        ESP_LOGE(TAG, "拒绝非法增益 kp=%.3f kd=%.3f", (double)kp, (double)kd);
+        return;
+    }
+    uint8_t active = snapshot_active_axis();
+    float tmax = 0.0f;
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    tmax = s_axes[active].motor.t_max;
+    xSemaphoreGive(s_motor_mutex);
+    if (fabsf(t_ff) > tmax) {
+        ESP_LOGE(TAG, "拒绝 |t_ff|=%.3f 超过 TMAX=%.3f", (double)fabsf(t_ff), (double)tmax);
+        return;
+    }
+    if (kp == 0.0f && kd == 0.0f && fabsf(t_ff) > 0.5f) {
+        ESP_LOGE(TAG, "纯力矩模式 |t_ff| 限制为 0.5Nm，拒绝 %.3f", (double)t_ff);
         return;
     }
     if (v_des > s_spin_limit) v_des = s_spin_limit;
@@ -1441,6 +1485,10 @@ bool dm_link_run_sine_test(float amplitude_rad, float frequency_hz,
         snprintf(msg, msg_len, "拒绝正弦测试: 电机当前离线");
         return false;
     }
+    if (kp > 0.0f) {
+        snprintf(msg, msg_len, "拒绝正弦测试: MIT 位置模式已暂时封禁(kp=%.3f)", (double)kp);
+        return false;
+    }
 
     if (!isfinite(amplitude_rad) || !isfinite(frequency_hz) ||
         !isfinite(kp) || !isfinite(kd) || !isfinite(t_ff)) {
@@ -1826,6 +1874,7 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
     float total_rad[DM_LINK_MAX_AXES] = {0};
     bool reached[DM_LINK_MAX_AXES] = {0};
     int64_t last_progress_us[DM_LINK_MAX_AXES] = {0};
+    float last_progress_rad[DM_LINK_MAX_AXES] = {0};
     int64_t start_us = 0;
     bool ok = false;
 
@@ -1900,7 +1949,6 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
             if (reached[axis]) {
                 continue;
             }
-            float before_rad = total_rad[axis];
             float dp = m.pos - prev_pos[axis];
             if (m.p_max > 0.0f) {
                 if (dp > m.p_max) dp -= 2.0f * m.p_max;
@@ -1909,12 +1957,15 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
             total_rad[axis] += (speeds[axis] < 0.0f) ? -dp : dp;
             prev_pos[axis] = m.pos;
             int64_t now_us = esp_timer_get_time();
-            if (total_rad[axis] > before_rad + 0.002f) {
+            // 按累计进展判断，不能按单次 5ms 增量判断：0.3rad/s 的
+            // 单次增量约 0.0015rad，永远达不到 0.002rad 的阈值。
+            if (total_rad[axis] - last_progress_rad[axis] > 0.002f) {
+                last_progress_rad[axis] = total_rad[axis];
                 last_progress_us[axis] = now_us;
             } else if (now_us - last_progress_us[axis] > 3000000 &&
                        total_rad[axis] < target_rad) {
-                // 命令速度非零但该轴 3 秒内没有实质位置进展：可能是卡死、
-                // 负载过大或力矩饱和。整组停止，避免其他轴继续超程。
+                // 命令速度非零但该轴 3 秒内没有累计 0.002rad 进展：
+                // 可能是卡死、负载过大或力矩饱和。整组停止。
                 snprintf(msg, msg_len, "多轴测试中止，轴%u 3秒无位置进展",
                          (unsigned)axis);
                 goto stop;
