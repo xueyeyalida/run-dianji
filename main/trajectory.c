@@ -231,13 +231,48 @@ bool trajectory_record_stop(char *msg, size_t msg_len)
         if (i == 0 || s_points[i].pos_rel > max_rel) max_rel = s_points[i].pos_rel;
     }
     const char *warning = "";
+    bool trimmed = false;
     if (max_rel - min_rel < 0.005f) {
         warning = "；警告:几乎未动";
+    } else if (s_count >= 2) {
+        // 操作员常常先停一会儿再手动转；play 会原样复现这段开头静止，
+        // 看起来像“使能后一直嗡响不动”。裁掉首尾静止段，只保留实际运动。
+        const float trim_eps = 0.002f;
+        size_t first = 0;
+        size_t last = s_count - 1;
+        const float p0 = s_points[0].pos_rel;
+        const float pn = s_points[last].pos_rel;
+        while (first + 1 < s_count &&
+               fabsf(s_points[first].pos_rel - p0) < trim_eps) {
+            first++;
+        }
+        while (last > first &&
+               fabsf(s_points[last].pos_rel - pn) < trim_eps) {
+            last--;
+        }
+        size_t new_count = last - first + 1;
+        if (new_count >= 2 && (first > 0 || last + 1 < s_count)) {
+            float new_first_rel = s_points[first].pos_rel;
+            s_first_raw = wrap_to_range(s_first_raw + new_first_rel, s_pmax);
+            if (first > 0) {
+                memmove(s_points, &s_points[first],
+                        new_count * sizeof(s_points[0]));
+            }
+            uint32_t t_first = s_points[0].t_ms;
+            for (size_t i = 0; i < new_count; i++) {
+                s_points[i].t_ms -= t_first;
+                s_points[i].pos_rel -= new_first_rel;
+            }
+            s_count = new_count;
+            duration = s_points[s_count - 1].t_ms;
+            trimmed = true;
+        }
     }
-    snprintf(msg, msg_len, "示教完成%s: %u点, %.1fs, 范围%.3frad%s；回起点后play",
+    snprintf(msg, msg_len, "示教完成%s: %u点, %.1fs, 范围%.3frad%s%s；回起点后play",
              s_buffer_full ? "(满)" : "",
              (unsigned)s_count, (double)duration / 1000.0,
-             (double)(max_rel - min_rel), warning);
+             (double)(max_rel - min_rel), warning,
+             trimmed ? ",已裁首尾静止" : "");
     return true;
 }
 
