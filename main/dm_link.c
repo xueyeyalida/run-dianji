@@ -34,6 +34,8 @@ static SemaphoreHandle_t s_target_mutex;   // 保护 s_axes[].target
 static SemaphoreHandle_t s_axis_mutex;     // 递归锁：串行化“选轴+多步操作”，防止多步操作中途换轴
 static bool s_ctrl_started = false;        // 由 s_motor_mutex 保护
 static volatile bool s_estop_latched = false; // 全轴急停锁存；只有显式 clear 才解除
+// turnsall 启动/运行期间由 disable 命令触发的取消请求；下一次 turnsall 开始时清除。
+static volatile bool s_turns_all_cancel = false;
 
 static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
 
@@ -275,6 +277,9 @@ static void ctrl_task(void *arg)
     TickType_t last_wake = xTaskGetTickCount();
 
     for (;;) {
+        // 整轮发送与全轴目标提交互斥，避免在轮次中间切换目标，
+        // 也避免清零后仍从上一轮快照发送运动帧。
+        xSemaphoreTake(s_target_mutex, portMAX_DELAY);
         // 本周期发送时间预算：所有轴共享 period，避免多轴时逐轴 2ms 超时
         // 叠加拖垮控制周期（保留 1ms 余量；超预算后改为非阻塞尝试）。
         const int64_t cycle_deadline_us = esp_timer_get_time() + period_us - 1000;
@@ -301,9 +306,7 @@ static void ctrl_task(void *arg)
             xSemaphoreGive(s_motor_mutex);
 
             if (timed_out) {
-                xSemaphoreTake(s_target_mutex, portMAX_DELAY);
                 memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
-                xSemaphoreGive(s_target_mutex);
                 if (was_enabled) {
                     ESP_LOGE(TAG, "轴%u: 电机反馈超时(>500ms)，已强制清零目标并标记失能，需重新手动 enable 才能继续运动",
                              (unsigned)axis);
@@ -311,12 +314,10 @@ static void ctrl_task(void *arg)
             }
 
             float p, v, kp, kd, tff;
-            if (enabled) {
-                xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+            if (enabled && !s_estop_latched) {
                 p = s_axes[axis].target.p_des; v = s_axes[axis].target.v_des;
                 kp = s_axes[axis].target.kp;   kd = s_axes[axis].target.kd;
                 tff = s_axes[axis].target.t_ff;
-                xSemaphoreGive(s_target_mutex);
             } else {
                 // 失能时绝不发送非零运动目标：无论目标是否被清干净，这里强制归零。
                 p = v = kp = kd = tff = 0.0f;
@@ -347,6 +348,7 @@ static void ctrl_task(void *arg)
                 s_tx_fail_streak[axis] = 0;
             }
         }
+        xSemaphoreGive(s_target_mutex);
 
         vTaskDelayUntil(&last_wake, period);
     }
@@ -597,15 +599,14 @@ void dm_link_start(uint32_t ctrl_rate_hz)
     ESP_LOGI(TAG, "控制任务已启动，频率 = %u Hz", (unsigned)ctrl_rate_hz);
 }
 
-void dm_link_enable(void)
+static void dm_link_enable_axis(uint8_t axis)
 {
-    if (!link_ready()) {
+    if (!link_ready() || axis >= s_axis_count) {
         ESP_LOGE(TAG, "dm_link 尚未初始化，拒绝使能");
         return;
     }
-    // 整个使能确认过程固定作用于操作开始时的当前轴，避免中途换轴。
+    // 整个使能确认过程固定作用于本次操作的轴，避免中途换轴。
     axis_lock();
-    uint8_t axis = snapshot_active_axis();
 
     if (s_estop_latched) {
         ESP_LOGE(TAG, "轴%u 拒绝使能: 全轴急停仍处于锁存状态，请先执行 estop clear",
@@ -703,24 +704,31 @@ void dm_link_enable(void)
     axis_unlock();
 }
 
-void dm_link_disable(void)
+void dm_link_enable(void)
 {
     if (!link_ready()) {
-        ESP_LOGW(TAG, "dm_link 尚未初始化，失能/清零请求被忽略");
+        ESP_LOGE(TAG, "dm_link 尚未初始化，拒绝使能");
         return;
     }
+    dm_link_enable_axis(snapshot_active_axis());
+}
+
+static bool dm_link_disable_axis(uint8_t axis)
+{
+    if (!link_ready() || axis >= s_axis_count) {
+        ESP_LOGW(TAG, "dm_link 尚未初始化，失能/清零请求被忽略");
+        return false;
+    }
     axis_lock();
-    uint8_t axis = snapshot_active_axis();
-    // 先在本机侧标记失能：下一个控制周期起 ctrl_task 会强制发零增益帧，
-    // 立刻停止真实运动输出，不等失能帧真正发送成功。
+    // 先在同一 target→motor 边界内标记失能并清零目标，确保 ctrl_task
+    // 不会在“已失能但旧目标还在”的窗口里继续发非零帧。
     uint32_t esc_id;
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
     s_axes[axis].motor.enabled = false;
     esc_id = s_axes[axis].motor.esc_id;
-    xSemaphoreGive(s_motor_mutex);
-
-    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+    xSemaphoreGive(s_motor_mutex);
     xSemaphoreGive(s_target_mutex);
 
     uint8_t frame[8];
@@ -732,6 +740,16 @@ void dm_link_disable(void)
         ESP_LOGI(TAG, "轴%u 已发送失能帧 (FF..FD)，控制目标已清零", (unsigned)axis);
     }
     axis_unlock();
+    return err == ESP_OK;
+}
+
+void dm_link_disable(void)
+{
+    if (!link_ready()) {
+        ESP_LOGW(TAG, "dm_link 尚未初始化，失能/清零请求被忽略");
+        return;
+    }
+    (void)dm_link_disable_axis(snapshot_active_axis());
 }
 
 void dm_link_estop_all(void)
@@ -842,6 +860,17 @@ void dm_link_clear_error(void)
     axis_unlock();
 }
 
+// 调用方必须持有 s_target_mutex；不改变当前轴选择。
+static void set_target_axis_locked(uint8_t axis, float p, float v,
+                                   float kp, float kd, float tff)
+{
+    s_axes[axis].target.p_des = p;
+    s_axes[axis].target.v_des = v;
+    s_axes[axis].target.kp = kp;
+    s_axes[axis].target.kd = kd;
+    s_axes[axis].target.t_ff = tff;
+}
+
 void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff)
 {
     if (!link_ready()) {
@@ -874,11 +903,7 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
     }
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
-    s_axes[axis].target.p_des = p_des;
-    s_axes[axis].target.v_des = v_des;
-    s_axes[axis].target.kp = kp;
-    s_axes[axis].target.kd = kd;
-    s_axes[axis].target.t_ff = t_ff;
+    set_target_axis_locked(axis, p_des, v_des, kp, kd, t_ff);
     xSemaphoreGive(s_target_mutex);
     axis_unlock();
 }
@@ -1656,4 +1681,236 @@ bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
              (double)((esp_timer_get_time() - start_us) / 1000000.0));
     ESP_LOGI(TAG, "turns: %s", msg);
     return true;
+}
+
+// 多轴同时转动测试：所有轴必须已经失能且在安全状态，全部使能成功后才
+// 在同一轮 ctrl_task 周期里下发相同的速度目标。任何轴异常都整组停机。
+static const char *turnsall_fault(uint8_t axis, const dm_motor_t *m, bool running)
+{
+    if (s_estop_latched) return "全轴急停已锁存";
+    if (!m->ranges_ok) return "量程或模式未确认";
+    if (m->last_fb_time_us != 0 &&
+        esp_timer_get_time() - m->last_fb_time_us > 500000) {
+        return "反馈超时";
+    }
+    if (!m->online) return "离线";
+    if (!dm_link_tx_healthy(axis)) return "控制帧连续发送失败";
+    if (running) {
+        if (m->fb_err >= 5) return "电机反馈故障";
+        if (!m->enabled || m->fb_err != 1) return "未确认使能或使能丢失";
+    } else {
+        if (m->enabled || m->fb_err == 1) return "轴已使能，请先失能";
+        if (m->fb_err != 0) return "失能状态反馈异常";
+    }
+    return NULL;
+}
+
+bool dm_link_turns_all_ready(char *msg, size_t msg_len)
+{
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "多轴测试拒绝，没有已配置轴");
+        return false;
+    }
+    if (s_axis_count < 2) {
+        snprintf(msg, msg_len, "多轴测试拒绝，至少需要两轴，单轴请用 turns");
+        return false;
+    }
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        const char *reason = turnsall_fault(axis, &m, false);
+        if (reason) {
+            snprintf(msg, msg_len, "多轴测试拒绝，轴%u %s（fb_err=%u）",
+                     (unsigned)axis, reason, (unsigned)m.fb_err);
+            return false;
+        }
+    }
+    return true;
+}
+
+void dm_link_turns_all_cancel(void)
+{
+    s_turns_all_cancel = true;
+}
+
+bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout_ms,
+                                char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) {
+        return false;
+    }
+    if (!isfinite(turns) || turns < SAFE_TURN_MIN_TURNS ||
+        turns > SAFE_TURN_MAX_TURNS) {
+        snprintf(msg, msg_len, "多轴测试拒绝，圈数必须在 0.1~5.0 之间");
+        return false;
+    }
+    if (!isfinite(speed_rad_s) || speed_rad_s < 0.05f ||
+        speed_rad_s > dm_link_get_spin_limit()) {
+        snprintf(msg, msg_len, "多轴测试拒绝，速度非法或超过 spin 限幅");
+        return false;
+    }
+    if (timeout_ms < 1000u || timeout_ms > SAFE_TURN_MAX_DURATION_MS) {
+        snprintf(msg, msg_len, "多轴测试拒绝，超时参数超出范围");
+        return false;
+    }
+    const float nominal_s = turns * 6.2831853f / speed_rad_s;
+    if (nominal_s >= (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f) {
+        snprintf(msg, msg_len, "多轴测试拒绝，预计 %.1f 秒超过 %.0f 秒运行上限",
+                 (double)nominal_s,
+                 (double)((float)SAFE_TURN_MAX_DURATION_MS / 1000.0f));
+        return false;
+    }
+    if (!dm_link_turns_all_ready(msg, msg_len)) {
+        return false;
+    }
+    s_turns_all_cancel = false;
+
+    const uint8_t count = s_axis_count;
+    const float target_rad = turns * 6.2831853f;
+    float prev_pos[DM_LINK_MAX_AXES] = {0};
+    float total_rad[DM_LINK_MAX_AXES] = {0};
+    int64_t start_us = 0;
+    bool ok = false;
+
+    // 顺序使能每一轴；任何一轴失败都进入 stop，把已经使能的轴全部失能。
+    for (uint8_t axis = 0; axis < count; axis++) {
+        if (s_turns_all_cancel) {
+            snprintf(msg, msg_len, "多轴测试已取消（disable）");
+            goto stop;
+        }
+        dm_link_enable_axis(axis);
+        if (s_turns_all_cancel) {
+            snprintf(msg, msg_len, "多轴测试已取消（disable）");
+            goto stop;
+        }
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        const char *reason = turnsall_fault(axis, &m, true);
+        if (reason) {
+            snprintf(msg, msg_len, "多轴使能失败，轴%u %s（fb_err=%u）",
+                     (unsigned)axis, reason, (unsigned)m.fb_err);
+            goto stop;
+        }
+    }
+
+    // ctrl_task 在整轮发送期间持有 s_target_mutex；这里一次提交所有轴的
+    // 目标，避免第一轴已经启动、后续轴还没拿到目标的错位。
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    for (uint8_t axis = 0; axis < count; axis++) {
+        const dm_motor_t *m = &s_axes[axis].motor;
+        const char *reason = turnsall_fault(axis, m, true);
+        if (reason) {
+            snprintf(msg, msg_len, "多轴启动中止，轴%u %s", (unsigned)axis, reason);
+            xSemaphoreGive(s_motor_mutex);
+            xSemaphoreGive(s_target_mutex);
+            goto stop;
+        }
+        prev_pos[axis] = m->pos;
+    }
+    for (uint8_t axis = 0; axis < count; axis++) {
+        set_target_axis_locked(axis, 0.0f, speed_rad_s, 0.0f, SAFE_SPIN_KD, 0.0f);
+    }
+    start_us = esp_timer_get_time();
+    xSemaphoreGive(s_motor_mutex);
+    xSemaphoreGive(s_target_mutex);
+
+    TickType_t last_wake = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5));
+        if (s_turns_all_cancel) {
+            snprintf(msg, msg_len, "多轴测试已取消（disable）");
+            break;
+        }
+        bool all_done = true;
+        uint8_t pending_axis = 0;
+        for (uint8_t axis = 0; axis < count; axis++) {
+            dm_motor_t m;
+            dm_link_get_status_axis(axis, &m);
+            const char *reason = turnsall_fault(axis, &m, true);
+            if (reason) {
+                snprintf(msg, msg_len, "多轴测试中止，轴%u %s（fb_err=%u）",
+                         (unsigned)axis, reason, (unsigned)m.fb_err);
+                goto stop;
+            }
+            float dp = m.pos - prev_pos[axis];
+            if (m.p_max > 0.0f) {
+                if (dp > m.p_max) dp -= 2.0f * m.p_max;
+                if (dp < -m.p_max) dp += 2.0f * m.p_max;
+            }
+            total_rad[axis] += dp;
+            prev_pos[axis] = m.pos;
+            if (total_rad[axis] < target_rad) {
+                all_done = false;
+                pending_axis = axis;
+            }
+        }
+        if (all_done) {
+            if (s_estop_latched) {
+                snprintf(msg, msg_len, "多轴测试完成前检测到急停锁存");
+                break;
+            }
+            snprintf(msg, msg_len, "多轴测试完成，%u 轴均达到 %.2f 圈",
+                     (unsigned)count, (double)turns);
+            ok = true;
+            break;
+        }
+        if (esp_timer_get_time() - start_us >= (int64_t)timeout_ms * 1000) {
+            snprintf(msg, msg_len, "多轴测试超时，轴%u 尚未达到目标圈数",
+                     (unsigned)pending_axis);
+            break;
+        }
+    }
+
+stop:
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    for (uint8_t axis = 0; axis < count; axis++) {
+        s_axes[axis].motor.enabled = false;
+        set_target_axis_locked(axis, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    xSemaphoreGive(s_motor_mutex);
+    xSemaphoreGive(s_target_mutex);
+
+    uint8_t failed_axis = count;
+    for (uint8_t axis = 0; axis < count; axis++) {
+        if (!dm_link_disable_axis(axis) && failed_axis == count) {
+            failed_axis = axis;
+        }
+    }
+    if (failed_axis != count) {
+        size_t used = strlen(msg);
+        if (used < msg_len) {
+            snprintf(msg + used, msg_len - used, "；轴%u 失能帧发送失败",
+                     (unsigned)failed_axis);
+        }
+        ok = false;
+    }
+
+    // 发送失能帧成功不等于驱动器已经确认失能；在有限窗口内等待每个轴
+    // 回读 fb_err=0，避免把“本机 enabled=false”误报成物理停机。
+    bool stop_confirmed = true;
+    for (int i = 0; i < 50; i++) {
+        stop_confirmed = true;
+        for (uint8_t axis = 0; axis < count; axis++) {
+            dm_motor_t m;
+            dm_link_get_status_axis(axis, &m);
+            if (!m.online || m.enabled || m.fb_err != 0) {
+                stop_confirmed = false;
+                break;
+            }
+        }
+        if (stop_confirmed) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!stop_confirmed) {
+        size_t used = strlen(msg);
+        if (used < msg_len) {
+            snprintf(msg + used, msg_len - used, "；失能未获全部反馈确认");
+        }
+        ok = false;
+    }
+    return ok;
 }

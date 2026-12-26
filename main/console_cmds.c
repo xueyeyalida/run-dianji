@@ -33,6 +33,7 @@ static const char *HELP_TEXT =
     "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff]\n"
     "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
     "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
+    "  turnsall <n> [speed] 所有已配置轴同时做多圈测试（至少两轴，默认 speed=0.3 rad/s）\n"
     "  teach start|stop|status|clear|save|load|erase  单轴示教记录/Flash持久化（失能下 50Hz）\n"
     "  play [kp] [kd]       回放示教轨迹（默认用当前轴 NVS kp/kd，未配置为 5.0/0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
     "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
@@ -75,6 +76,7 @@ typedef enum {
     JOB_SAFESPIN,
     JOB_SINE,
     JOB_TURNS,
+    JOB_TURNS_ALL,
     JOB_PLAY,
 } motion_job_kind_t;
 
@@ -95,6 +97,7 @@ static const char *motion_job_name(motion_job_kind_t kind)
     case JOB_SAFESPIN: return "safespin";
     case JOB_SINE: return "sine";
     case JOB_TURNS: return "turns";
+    case JOB_TURNS_ALL: return "turnsall";
     case JOB_PLAY: return "play";
     default: return "none";
     }
@@ -130,6 +133,10 @@ static void motion_task(void *arg)
     case JOB_TURNS:
         ok = dm_link_run_turn_test(s_job.f1, s_job.f2, s_job.duration_ms,
                                    s_job.result, sizeof(s_job.result));
+        break;
+    case JOB_TURNS_ALL:
+        ok = dm_link_run_turns_all_test(s_job.f1, s_job.f2, s_job.duration_ms,
+                                        s_job.result, sizeof(s_job.result));
         break;
     case JOB_PLAY:
         ok = trajectory_play(s_job.axis, s_job.f1, s_job.f2,
@@ -506,6 +513,10 @@ static int cmd_enable(int argc, char **argv)
 static int cmd_disable(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    if (s_job_busy && s_job.kind == JOB_TURNS_ALL) {
+        dm_link_turns_all_cancel();
+        printf("已请求取消 turnsall；继续关闭当前轴并等待整组停止\n");
+    }
     dm_link_disable();
     return 0;
 }
@@ -897,6 +908,63 @@ static int cmd_turns(int argc, char **argv)
     return motion_job_start(JOB_TURNS) ? 0 : 1;
 }
 
+static int cmd_turnsall(int argc, char **argv)
+{
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
+    if (argc < 2 || argc > 3) {
+        printf("用法: turnsall <圈数> [速度 rad/s]\n");
+        return 1;
+    }
+
+    float turns, speed = SAFE_TURN_DEFAULT_SPEED;
+    if (!parse_float_strict(argv[1], &turns)) {
+        printf("参数非法: 圈数必须是有限数字\n");
+        return 1;
+    }
+    if (argc == 3 && !parse_float_strict(argv[2], &speed)) {
+        printf("参数非法: 速度必须是有限数字\n");
+        return 1;
+    }
+    if (turns < SAFE_TURN_MIN_TURNS || turns > SAFE_TURN_MAX_TURNS) {
+        printf("拒绝: 圈数必须在 %.1f~%.1f 之间\n",
+               (double)SAFE_TURN_MIN_TURNS, (double)SAFE_TURN_MAX_TURNS);
+        return 1;
+    }
+    if (speed < 0.05f || speed > dm_link_get_spin_limit()) {
+        printf("拒绝: 速度必须在 0.05~%.3f rad/s 之间\n",
+               (double)dm_link_get_spin_limit());
+        return 1;
+    }
+
+    char ready_msg[192];
+    if (!dm_link_turns_all_ready(ready_msg, sizeof(ready_msg))) {
+        printf("%s\n", ready_msg);
+        return 1;
+    }
+
+    float est_s = turns * 6.2831853f / speed;
+    const float max_run_s = (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f;
+    if (est_s >= max_run_s) {
+        printf("拒绝: 预计转动 %.1f 秒，需低于 %.0f 秒运行上限\n",
+               (double)est_s, (double)max_run_s);
+        return 1;
+    }
+    float timeout_s = est_s * 3.0f + 5.0f;
+    if (timeout_s > max_run_s) {
+        timeout_s = max_run_s;
+    }
+    uint32_t timeout_ms = (uint32_t)(timeout_s * 1000.0f + 0.5f);
+    s_job.f1 = turns;
+    s_job.f2 = speed;
+    s_job.duration_ms = timeout_ms;
+    printf("turnsall: 启动全轴异步多圈测试（%.2f 圈, %.3f rad/s, 超时 %.0f 秒）；"
+           "输入 job 查看结果，输入 estop 可随时急停。\n",
+           (double)turns, (double)speed, (double)timeout_s);
+    return motion_job_start(JOB_TURNS_ALL) ? 0 : 1;
+}
+
 static int cmd_estop(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "clear") == 0) {
@@ -1053,6 +1121,7 @@ void console_cmds_register(void)
     register_cmd("gain", "gain <kp> <kd> [tff] 更新当前目标增益", &cmd_gain);
     register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 异步安全位置正弦", &cmd_sine);
     register_cmd("turns", "turns <n> [speed] 异步安全多圈速度测试", &cmd_turns);
+    register_cmd("turnsall", "turnsall <n> [speed] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);
     register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);
     register_cmd("estop", "estop [clear] 全轴急停锁存/清除", &cmd_estop);
