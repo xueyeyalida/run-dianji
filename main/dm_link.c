@@ -64,6 +64,8 @@ static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
 // 判断"发送持续失败"并提前中止；不影响原有限频日志逻辑。
 #define TX_FAIL_STREAK_ABORT_THRESHOLD 10 // 200Hz 下约 50ms 连续失败
 static volatile uint32_t s_tx_fail_streak[DM_LINK_MAX_AXES];
+// 最近一次组目标选中的轴掩码；非零表示总控组处于活动状态。
+static volatile uint8_t s_group_active_mask = 0;
 // 连续超速计数：实际反馈速度超过 spin 限幅的 1.5 倍时，连续 5 个控制
 // 周期（约 25ms）触发本轴安全停止，防止速度环/力矩指令导致失控。
 #define ACTUAL_SPEED_LIMIT_FACTOR 1.5f
@@ -832,6 +834,7 @@ void dm_link_estop_all(void)
         return;
     }
 
+    s_group_active_mask = 0;
     // 先取得轴锁和整轮目标锁，再置锁存位；这样急停生效前已经进入
     // 控制周期的那一帧可以完成，但锁存之后 ctrl_task 不能再发送新帧。
     // axis_lock 同时阻止 enable/disable 与急停交错。
@@ -1018,6 +1021,7 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     set_target_axis_locked(axis, p_des, v_des, kp, kd, t_ff);
     xSemaphoreGive(s_target_mutex);
+    s_group_active_mask = 0;
     axis_unlock();
 }
 
@@ -1032,6 +1036,7 @@ bool dm_link_enable_all(char *msg, size_t msg_len)
         snprintf(msg, msg_len, "组使能拒绝: 没有运行轴");
         return false;
     }
+    s_group_active_mask = 0;
     if (estop_latched_load() || estop_request_load()) {
         snprintf(msg, msg_len, "组使能拒绝: 急停锁存/请求中");
         return false;
@@ -1078,6 +1083,7 @@ bool dm_link_disable_all(char *msg, size_t msg_len)
         return false;
     }
     bool all_ok = true;
+    s_group_active_mask = 0;
     uint8_t failed = 0xFF;
     for (uint8_t axis = 0; axis < s_axis_count; axis++) {
         if (!dm_link_disable_axis(axis)) {
@@ -1111,6 +1117,7 @@ bool dm_link_stop_all(char *msg, size_t msg_len)
     for (uint8_t axis = 0; axis < s_axis_count; axis++) {
         set_target_axis_locked(axis, 0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
     }
+    s_group_active_mask = 0;
     xSemaphoreGive(s_target_mutex);
     snprintf(msg, msg_len, "全部 %u 轴速度目标已归零（保持使能）", (unsigned)s_axis_count);
     return true;
@@ -1120,7 +1127,9 @@ void dm_link_group_status(char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) return;
     size_t used = (size_t)snprintf(msg, msg_len,
-                                   "组: 轴数=%u 急停=%s\n",
+                                   "组: 状态=%s mask=0x%02X 轴数=%u 急停=%s\n",
+                                   dm_link_group_state_name(dm_link_get_group_state()),
+                                   (unsigned)dm_link_get_group_mask(),
                                    (unsigned)s_axis_count,
                                    (estop_latched_load() || estop_request_load()) ? "ON" : "OFF");
     for (uint8_t axis = 0; axis < s_axis_count && used < msg_len; axis++) {
@@ -1211,9 +1220,45 @@ bool dm_link_set_group_target(const dm_link_group_target_t *target,
         }
     }
     xSemaphoreGive(s_target_mutex);
+    s_group_active_mask = target->mask;
     axis_unlock();
     snprintf(msg, msg_len, "组目标已提交: mask=0x%02X", (unsigned)target->mask);
     return true;
+}
+
+const char *dm_link_group_state_name(dm_link_group_state_t state)
+{
+    switch (state) {
+    case DM_GROUP_IDLE: return "IDLE";
+    case DM_GROUP_RUNNING: return "RUNNING";
+    case DM_GROUP_FAULT: return "FAULT";
+    case DM_GROUP_ESTOP: return "ESTOP";
+    default: return "UNKNOWN";
+    }
+}
+
+uint8_t dm_link_get_group_mask(void)
+{
+    return s_group_active_mask;
+}
+
+dm_link_group_state_t dm_link_get_group_state(void)
+{
+    if (estop_latched_load() || estop_request_load()) {
+        return DM_GROUP_ESTOP;
+    }
+    if (s_group_active_mask == 0) {
+        return DM_GROUP_IDLE;
+    }
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(s_group_active_mask & (1u << axis))) continue;
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.enabled || m.fb_err >= 5) {
+            return DM_GROUP_FAULT;
+        }
+    }
+    return DM_GROUP_RUNNING;
 }
 
 void dm_link_get_status_axis(uint8_t axis, dm_motor_t *out)
@@ -2090,6 +2135,7 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
     if (!dm_link_turns_all_ready(msg, msg_len)) {
         return false;
     }
+    s_group_active_mask = 0;
 
     const float target_rad = turns * 6.2831853f;
     float prev_pos[DM_LINK_MAX_AXES] = {0};

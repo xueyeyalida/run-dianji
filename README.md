@@ -204,7 +204,7 @@ dm> estop
 `all` 提供总控入口：
 
 ```text
-all status                 查看所有轴使能/在线/故障摘要
+all status                 查看组状态、mask 和所有轴使能/在线/故障摘要
 all enable                 全部轴统一使能；任一轴失败会尝试全部失能
 all disable                全部轴失能（turnsall 运行中会先请求取消）
 all stop                   全部轴速度目标归零，kp=0、kd=0.5，保持使能

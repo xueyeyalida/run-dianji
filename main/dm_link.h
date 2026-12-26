@@ -182,6 +182,19 @@ typedef struct {
 bool dm_link_set_group_target(const dm_link_group_target_t *target,
                               char *msg, size_t msg_len);
 
+// 组作业状态：IDLE=没有活动组目标；RUNNING=组目标已提交；FAULT=组内轴
+// 离线/失能/故障；ESTOP=急停锁存或请求中。用于总控状态展示和后续组作业机。
+typedef enum {
+    DM_GROUP_IDLE = 0,
+    DM_GROUP_RUNNING,
+    DM_GROUP_FAULT,
+    DM_GROUP_ESTOP,
+} dm_link_group_state_t;
+
+dm_link_group_state_t dm_link_get_group_state(void);
+const char *dm_link_group_state_name(dm_link_group_state_t state);
+uint8_t dm_link_get_group_mask(void);
+
 // 逐轴速度版本：speeds 必须包含 s_axis_count 项，负值表示反向；
 // 每轴目标圈数为 turns，方向由各自 speeds 的符号决定。
 bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
