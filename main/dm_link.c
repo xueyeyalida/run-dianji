@@ -1021,6 +1021,201 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
     axis_unlock();
 }
 
+bool dm_link_enable_all(char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "组使能拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    if (s_axis_count < 1) {
+        snprintf(msg, msg_len, "组使能拒绝: 没有运行轴");
+        return false;
+    }
+    if (estop_latched_load() || estop_request_load()) {
+        snprintf(msg, msg_len, "组使能拒绝: 急停锁存/请求中");
+        return false;
+    }
+
+    // 先整体预检，避免“前一轴已使能、后一轴失败”的半使能状态。
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.ranges_ok || m.fb_err >= 5) {
+            snprintf(msg, msg_len,
+                     "组使能拒绝: 轴%u 未就绪(online=%s ranges_ok=%s fb_err=%u)",
+                     (unsigned)axis, m.online ? "yes" : "no",
+                     m.ranges_ok ? "yes" : "no", (unsigned)m.fb_err);
+            return false;
+        }
+        if (m.enabled) {
+            snprintf(msg, msg_len,
+                     "组使能拒绝: 轴%u 已使能；请先 all disable 再统一使能",
+                     (unsigned)axis);
+            return false;
+        }
+    }
+
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        dm_link_enable_axis(axis);
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.enabled) {
+            (void)dm_link_disable_all(NULL, 0);
+            snprintf(msg, msg_len, "组使能失败: 轴%u 未获反馈确认；已尝试失能全部轴",
+                     (unsigned)axis);
+            return false;
+        }
+    }
+    snprintf(msg, msg_len, "全部 %u 轴已使能并获反馈确认", (unsigned)s_axis_count);
+    return true;
+}
+
+bool dm_link_disable_all(char *msg, size_t msg_len)
+{
+    if (!link_ready()) {
+        if (msg && msg_len) snprintf(msg, msg_len, "组失能: dm_link 尚未初始化");
+        return false;
+    }
+    bool all_ok = true;
+    uint8_t failed = 0xFF;
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!dm_link_disable_axis(axis)) {
+            all_ok = false;
+            if (failed == 0xFF) failed = axis;
+        }
+    }
+    if (msg && msg_len) {
+        if (all_ok) {
+            snprintf(msg, msg_len, "全部 %u 轴已发送失能帧", (unsigned)s_axis_count);
+        } else {
+            snprintf(msg, msg_len, "组失能: 轴%u 失能帧发送失败，其余轴已处理",
+                     (unsigned)failed);
+        }
+    }
+    return all_ok;
+}
+
+bool dm_link_stop_all(char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "组停止: dm_link 尚未初始化");
+        return false;
+    }
+    if (estop_latched_load() || estop_request_load()) {
+        snprintf(msg, msg_len, "组停止拒绝: 急停锁存/请求中");
+        return false;
+    }
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        set_target_axis_locked(axis, 0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
+    }
+    xSemaphoreGive(s_target_mutex);
+    snprintf(msg, msg_len, "全部 %u 轴速度目标已归零（保持使能）", (unsigned)s_axis_count);
+    return true;
+}
+
+void dm_link_group_status(char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return;
+    size_t used = (size_t)snprintf(msg, msg_len,
+                                   "组: 轴数=%u 急停=%s\n",
+                                   (unsigned)s_axis_count,
+                                   (estop_latched_load() || estop_request_load()) ? "ON" : "OFF");
+    for (uint8_t axis = 0; axis < s_axis_count && used < msg_len; axis++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        used += (size_t)snprintf(msg + used, msg_len - used,
+                                 " 轴%u: online=%s enabled=%s fb_err=%u pos=%.3f\n",
+                                 (unsigned)axis, m.online ? "yes" : "no",
+                                 m.enabled ? "yes" : "no", (unsigned)m.fb_err,
+                                 (double)m.pos);
+    }
+}
+
+bool dm_link_set_group_target(const dm_link_group_target_t *target,
+                              char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0 || !target) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "组目标拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    if (target->mask == 0) {
+        snprintf(msg, msg_len, "组目标拒绝: mask=0");
+        return false;
+    }
+    for (uint8_t axis = 0; axis < DM_LINK_MAX_AXES; axis++) {
+        if ((target->mask & (1u << axis)) && axis >= s_axis_count) {
+            snprintf(msg, msg_len, "组目标拒绝: mask 包含不存在的轴%u", (unsigned)axis);
+            return false;
+        }
+    }
+    if (estop_latched_load() || estop_request_load()) {
+        snprintf(msg, msg_len, "组目标拒绝: 急停锁存/请求中");
+        return false;
+    }
+
+    axis_lock();
+    if (estop_latched_load() || estop_request_load()) {
+        axis_unlock();
+        snprintf(msg, msg_len, "组目标拒绝: 急停锁存/请求中");
+        return false;
+    }
+    float v_clamped[DM_LINK_MAX_AXES] = {0};
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(target->mask & (1u << axis))) continue;
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.ranges_ok || !m.enabled || m.fb_err >= 5) {
+            axis_unlock();
+            snprintf(msg, msg_len,
+                     "组目标拒绝: 轴%u 未就绪(online=%s ranges=%s enabled=%s fb_err=%u)",
+                     (unsigned)axis, m.online ? "yes" : "no",
+                     m.ranges_ok ? "yes" : "no", m.enabled ? "yes" : "no",
+                     (unsigned)m.fb_err);
+            return false;
+        }
+        float p = target->p[axis], v = target->v[axis];
+        float kp = target->kp[axis], kd = target->kd[axis], tff = target->t_ff[axis];
+        if (!isfinite(p) || !isfinite(v) || !isfinite(kp) ||
+            !isfinite(kd) || !isfinite(tff)) {
+            axis_unlock();
+            snprintf(msg, msg_len, "组目标拒绝: 轴%u 有非有限参数", (unsigned)axis);
+            return false;
+        }
+        if (kp != 0.0f) {
+            axis_unlock();
+            snprintf(msg, msg_len, "组目标拒绝: 轴%u MIT 位置模式已封禁(kp=%.3f)",
+                     (unsigned)axis, (double)kp);
+            return false;
+        }
+        if (kd < 0.0f || kd > 5.0f || fabsf(p) > m.p_max ||
+            fabsf(tff) > m.t_max ||
+            (kd < 0.002f && fabsf(tff) > 0.5f)) {
+            axis_unlock();
+            snprintf(msg, msg_len, "组目标拒绝: 轴%u 参数/限幅非法", (unsigned)axis);
+            return false;
+        }
+        if (v > s_spin_limit) v = s_spin_limit;
+        if (v < -s_spin_limit) v = -s_spin_limit;
+        v_clamped[axis] = v;
+    }
+
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (target->mask & (1u << axis)) {
+            set_target_axis_locked(axis, target->p[axis], v_clamped[axis],
+                                   0.0f, target->kd[axis], target->t_ff[axis]);
+        }
+    }
+    xSemaphoreGive(s_target_mutex);
+    axis_unlock();
+    snprintf(msg, msg_len, "组目标已提交: mask=0x%02X", (unsigned)target->mask);
+    return true;
+}
+
 void dm_link_get_status_axis(uint8_t axis, dm_motor_t *out)
 {
     if (!out) {

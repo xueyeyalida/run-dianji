@@ -20,6 +20,8 @@ static const char *HELP_TEXT =
     "  axis [n]             查看/选择当前轴；axis add/count/cfg/kp/kd 配置多轴（add/count 写 NVS 后需重启生效；kp/kd 可写 axis kp [n] <v>）\n"
     "  enable               发送使能帧（量程/模式未确认时会被拒绝）\n"
     "  disable              发送失能帧（同时清零控制目标）\n"
+    "  all enable|disable|stop|status  多轴总控：全部使能/失能/速度归零/状态摘要\n"
+    "  mitall <v> [kd] [tff] 多轴总控 MIT 速度目标（kp=0，需先 all enable）\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
     "  stop                 速度目标归零 + kd=0.5 阻尼保持（不发失能帧）\n"
     "  pos <rad>            MIT 位置控制（暂时封禁，等待驱动器坐标确认）\n"
@@ -521,6 +523,86 @@ static int cmd_disable(int argc, char **argv)
     }
     dm_link_disable();
     return 0;
+}
+
+static int cmd_all(int argc, char **argv)
+{
+    if (argc != 2) {
+        printf("用法: all enable | disable | stop | status\n");
+        return 1;
+    }
+    char msg[512];
+    if (strcmp(argv[1], "status") == 0) {
+        dm_link_group_status(msg, sizeof(msg));
+        printf("%s", msg);
+        return 0;
+    }
+    if (strcmp(argv[1], "disable") == 0) {
+        if (s_job_busy && s_job.kind == JOB_TURNS_ALL) {
+            dm_link_turns_all_cancel();
+            printf("已请求取消 turnsall；继续失能全部轴并等待整组停止\n");
+        } else if (s_job_busy) {
+            printf("拒绝: 另一个运动任务正在运行；请等待或用 estop\n");
+            return 1;
+        }
+        bool ok = dm_link_disable_all(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "enable") == 0) {
+        if (motion_reject_if_busy()) return 1;
+        bool ok = dm_link_enable_all(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "stop") == 0) {
+        if (motion_reject_if_busy()) return 1;
+        bool ok = dm_link_stop_all(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    printf("用法: all enable | disable | stop | status\n");
+    return 1;
+}
+
+static int cmd_mitall(int argc, char **argv)
+{
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
+    if (argc < 2 || argc > 4) {
+        printf("用法: mitall <v_des> [kd] [t_ff]（所有轴同速，kp=0；需先 all enable）\n");
+        return 1;
+    }
+    float v, kd = 2.0f, tff = 0.0f;
+    if (!parse_float_strict(argv[1], &v)) {
+        printf("参数非法: v_des 必须是有限数字\n");
+        return 1;
+    }
+    if (argc >= 3 && !parse_float_strict(argv[2], &kd)) {
+        printf("参数非法: kd 必须是有限数字\n");
+        return 1;
+    }
+    if (argc >= 4 && !parse_float_strict(argv[3], &tff)) {
+        printf("参数非法: t_ff 必须是有限数字\n");
+        return 1;
+    }
+    if (dm_link_get_axis_count() < 1) {
+        printf("拒绝: 没有运行轴\n");
+        return 1;
+    }
+    dm_link_group_target_t target;
+    memset(&target, 0, sizeof(target));
+    target.mask = (uint8_t)((1u << dm_link_get_axis_count()) - 1u);
+    for (uint8_t axis = 0; axis < dm_link_get_axis_count(); axis++) {
+        target.v[axis] = v;
+        target.kd[axis] = kd;
+        target.t_ff[axis] = tff;
+    }
+    char msg[192];
+    bool ok = dm_link_set_group_target(&target, msg, sizeof(msg));
+    printf("%s\n", msg);
+    return ok ? 0 : 1;
 }
 
 static int cmd_spin(int argc, char **argv)
@@ -1210,7 +1292,9 @@ void console_cmds_register(void)
     register_cmd("gain", "gain <kp> <kd> [tff] 更新当前目标增益", &cmd_gain);
     register_cmd("sine", "sine <amp> <freq> <s> [kp] [kd] [tff] 位置正弦（暂时封禁）", &cmd_sine);
     register_cmd("turns", "turns <n> [speed] 异步安全多圈速度测试", &cmd_turns);
-    register_cmd("turnsall", "turnsall <n> [speed] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
+    register_cmd("all", "all enable|disable|stop|status 多轴总控", &cmd_all);
+    register_cmd("mitall", "mitall <v> [kd] [tff] 多轴 MIT 速度目标(需 all enable)", &cmd_mitall);
+    register_cmd("turnsall", "turnsall <n> [speed] [speed...] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);
     register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);
     register_cmd("estop", "estop [clear] 全轴急停锁存/清除", &cmd_estop);

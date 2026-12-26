@@ -161,6 +161,27 @@ bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
 bool dm_link_turns_all_ready(char *msg, size_t msg_len);
 bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout_ms,
                                 char *msg, size_t msg_len);
+// 多轴总控：全轴使能/失能/速度目标归零/状态摘要。
+// enable_all 任一步失败会尝试把全部轴失能，避免只使能一部分。
+bool dm_link_enable_all(char *msg, size_t msg_len);
+bool dm_link_disable_all(char *msg, size_t msg_len);
+bool dm_link_stop_all(char *msg, size_t msg_len);
+void dm_link_group_status(char *msg, size_t msg_len);
+
+// MIT 组目标：mask 中置位的轴按各自 p/v/kp/kd/t_ff 在同一目标锁内提交。
+// 当前位置模式封禁，因此 kp 必须为 0；这是后续多轴轨迹/总控的统一入口。
+typedef struct {
+    uint8_t mask;
+    float p[DM_LINK_MAX_AXES];
+    float v[DM_LINK_MAX_AXES];
+    float kp[DM_LINK_MAX_AXES];
+    float kd[DM_LINK_MAX_AXES];
+    float t_ff[DM_LINK_MAX_AXES];
+} dm_link_group_target_t;
+
+bool dm_link_set_group_target(const dm_link_group_target_t *target,
+                              char *msg, size_t msg_len);
+
 // 逐轴速度版本：speeds 必须包含 s_axis_count 项，负值表示反向；
 // 每轴目标圈数为 turns，方向由各自 speeds 的符号决定。
 bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
