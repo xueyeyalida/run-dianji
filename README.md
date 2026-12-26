@@ -209,6 +209,7 @@ all enable                 全部轴统一使能；任一轴失败会尝试全�
 all disable                全部轴失能（turnsall 运行中会先请求取消）
 all stop                   全部轴速度目标归零，kp=0、kd=0.5，保持使能
 mitall <v> [kd] [tff]      给全部轴提交同速 MIT 速度目标；需先 all enable
+mitgroup <v0> ... <vN-1> [kd] [tff]  逐轴提交 MIT 速度目标；需先 all enable
 ```
 
 总控组目标 API 为 `dm_link_set_group_target()`，使用 `dm_link_group_target_t`

@@ -22,6 +22,7 @@ static const char *HELP_TEXT =
     "  disable              发送失能帧（同时清零控制目标）\n"
     "  all enable|disable|stop|status  多轴总控：全部使能/失能/速度归零/状态摘要\n"
     "  mitall <v> [kd] [tff] 多轴总控 MIT 速度目标（kp=0，需先 all enable）\n"
+    "  mitgroup <v0> ... <vN-1> [kd] [tff] 逐轴 MIT 速度目标（kp=0，需先 all enable）\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
     "  stop                 速度目标归零 + kd=0.5 阻尼保持（不发失能帧）\n"
     "  pos <rad>            MIT 位置控制（暂时封禁，等待驱动器坐标确认）\n"
@@ -596,6 +597,49 @@ static int cmd_mitall(int argc, char **argv)
     target.mask = (uint8_t)((1u << dm_link_get_axis_count()) - 1u);
     for (uint8_t axis = 0; axis < dm_link_get_axis_count(); axis++) {
         target.v[axis] = v;
+        target.kd[axis] = kd;
+        target.t_ff[axis] = tff;
+    }
+    char msg[192];
+    bool ok = dm_link_set_group_target(&target, msg, sizeof(msg));
+    printf("%s\n", msg);
+    return ok ? 0 : 1;
+}
+
+static int cmd_mitgroup(int argc, char **argv)
+{
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
+    const uint8_t count = dm_link_get_axis_count();
+    if (count < 1) {
+        printf("拒绝: 没有运行轴\n");
+        return 1;
+    }
+    // mitgroup <v0> ... <vN-1> [kd] [tff]
+    const int base = 1 + count;
+    if (argc < base || argc > base + 2) {
+        printf("用法: mitgroup <v0> ... <v%u> [kd] [tff]"
+               "（所有轴先 all enable；kp=0）\n", (unsigned)(count - 1));
+        return 1;
+    }
+    float kd = 2.0f, tff = 0.0f;
+    if (argc >= base + 1 && !parse_float_strict(argv[base], &kd)) {
+        printf("参数非法: kd 必须是有限数字\n");
+        return 1;
+    }
+    if (argc >= base + 2 && !parse_float_strict(argv[base + 1], &tff)) {
+        printf("参数非法: t_ff 必须是有限数字\n");
+        return 1;
+    }
+    dm_link_group_target_t target;
+    memset(&target, 0, sizeof(target));
+    target.mask = (uint8_t)((1u << count) - 1u);
+    for (uint8_t axis = 0; axis < count; axis++) {
+        if (!parse_float_strict(argv[1 + axis], &target.v[axis])) {
+            printf("参数非法: 轴%u v_des 必须是有限数字\n", (unsigned)axis);
+            return 1;
+        }
         target.kd[axis] = kd;
         target.t_ff[axis] = tff;
     }
@@ -1294,6 +1338,7 @@ void console_cmds_register(void)
     register_cmd("turns", "turns <n> [speed] 异步安全多圈速度测试", &cmd_turns);
     register_cmd("all", "all enable|disable|stop|status 多轴总控", &cmd_all);
     register_cmd("mitall", "mitall <v> [kd] [tff] 多轴 MIT 速度目标(需 all enable)", &cmd_mitall);
+    register_cmd("mitgroup", "mitgroup <v0> ... <vN-1> [kd] [tff] 逐轴 MIT 速度目标", &cmd_mitgroup);
     register_cmd("turnsall", "turnsall <n> [speed] [speed...] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);
     register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);
