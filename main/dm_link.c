@@ -66,6 +66,7 @@ static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
 static volatile uint32_t s_tx_fail_streak[DM_LINK_MAX_AXES];
 // 最近一次组目标选中的轴掩码；非零表示总控组处于活动状态。
 static volatile uint8_t s_group_active_mask = 0;
+static volatile bool s_group_fault_latched = false;
 // 连续超速计数：实际反馈速度超过 spin 限幅的 1.5 倍时，连续 5 个控制
 // 周期（约 25ms）触发本轴安全停止，防止速度环/力矩指令导致失控。
 #define ACTUAL_SPEED_LIMIT_FACTOR 1.5f
@@ -319,6 +320,33 @@ static void ctrl_task(void *arg)
         // 叠加拖垮控制周期（保留 1ms 余量；超预算后改为非阻塞尝试）。
         const int64_t cycle_deadline_us = esp_timer_get_time() + period_us - 1000;
         bool need_disable[DM_LINK_MAX_AXES] = {false};
+
+        // 组总控故障监视：只要组内有一个选中轴离线/失能/故障，
+        // 就把整组轴标为待失能，不让其它轴继续执行组目标。
+        if (s_group_active_mask != 0 && !s_group_fault_latched) {
+            bool group_fault = false;
+            uint8_t fault_axis = 0;
+            for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+                if (!(s_group_active_mask & (1u << axis))) continue;
+                dm_motor_t gm;
+                dm_link_get_status_axis(axis, &gm);
+                if (!gm.online || !gm.enabled || gm.fb_err >= 5) {
+                    group_fault = true;
+                    fault_axis = axis;
+                    break;
+                }
+            }
+            if (group_fault) {
+                s_group_fault_latched = true;
+                for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+                    if (s_group_active_mask & (1u << axis)) {
+                        need_disable[axis] = true;
+                    }
+                }
+                ESP_LOGE(TAG, "组故障: 轴%u 离线/失能/故障，整组 %u 轴停止",
+                         (unsigned)fault_axis, (unsigned)s_group_active_mask);
+            }
+        }
 
         // 每个轴独立检查反馈超时，并发送自己的 MIT 帧；一个轴离线不阻断其它轴。
         for (uint8_t axis = 0; axis < s_axis_count; axis++) {
@@ -835,6 +863,7 @@ void dm_link_estop_all(void)
     }
 
     s_group_active_mask = 0;
+    s_group_fault_latched = false;
     // 先取得轴锁和整轮目标锁，再置锁存位；这样急停生效前已经进入
     // 控制周期的那一帧可以完成，但锁存之后 ctrl_task 不能再发送新帧。
     // axis_lock 同时阻止 enable/disable 与急停交错。
@@ -1022,6 +1051,7 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
     set_target_axis_locked(axis, p_des, v_des, kp, kd, t_ff);
     xSemaphoreGive(s_target_mutex);
     s_group_active_mask = 0;
+    s_group_fault_latched = false;
     axis_unlock();
 }
 
@@ -1037,6 +1067,7 @@ bool dm_link_enable_all(char *msg, size_t msg_len)
         return false;
     }
     s_group_active_mask = 0;
+    s_group_fault_latched = false;
     if (estop_latched_load() || estop_request_load()) {
         snprintf(msg, msg_len, "组使能拒绝: 急停锁存/请求中");
         return false;
@@ -1084,6 +1115,7 @@ bool dm_link_disable_all(char *msg, size_t msg_len)
     }
     bool all_ok = true;
     s_group_active_mask = 0;
+    s_group_fault_latched = false;
     uint8_t failed = 0xFF;
     for (uint8_t axis = 0; axis < s_axis_count; axis++) {
         if (!dm_link_disable_axis(axis)) {
@@ -1118,6 +1150,7 @@ bool dm_link_stop_all(char *msg, size_t msg_len)
         set_target_axis_locked(axis, 0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
     }
     s_group_active_mask = 0;
+    s_group_fault_latched = false;
     xSemaphoreGive(s_target_mutex);
     snprintf(msg, msg_len, "全部 %u 轴速度目标已归零（保持使能）", (unsigned)s_axis_count);
     return true;
@@ -1221,6 +1254,7 @@ bool dm_link_set_group_target(const dm_link_group_target_t *target,
     }
     xSemaphoreGive(s_target_mutex);
     s_group_active_mask = target->mask;
+    s_group_fault_latched = false;
     axis_unlock();
     snprintf(msg, msg_len, "组目标已提交: mask=0x%02X", (unsigned)target->mask);
     return true;
@@ -1246,6 +1280,9 @@ dm_link_group_state_t dm_link_get_group_state(void)
 {
     if (estop_latched_load() || estop_request_load()) {
         return DM_GROUP_ESTOP;
+    }
+    if (s_group_fault_latched) {
+        return DM_GROUP_FAULT;
     }
     if (s_group_active_mask == 0) {
         return DM_GROUP_IDLE;
@@ -2136,6 +2173,7 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
         return false;
     }
     s_group_active_mask = 0;
+    s_group_fault_latched = false;
 
     const float target_rad = turns * 6.2831853f;
     float prev_pos[DM_LINK_MAX_AXES] = {0};
