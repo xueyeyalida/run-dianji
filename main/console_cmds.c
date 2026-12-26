@@ -2,6 +2,7 @@
 #include "dm_link.h"
 #include "config_store.h"
 #include "trajectory.h"
+#include "group_traj.h"
 #include "telemetry.h"
 #include "twai_bus.h"
 
@@ -39,7 +40,9 @@ static const char *HELP_TEXT =
     "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
     "  turnsall <n> [speed] [speed...] 所有轴同时多圈；缺省0.3同速，逐轴速度可正可负（数量=轴数）\n"
     "  teach start|stop|status|clear|save|load|erase  单轴示教记录/Flash持久化（失能下 50Hz）\n"
-    "  play [kp] [kd]       回放示教轨迹（默认用当前轴 NVS kp/kd，未配置为 5.0/0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
+    "  teachall start|stop|status|clear|save|load|erase  轴0+轴1机械臂组示教/Flash（A/B双槽）\n"
+    "  play [kp] [kd]       回放单轴示教轨迹\n"
+    "  playall [kp] [kd]    回放轴0+轴1机械臂组轨迹\n"
     "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
     "  log on|off           开启/关闭200Hz多轴反馈遥测，数据行前缀为 TEL2,\n"
     "                       （阶跃/正弦测试：先 log on，再 enable + mit/sine）\n"
@@ -82,6 +85,7 @@ typedef enum {
     JOB_TURNS,
     JOB_TURNS_ALL,
     JOB_PLAY,
+    JOB_PLAY_ALL,
 } motion_job_kind_t;
 
 typedef struct {
@@ -104,6 +108,7 @@ static const char *motion_job_name(motion_job_kind_t kind)
     case JOB_TURNS: return "turns";
     case JOB_TURNS_ALL: return "turnsall";
     case JOB_PLAY: return "play";
+    case JOB_PLAY_ALL: return "playall";
     default: return "none";
     }
 }
@@ -116,6 +121,10 @@ static bool motion_reject_if_busy(void)
     }
     if (trajectory_is_recording()) {
         printf("拒绝: 示教记录正在进行；请先执行 teach stop\n");
+        return true;
+    }
+    if (group_traj_is_recording()) {
+        printf("拒绝: 组示教正在进行；请先执行 teachall stop\n");
         return true;
     }
     return false;
@@ -148,6 +157,10 @@ static void motion_task(void *arg)
         ok = trajectory_play(s_job.axis, s_job.f1, s_job.f2,
                              s_job.result, sizeof(s_job.result));
         break;
+    case JOB_PLAY_ALL:
+        ok = group_traj_play(s_job.f1, s_job.f2,
+                             s_job.result, sizeof(s_job.result));
+        break;
     default:
         snprintf(s_job.result, sizeof(s_job.result), "未知运动任务");
         break;
@@ -159,7 +172,7 @@ static void motion_task(void *arg)
 
 static bool motion_job_start(motion_job_kind_t kind)
 {
-    if (s_job_busy || trajectory_is_recording()) {
+    if (s_job_busy || trajectory_is_recording() || group_traj_is_recording()) {
         motion_reject_if_busy();
         return false;
     }
@@ -1283,8 +1296,8 @@ static int cmd_teach(int argc, char **argv)
         return 1;
     }
     if (strcmp(argv[1], "start") == 0) {
-        if (s_job_busy) {
-            printf("拒绝: 运动测试运行中，不能开始示教\n");
+        if (s_job_busy || group_traj_is_recording()) {
+            printf("拒绝: 运动测试/组示教运行中，不能开始单轴示教\n");
             return 1;
         }
         bool ok = trajectory_record_start(dm_link_get_active_axis(), msg, sizeof(msg));
@@ -1334,6 +1347,104 @@ static int cmd_teach(int argc, char **argv)
     }
     printf("用法: teach start | stop | status | clear | save | load | erase\n");
     return 1;
+}
+
+static int cmd_teachall(int argc, char **argv)
+{
+    char msg[192];
+    if (argc != 2) {
+        printf("用法: teachall start|stop|status|clear|save|load|erase\n");
+        return 1;
+    }
+    if (strcmp(argv[1], "start") == 0) {
+        if (s_job_busy || trajectory_is_recording()) {
+            printf("拒绝: 运动测试/单轴示教运行中，不能开始组示教\n");
+            return 1;
+        }
+        bool ok = group_traj_record_start(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "stop") == 0) {
+        if (s_job_busy) {
+            printf("拒绝: 运动测试运行中\n");
+            return 1;
+        }
+        bool ok = group_traj_record_stop(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "status") == 0) {
+        group_traj_status(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return 0;
+    }
+    if (strcmp(argv[1], "clear") == 0) {
+        group_traj_clear();
+        printf("组轨迹已清除（Flash 未动，可用 teachall erase）\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "save") == 0) {
+        bool ok = group_traj_save(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "load") == 0) {
+        bool ok = group_traj_load(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "erase") == 0) {
+        bool ok = group_traj_erase(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    printf("用法: teachall start|stop|status|clear|save|load|erase\n");
+    return 1;
+}
+
+static int cmd_playall(int argc, char **argv)
+{
+    if (motion_reject_if_busy()) {
+        return 1;
+    }
+    if (!group_traj_has_data()) {
+        printf("没有可回放的组轨迹，请先 teachall start/stop 或 teachall load\n");
+        return 1;
+    }
+    if (argc > 3) {
+        printf("用法: playall [kp] [kd]\n");
+        return 1;
+    }
+    float kp = AXIS_DEFAULT_KP;
+    float kd = AXIS_DEFAULT_KD;
+    axis_config_t cfg;
+    if (config_store_load_axis_config(0, &cfg)) {
+        kp = cfg.kp;
+        kd = cfg.kd;
+    }
+    if (argc >= 2 && !parse_float_strict(argv[1], &kp)) {
+        printf("参数非法: kp 必须是有限数字\n");
+        return 1;
+    }
+    if (argc == 3 && !parse_float_strict(argv[2], &kd)) {
+        printf("参数非法: kd 必须是有限数字\n");
+        return 1;
+    }
+    if (kp < 0.0f || kp > 500.0f || kd < 0.0f || kd > 5.0f) {
+        printf("拒绝: kp 必须在 0..500，kd 必须在 0..5\n");
+        return 1;
+    }
+    if (argc < 3 && kd < 1.0f) kd = 1.0f;
+    if (kd < 0.001f) {
+        printf("拒绝: 回放 kd 不能为 0\n");
+        return 1;
+    }
+    s_job.f1 = kp;
+    s_job.f2 = kd;
+    printf("playall: 启动轴0/1组轨迹回放（kp=%.2f kd=%.2f）；输入 job 查看结果，"
+           "输入 estop 可急停。\n", (double)kp, (double)kd);
+    return motion_job_start(JOB_PLAY_ALL) ? 0 : 1;
 }
 
 static int cmd_play(int argc, char **argv)
@@ -1426,7 +1537,9 @@ void console_cmds_register(void)
     register_cmd("preset", "preset save|load|show|clear <id> 多轴 MIT 组目标预设", &cmd_preset);
     register_cmd("turnsall", "turnsall <n> [speed] [speed...] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);
-    register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);
+    register_cmd("teachall", "teachall start|stop|status|clear|save|load|erase 两轴组示教与Flash", &cmd_teachall);
+    register_cmd("play", "play [kp] [kd] 回放单轴示教轨迹", &cmd_play);
+    register_cmd("playall", "playall [kp] [kd] 回放两轴机械臂组轨迹", &cmd_playall);
     register_cmd("estop", "estop [clear] 全轴急停锁存/清除", &cmd_estop);
     register_cmd("log", "log on|off 开启/关闭200Hz多轴遥测(前缀 TEL2,)", &cmd_log);
 }

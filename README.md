@@ -228,6 +228,32 @@ preset clear <id>      清除预设
 监视器 GUI 底部提供“全部使能 / 全部失能 / 全部停止 / 急停”快捷按钮，发送的
 仍是同一个串口命令，不绕过固件校验。
 
+## 机械臂两轴组轨迹（轴0/轴1）
+
+`teachall` / `playall` 只处理轴0和轴1，适合升降/翻转两轴组，不用于行走或
+6轴联合轨迹：
+
+```text
+teachall start   开始组示教：要求轴0/1在线、量程确认、失能
+teachall stop    停止并裁剪首尾静止段
+teachall status  查看组轨迹状态
+teachall clear   只清 RAM，不动 Flash
+teachall save    保存到 traj 分区的 A/B 双槽
+teachall load    从 A/B 中 generation 较新的有效槽加载
+teachall erase   清除 A/B 组轨迹槽
+playall [kp] [kd] 异步回放轴0/1；默认kp/kd来自轴0 NVS，kd至少1.0
+```
+
+格式：
+
+- 20ms 采样、最多6000点、约120秒；
+- 共享时间戳，每点 `t_ms` + 两轴 `float` 相对位置，共12字节；
+- RAM约72KB；
+- Flash A槽 `0x10000`、B槽 `0x24000`，单槽80KB；每槽带 magic/version/
+  generation/pmax/first_raw/data_len/CRC32；
+- 单轴 `trajectory` 仍使用 traj 分区开头，组轨迹不会覆盖它。
+
+
 
 1. 空载固定两台电机。用 `axis` 确认运行轴数和 ID，分别用 `status` 确认两轴在线、量程已确认、失能且 `fb_err=0`。用 `job` 确认空闲、急停为 OFF。
 2. 输入 `log on`、`turnsall 1 0.4`，用 `job` 查看进度。用 CAN 抓包核对两轴首个非零速度目标在同一控制轮次，并用 `TEL2` 核对速度、增益和实际起停时间。

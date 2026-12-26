@@ -5,6 +5,7 @@ idf_component_register(
         "twai_bus.c"
         "dm_link.c"
         "trajectory.c"
+        "group_traj.c"
         "config_store.c"
         "console_cmds.c"
         "telemetry.c"
