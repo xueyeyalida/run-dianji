@@ -290,7 +290,9 @@ static void migrate_legacy_if_needed(void)
     }
     if (has_legacy) {
         load_effective_blob(h, &blob);
-        if (write_config_blob(h, &blob)) {
+        if (s_config_invalid) {
+            ESP_LOGE(TAG, "旧配置迁移构造出无效统一配置，放弃写入");
+        } else if (write_config_blob(h, &blob)) {
             ESP_LOGI(TAG, "已将旧 NVS 轴配置迁移为 cfg_all（%u 轴）",
                      (unsigned)blob.count);
         }
@@ -365,6 +367,11 @@ bool config_store_set_axis_count(uint8_t count, char *msg, size_t msg_len)
     }
     config_blob_t blob;
     load_effective_blob(h, &blob);
+    if (s_config_invalid) {
+        nvs_close(h);
+        snprintf(msg, msg_len, "统一配置 cfg_all 损坏，拒绝覆盖写入");
+        return false;
+    }
     blob.count = count;
     bool ok = write_config_blob(h, &blob);
     nvs_close(h);
@@ -436,6 +443,11 @@ bool config_store_save_axis_config(uint8_t axis, const axis_config_t *cfg,
     }
     config_blob_t blob;
     load_effective_blob(h, &blob);
+    if (s_config_invalid) {
+        nvs_close(h);
+        snprintf(msg, msg_len, "统一配置 cfg_all 损坏/版本不兼容，拒绝覆盖写入");
+        return false;
+    }
     blob.axes[axis] = *cfg;
     bool ok = write_config_blob(h, &blob);
     nvs_close(h);

@@ -34,6 +34,9 @@ static SemaphoreHandle_t s_target_mutex;   // 保护 s_axes[].target
 static SemaphoreHandle_t s_axis_mutex;     // 递归锁：串行化“选轴+多步操作”，防止多步操作中途换轴
 static bool s_ctrl_started = false;        // 由 s_motor_mutex 保护
 static volatile bool s_estop_latched = false; // 全轴急停锁存；只有显式 clear 才解除
+// 急停请求位：在取得锁之前立即可见，使使能等待/控制任务尽快响应；
+// 与锁存位分开，避免“等待轴锁期间新帧仍不断发出”。
+static volatile bool s_estop_request = false;
 static bool dm_link_disable_axis(uint8_t axis);
 // 急停位由控制台/控制/接收任务共享，统一使用原子读写，避免跨核缓存时序。
 static inline bool estop_latched_load(void)
@@ -43,6 +46,14 @@ static inline bool estop_latched_load(void)
 static inline void estop_latched_store(bool value)
 {
     __atomic_store_n(&s_estop_latched, value, __ATOMIC_SEQ_CST);
+}
+static inline bool estop_request_load(void)
+{
+    return __atomic_load_n(&s_estop_request, __ATOMIC_SEQ_CST);
+}
+static inline void estop_request_store(bool value)
+{
+    __atomic_store_n(&s_estop_request, value, __ATOMIC_SEQ_CST);
 }
 // turnsall 启动/运行期间由 disable 命令触发的取消请求；下一次 turnsall 开始时清除。
 static volatile bool s_turns_all_cancel = false;
@@ -360,7 +371,7 @@ static void ctrl_task(void *arg)
             }
 
             float p, v, kp, kd, tff;
-            if (enabled && !estop_latched_load()) {
+            if (enabled && !estop_latched_load() && !estop_request_load()) {
                 p = s_axes[axis].target.p_des; v = s_axes[axis].target.v_des;
                 kp = s_axes[axis].target.kp;   kd = s_axes[axis].target.kd;
                 tff = s_axes[axis].target.t_ff;
@@ -666,8 +677,8 @@ static void dm_link_enable_axis(uint8_t axis)
     // 整个使能确认过程固定作用于本次操作的轴，避免中途换轴。
     axis_lock();
 
-    if (estop_latched_load()) {
-        ESP_LOGE(TAG, "轴%u 拒绝使能: 全轴急停仍处于锁存状态，请先执行 estop clear",
+    if (estop_latched_load() || estop_request_load()) {
+        ESP_LOGE(TAG, "轴%u 拒绝使能: 全轴急停仍处于锁存/请求状态，请先执行 estop clear",
                  (unsigned)axis);
         axis_unlock();
         return;
@@ -692,8 +703,8 @@ static void dm_link_enable_axis(uint8_t axis)
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     xSemaphoreGive(s_target_mutex);
 
-    if (estop_latched_load()) {
-        ESP_LOGE(TAG, "轴%u 拒绝使能: 发送使能帧前检测到急停锁存", (unsigned)axis);
+    if (estop_latched_load() || estop_request_load()) {
+        ESP_LOGE(TAG, "轴%u 拒绝使能: 发送使能帧前检测到急停锁存/请求", (unsigned)axis);
         axis_unlock();
         return;
     }
@@ -717,12 +728,12 @@ static void dm_link_enable_axis(uint8_t axis)
     bool confirmed = false;
     dm_motor_t m;
     for (int i = 0; i < 50; i++) {
-        if (estop_latched_load()) {
+        if (estop_latched_load() || estop_request_load()) {
             ESP_LOGE(TAG, "轴%u 使能确认被急停打断", (unsigned)axis);
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
-        if (estop_latched_load()) {
+        if (estop_latched_load() || estop_request_load()) {
             ESP_LOGE(TAG, "轴%u 使能确认被急停打断", (unsigned)axis);
             break;
         }
@@ -735,7 +746,7 @@ static void dm_link_enable_axis(uint8_t axis)
 
     if (confirmed) {
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        if (estop_latched_load()) {
+        if (estop_latched_load() || estop_request_load()) {
             confirmed = false;
             s_axes[axis].motor.enabled = false;
         } else {
@@ -812,8 +823,11 @@ void dm_link_disable(void)
 
 void dm_link_estop_all(void)
 {
+    // 请求位必须在取得任何锁之前立即可见；使能确认循环会检查它。
+    estop_request_store(true);
     if (!link_ready()) {
         estop_latched_store(true);
+        estop_request_store(false);
         ESP_LOGW(TAG, "全轴急停已锁存（dm_link 尚未初始化）");
         return;
     }
@@ -842,33 +856,42 @@ void dm_link_estop_all(void)
     }
     xSemaphoreGive(s_target_mutex);
     axis_unlock();
+    estop_request_store(false);
     ESP_LOGW(TAG, "estop: 全轴急停已锁存，所有轴目标清零并保持失能；输入 estop clear 才能解除");
 }
 
 bool dm_link_clear_estop(void)
 {
-    if (!link_ready()) {
+    if (!link_ready() || estop_request_load()) {
         return false;
     }
     axis_lock();
     bool any_enabled = false;
+    bool feedback_ok = true;
     for (uint8_t axis = 0; axis < s_axis_count; axis++) {
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
         if (s_axes[axis].motor.enabled) {
             any_enabled = true;
         }
+        if (!s_axes[axis].motor.online || s_axes[axis].motor.fb_err != 0) {
+            feedback_ok = false;
+        }
         xSemaphoreGive(s_motor_mutex);
     }
-    if (!any_enabled) {
+    // 不能只用本机 enabled 标志解除急停：失能帧可能发送失败、轴离线，
+    // 或驱动器仍回报 fb_err=1。必须所有轴都有有效失能反馈。
+    if (!any_enabled && feedback_ok) {
         estop_latched_store(false);
+    } else {
+        estop_latched_store(true);
     }
     axis_unlock();
-    return !any_enabled;
+    return !any_enabled && feedback_ok;
 }
 
 bool dm_link_is_estopped(void)
 {
-    return estop_latched_load();
+    return estop_latched_load() || estop_request_load();
 }
 
 void dm_link_zero_position(void)
@@ -945,40 +968,44 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
                  (double)p_des, (double)v_des, (double)kp, (double)kd, (double)t_ff);
         return;
     }
-    // 位置模式硬封禁（命令行之外的最后一道保护）：此前 MIT 位置模式在
-    // 目标等于反馈、位于 ±PMAX 内时仍出现过自加速。未完成驱动器坐标诊断前，
-    // 任何 kp>0 的目标都不下发；只允许纯速度/阻尼/力矩。
+    // 先固定本次目标作用的轴，再校验 TMAX 并提交；避免“按高 TMAX 轴校验、
+    // 按另一轴提交”的选轴竞态。
+    axis_lock();
+    if (estop_latched_load() || estop_request_load()) {
+        ESP_LOGW(TAG, "急停锁存/请求中，忽略控制目标设置");
+        axis_unlock();
+        return;
+    }
+    // 位置模式硬封禁（命令行之外的最后一道保护）。
     if (kp > 0.0f) {
         ESP_LOGE(TAG, "MIT 位置模式已暂时封禁，拒绝 kp=%.3f 的目标", (double)kp);
+        axis_unlock();
         return;
     }
     if (kp < 0.0f || kd < 0.0f || kd > 5.0f) {
         ESP_LOGE(TAG, "拒绝非法增益 kp=%.3f kd=%.3f", (double)kp, (double)kd);
+        axis_unlock();
         return;
     }
-    uint8_t active = snapshot_active_axis();
+    uint8_t axis = snapshot_active_axis();
     float tmax = 0.0f;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    tmax = s_axes[active].motor.t_max;
+    tmax = s_axes[axis].motor.t_max;
     xSemaphoreGive(s_motor_mutex);
     if (fabsf(t_ff) > tmax) {
         ESP_LOGE(TAG, "拒绝 |t_ff|=%.3f 超过 TMAX=%.3f", (double)fabsf(t_ff), (double)tmax);
+        axis_unlock();
         return;
     }
-    if (kp == 0.0f && kd == 0.0f && fabsf(t_ff) > 0.5f) {
+    // 纯力矩判定按实际编码阈值保守处理：12-bit KD 量化下 0.001 可能编码为 0。
+    if (kp == 0.0f && kd < 0.002f && fabsf(t_ff) > 0.5f) {
         ESP_LOGE(TAG, "纯力矩模式 |t_ff| 限制为 0.5Nm，拒绝 %.3f", (double)t_ff);
+        axis_unlock();
         return;
     }
     if (v_des > s_spin_limit) v_des = s_spin_limit;
     if (v_des < -s_spin_limit) v_des = -s_spin_limit;
 
-    axis_lock();
-    if (estop_latched_load()) {
-        ESP_LOGW(TAG, "急停锁存中，忽略控制目标设置");
-        axis_unlock();
-        return;
-    }
-    uint8_t axis = snapshot_active_axis();
     bool enabled;
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
     enabled = s_axes[axis].motor.enabled;
