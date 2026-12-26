@@ -65,6 +65,64 @@ static float wrap_delta(float delta, float pmax)
     return wrap_to_range(delta, pmax);
 }
 
+// 中段静止段诊断：只统计、提示，不自动删除（停顿可能是机构需要）。
+#define TRAJ_STALL_EPS_RAD 0.002f
+#define TRAJ_STALL_MIN_MS  200u
+
+typedef struct {
+    uint32_t count;
+    uint32_t total_points;
+    uint32_t total_ms;
+    uint32_t max_ms;
+    float max_pos_rel;
+} traj_stall_t;
+
+static void scan_mid_stalls(traj_stall_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    const size_t n = s_count;
+    if (n < 3) {
+        return;
+    }
+    size_t i = 1;
+    while (i + 1 < n) {
+        const float run_pos = s_points[i].pos_rel;
+        size_t j = i;
+        while (j + 1 < n &&
+               fabsf(s_points[j + 1].pos_rel - run_pos) < TRAJ_STALL_EPS_RAD) {
+            j++;
+        }
+        // 不把首点/末点附近当成中段，且要求确实是连续平台。
+        if (j > i && j + 1 < n) {
+            uint32_t dur = s_points[j].t_ms - s_points[i].t_ms;
+            if (dur >= TRAJ_STALL_MIN_MS) {
+                out->count++;
+                out->total_points += (uint32_t)(j - i + 1);
+                out->total_ms += dur;
+                if (dur > out->max_ms) {
+                    out->max_ms = dur;
+                    out->max_pos_rel = run_pos;
+                }
+            }
+        }
+        i = j + 1;
+    }
+}
+
+static void format_stall_hint(char *buf, size_t len, const traj_stall_t *st)
+{
+    if (!st || st->count == 0) {
+        snprintf(buf, len, "；中段静止:无");
+        return;
+    }
+    snprintf(buf, len,
+             "；中段静止%u段,共%.1fs,最长%.1fs@%.3frad,未删除",
+             (unsigned)st->count,
+             (double)st->total_ms / 1000.0,
+             (double)st->max_ms / 1000.0,
+             (double)st->max_pos_rel);
+}
+
 static void record_task(void *arg)
 {
     (void)arg;
@@ -268,11 +326,15 @@ bool trajectory_record_stop(char *msg, size_t msg_len)
             trimmed = true;
         }
     }
-    snprintf(msg, msg_len, "示教完成%s: %u点, %.1fs, 范围%.3frad%s%s；回起点后play",
+    traj_stall_t stall;
+    scan_mid_stalls(&stall);
+    char stall_hint[96];
+    format_stall_hint(stall_hint, sizeof(stall_hint), &stall);
+    snprintf(msg, msg_len, "示教完成%s: %u点, %.1fs, 范围%.3frad%s%s%s；回起点后play",
              s_buffer_full ? "(满)" : "",
              (unsigned)s_count, (double)duration / 1000.0,
              (double)(max_rel - min_rel), warning,
-             trimmed ? ",已裁首尾静止" : "");
+             trimmed ? ",已裁首尾静止" : "", stall_hint);
     return true;
 }
 
@@ -530,12 +592,17 @@ void trajectory_init(void)
 void trajectory_status(char *msg, size_t msg_len)
 {
     uint32_t duration = (s_count > 0) ? s_points[s_count - 1].t_ms : 0;
+    traj_stall_t stall;
+    scan_mid_stalls(&stall);
+    char stall_hint[96];
+    format_stall_hint(stall_hint, sizeof(stall_hint), &stall);
     snprintf(msg, msg_len,
-             "示教记录: %s，%u 点，%.1f 秒，记录轴=%u%s%s%s",
+             "示教记录: %s，%u 点，%.1f 秒，记录轴=%u%s%s%s%s",
              s_recording ? "运行中" : "空闲",
              (unsigned)s_count, (double)duration / 1000.0, (unsigned)s_axis,
              s_error[0] ? "，错误=" : "", s_error,
-             (s_buffer_full && !s_recording) ? "，缓冲区已满" : "");
+             (s_buffer_full && !s_recording) ? "，缓冲区已满" : "",
+             stall_hint);
 }
 
 bool trajectory_play(uint8_t axis, float kp, float kd,
@@ -700,6 +767,7 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
     size_t idx = 0;
     bool aborted = false;
     char reason[80] = {0};
+    float last_v_cmd = 0.0f;
 
     while (true) {
         uint64_t elapsed_ms = (uint64_t)((esp_timer_get_time() - start_us) / 1000);
@@ -764,9 +832,35 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
         }
         if (v_cmd > spin_limit) v_cmd = spin_limit;
         if (v_cmd < -spin_limit) v_cmd = -spin_limit;
+        last_v_cmd = v_cmd;
         dm_link_set_target(0.0f, v_cmd, 0.0f, kd, 0.0f);
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5));
+    }
+
+    if (!aborted) {
+        // 正常到达轨迹末尾：用 200ms 线性降到 0，避免直接从最后一帧
+        // 速度拽停产生“滴”声/冲击。急停/离线/故障路径已经 aborted，不进入。
+        const int64_t ramp_start_us = esp_timer_get_time();
+        const uint32_t ramp_ms = 200u;
+        TickType_t ramp_wake = xTaskGetTickCount();
+        for (;;) {
+            int64_t elapsed_ramp_ms = (esp_timer_get_time() - ramp_start_us) / 1000;
+            if (elapsed_ramp_ms >= (int64_t)ramp_ms) break;
+            dm_link_get_status_axis(axis, &m);
+            if (!m.online || !m.enabled || m.fb_err >= 5 ||
+                dm_link_is_estopped() || !dm_link_tx_healthy(axis)) {
+                snprintf(reason, sizeof(reason), "停止斜坡中异常/急停");
+                aborted = true;
+                break;
+            }
+            float frac = 1.0f - (float)elapsed_ramp_ms / (float)ramp_ms;
+            float v_ramp = last_v_cmd * frac;
+            if (v_ramp > spin_limit) v_ramp = spin_limit;
+            if (v_ramp < -spin_limit) v_ramp = -spin_limit;
+            dm_link_set_target(0.0f, v_ramp, 0.0f, kd, 0.0f);
+            vTaskDelayUntil(&ramp_wake, pdMS_TO_TICKS(5));
+        }
     }
 
     dm_link_set_target(0.0f, 0.0f, 0.0f, 0.5f, 0.0f);

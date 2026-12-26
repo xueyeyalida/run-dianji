@@ -34,6 +34,15 @@ static SemaphoreHandle_t s_target_mutex;   // 保护 s_axes[].target
 static SemaphoreHandle_t s_axis_mutex;     // 递归锁：串行化“选轴+多步操作”，防止多步操作中途换轴
 static bool s_ctrl_started = false;        // 由 s_motor_mutex 保护
 static volatile bool s_estop_latched = false; // 全轴急停锁存；只有显式 clear 才解除
+// 急停位由控制台/控制/接收任务共享，统一使用原子读写，避免跨核缓存时序。
+static inline bool estop_latched_load(void)
+{
+    return __atomic_load_n(&s_estop_latched, __ATOMIC_SEQ_CST);
+}
+static inline void estop_latched_store(bool value)
+{
+    __atomic_store_n(&s_estop_latched, value, __ATOMIC_SEQ_CST);
+}
 // turnsall 启动/运行期间由 disable 命令触发的取消请求；下一次 turnsall 开始时清除。
 static volatile bool s_turns_all_cancel = false;
 
@@ -43,6 +52,11 @@ static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
 // 判断"发送持续失败"并提前中止；不影响原有限频日志逻辑。
 #define TX_FAIL_STREAK_ABORT_THRESHOLD 10 // 200Hz 下约 50ms 连续失败
 static volatile uint32_t s_tx_fail_streak[DM_LINK_MAX_AXES];
+// 连续超速计数：实际反馈速度超过 spin 限幅的 1.5 倍时，连续 5 个控制
+// 周期（约 25ms）触发本轴安全停止，防止速度环/力矩指令导致失控。
+#define ACTUAL_SPEED_LIMIT_FACTOR 1.5f
+#define ACTUAL_SPEED_ABORT_CYCLES 5u
+static volatile uint32_t s_overspeed_streak[DM_LINK_MAX_AXES];
 
 // ---------------------------------------------------------------------
 // 0x7FF 寄存器事务：用 s_reg_mutex 把"发请求->等应答"整个过程串行化，
@@ -292,6 +306,7 @@ static void ctrl_task(void *arg)
             bool was_enabled = false;
             bool enabled;
             uint32_t esc_id;
+            float vel;
             xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
             int64_t last_fb = s_axes[axis].motor.last_fb_time_us;
             if (s_axes[axis].motor.online && last_fb != 0 &&
@@ -303,6 +318,7 @@ static void ctrl_task(void *arg)
             }
             enabled = s_axes[axis].motor.enabled;
             esc_id = s_axes[axis].motor.esc_id;
+            vel = s_axes[axis].motor.vel;
             xSemaphoreGive(s_motor_mutex);
 
             if (timed_out) {
@@ -313,8 +329,27 @@ static void ctrl_task(void *arg)
                 }
             }
 
+            // 实际速度超限保护。spin 只钳制 v_des；这里用反馈速度约束真实
+            // 运动，避免纯速度/力矩指令造成持续超速。短暂尖峰需要连续多个
+            // 控制周期才触发，降低反馈量化噪声误停。
+            if (enabled && fabsf(vel) > s_spin_limit * ACTUAL_SPEED_LIMIT_FACTOR) {
+                if (++s_overspeed_streak[axis] >= ACTUAL_SPEED_ABORT_CYCLES) {
+                    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+                    s_axes[axis].motor.enabled = false;
+                    xSemaphoreGive(s_motor_mutex);
+                    memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+                    enabled = false;
+                    s_overspeed_streak[axis] = 0;
+                    ESP_LOGE(TAG, "轴%u: 实际速度超限(%.3f rad/s > %.3f rad/s)，已强制清除目标并失能",
+                             (unsigned)axis, (double)vel,
+                             (double)(s_spin_limit * ACTUAL_SPEED_LIMIT_FACTOR));
+                }
+            } else {
+                s_overspeed_streak[axis] = 0;
+            }
+
             float p, v, kp, kd, tff;
-            if (enabled && !s_estop_latched) {
+            if (enabled && !estop_latched_load()) {
                 p = s_axes[axis].target.p_des; v = s_axes[axis].target.v_des;
                 kp = s_axes[axis].target.kp;   kd = s_axes[axis].target.kd;
                 tff = s_axes[axis].target.t_ff;
@@ -366,7 +401,7 @@ static void dm_link_cleanup_partial(void)
     s_axis_count = 0;
     s_active_axis = 0;
     s_ctrl_started = false;
-    s_estop_latched = false;
+    estop_latched_store(false);
     s_reg_waiting = false;
     s_reg_grace_active = false;
 }
@@ -608,7 +643,7 @@ static void dm_link_enable_axis(uint8_t axis)
     // 整个使能确认过程固定作用于本次操作的轴，避免中途换轴。
     axis_lock();
 
-    if (s_estop_latched) {
+    if (estop_latched_load()) {
         ESP_LOGE(TAG, "轴%u 拒绝使能: 全轴急停仍处于锁存状态，请先执行 estop clear",
                  (unsigned)axis);
         axis_unlock();
@@ -634,7 +669,7 @@ static void dm_link_enable_axis(uint8_t axis)
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     xSemaphoreGive(s_target_mutex);
 
-    if (s_estop_latched) {
+    if (estop_latched_load()) {
         ESP_LOGE(TAG, "轴%u 拒绝使能: 发送使能帧前检测到急停锁存", (unsigned)axis);
         axis_unlock();
         return;
@@ -659,12 +694,12 @@ static void dm_link_enable_axis(uint8_t axis)
     bool confirmed = false;
     dm_motor_t m;
     for (int i = 0; i < 50; i++) {
-        if (s_estop_latched) {
+        if (estop_latched_load()) {
             ESP_LOGE(TAG, "轴%u 使能确认被急停打断", (unsigned)axis);
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
-        if (s_estop_latched) {
+        if (estop_latched_load()) {
             ESP_LOGE(TAG, "轴%u 使能确认被急停打断", (unsigned)axis);
             break;
         }
@@ -677,7 +712,7 @@ static void dm_link_enable_axis(uint8_t axis)
 
     if (confirmed) {
         xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-        if (s_estop_latched) {
+        if (estop_latched_load()) {
             confirmed = false;
             s_axes[axis].motor.enabled = false;
         } else {
@@ -754,7 +789,7 @@ void dm_link_disable(void)
 
 void dm_link_estop_all(void)
 {
-    s_estop_latched = true;
+    estop_latched_store(true);
     if (!link_ready()) {
         ESP_LOGW(TAG, "全轴急停已锁存（dm_link 尚未初始化）");
         return;
@@ -798,7 +833,7 @@ bool dm_link_clear_estop(void)
         xSemaphoreGive(s_motor_mutex);
     }
     if (!any_enabled) {
-        s_estop_latched = false;
+        estop_latched_store(false);
     }
     axis_unlock();
     return !any_enabled;
@@ -806,7 +841,7 @@ bool dm_link_clear_estop(void)
 
 bool dm_link_is_estopped(void)
 {
-    return s_estop_latched;
+    return estop_latched_load();
 }
 
 void dm_link_zero_position(void)
@@ -887,7 +922,7 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
     if (v_des < -s_spin_limit) v_des = -s_spin_limit;
 
     axis_lock();
-    if (s_estop_latched) {
+    if (estop_latched_load()) {
         ESP_LOGW(TAG, "急停锁存中，忽略控制目标设置");
         axis_unlock();
         return;
@@ -1687,7 +1722,7 @@ bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
 // 在同一轮 ctrl_task 周期里下发相同的速度目标。任何轴异常都整组停机。
 static const char *turnsall_fault(uint8_t axis, const dm_motor_t *m, bool running)
 {
-    if (s_estop_latched) return "全轴急停已锁存";
+    if (estop_latched_load()) return "全轴急停已锁存";
     if (!m->ranges_ok) return "量程或模式未确认";
     if (m->last_fb_time_us != 0 &&
         esp_timer_get_time() - m->last_fb_time_us > 500000) {
@@ -1783,6 +1818,7 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
     float prev_pos[DM_LINK_MAX_AXES] = {0};
     float total_rad[DM_LINK_MAX_AXES] = {0};
     bool reached[DM_LINK_MAX_AXES] = {0};
+    int64_t last_progress_us[DM_LINK_MAX_AXES] = {0};
     int64_t start_us = 0;
     bool ok = false;
 
@@ -1830,6 +1866,9 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
         set_target_axis_locked(axis, 0.0f, speeds[axis], 0.0f, SAFE_SPIN_KD, 0.0f);
     }
     start_us = esp_timer_get_time();
+    for (uint8_t axis = 0; axis < count; axis++) {
+        last_progress_us[axis] = start_us;
+    }
     xSemaphoreGive(s_motor_mutex);
     xSemaphoreGive(s_target_mutex);
 
@@ -1854,6 +1893,7 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
             if (reached[axis]) {
                 continue;
             }
+            float before_rad = total_rad[axis];
             float dp = m.pos - prev_pos[axis];
             if (m.p_max > 0.0f) {
                 if (dp > m.p_max) dp -= 2.0f * m.p_max;
@@ -1861,6 +1901,17 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
             }
             total_rad[axis] += (speeds[axis] < 0.0f) ? -dp : dp;
             prev_pos[axis] = m.pos;
+            int64_t now_us = esp_timer_get_time();
+            if (total_rad[axis] > before_rad + 0.002f) {
+                last_progress_us[axis] = now_us;
+            } else if (now_us - last_progress_us[axis] > 3000000 &&
+                       total_rad[axis] < target_rad) {
+                // 命令速度非零但该轴 3 秒内没有实质位置进展：可能是卡死、
+                // 负载过大或力矩饱和。整组停止，避免其他轴继续超程。
+                snprintf(msg, msg_len, "多轴测试中止，轴%u 3秒无位置进展",
+                         (unsigned)axis);
+                goto stop;
+            }
             if (total_rad[axis] >= target_rad) {
                 // 逐轴速度不同时，先达标的轴必须立即撤掉速度；否则快轴
                 // 会一直转到最慢轴完成或超时。
@@ -1878,7 +1929,7 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
                 snprintf(msg, msg_len, "多轴测试已取消（disable）");
                 break;
             }
-            if (s_estop_latched) {
+            if (estop_latched_load()) {
                 snprintf(msg, msg_len, "多轴测试完成前检测到急停锁存");
                 break;
             }

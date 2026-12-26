@@ -756,6 +756,11 @@ static int cmd_mit(int argc, char **argv)
                (double)fabsf(tff), (double)m.t_max);
         return 1;
     }
+    if (kp == 0.0f && kd == 0.0f && fabsf(tff) > 0.5f) {
+        printf("拒绝: 纯力矩模式(kp=0,kd=0) 的 |t_ff| 限制为 0.5 Nm；"
+               "更大负载请先验证或使用带速度/位置反馈的控制\n");
+        return 1;
+    }
 
     dm_link_set_target(p, v_clamped, kp, kd, tff);
     printf("MIT目标: p=%.3f rad, v=%.3f rad/s (请求 %.3f, 限幅 %.3f), "
@@ -1128,10 +1133,17 @@ static int cmd_play(int argc, char **argv)
         printf("拒绝: kp 必须在 0..500，kd 必须在 0..5\n");
         return 1;
     }
+    // 未显式指定 kd 时使用至少 1.0 的阻尼，避免旧 NVS 中偏低 kd 导致
+    // 回放末尾粘滞/拖尾。显式参数保持不变。
+    const bool kd_explicit = (argc == 3);
+    if (!kd_explicit && kd < 1.0f) {
+        kd = 1.0f;
+    }
     s_job.f1 = kp;
     s_job.f2 = kd;
-    printf("play: 启动轨迹回放（以当前位置为原点复现相对轨迹，需在示教起点0.2rad内）；"
-           "输入 job 查看结果，输入 estop 可急停。\n");
+    printf("play: 启动轨迹回放（kp=%.2f kd=%.2f，以当前位置为原点复现相对轨迹，"
+           "需在示教起点0.2rad内）；输入 job 查看结果，输入 estop 可急停。\n",
+           (double)kp, (double)kd);
     return motion_job_start(JOB_PLAY) ? 0 : 1;
 }
 
