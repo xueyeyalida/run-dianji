@@ -156,12 +156,20 @@ bool dm_link_run_sine_test(float amplitude_rad, float frequency_hz,
 bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
                            char *msg, size_t msg_len);
 // 多轴同时转动测试：要求至少两个轴；预检所有轴在线、量程确认、未使能。
-// 全部使能成功后在同一轮控制周期发布相同的速度目标；任一轴异常则停止全部。
+// 全部使能成功后在同一轮控制周期发布逐轴速度目标；任一轴异常则停止全部。
+// 每个轴达到目标圈数后立即撤销自己的速度，避免快轴继续超程。
 bool dm_link_turns_all_ready(char *msg, size_t msg_len);
 bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout_ms,
                                 char *msg, size_t msg_len);
+// 逐轴速度版本：speeds 必须包含 s_axis_count 项，负值表示反向；
+// 每轴目标圈数为 turns，方向由各自 speeds 的符号决定。
+bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
+                                       uint32_t timeout_ms,
+                                       char *msg, size_t msg_len);
 // 请求取消正在进行的 turnsall（disable 命令在启动/使能阶段也会调用）。
 void dm_link_turns_all_cancel(void);
+// 在新 turnsall 作业发布前清除旧的取消请求。
+void dm_link_turns_all_reset_cancel(void);
 
 // 指定轴的 ctrl_task MIT 控制帧连续发送失败计数是否仍在可接受范围内。
 // safespin/sine/turns 测试期间用它判断"发送持续失败"并提前中止；正常使用

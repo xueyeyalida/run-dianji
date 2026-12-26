@@ -1733,10 +1733,16 @@ void dm_link_turns_all_cancel(void)
     s_turns_all_cancel = true;
 }
 
-bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout_ms,
-                                char *msg, size_t msg_len)
+void dm_link_turns_all_reset_cancel(void)
 {
-    if (!msg || msg_len == 0) {
+    s_turns_all_cancel = false;
+}
+
+bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
+                                       uint32_t timeout_ms,
+                                       char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0 || !speeds) {
         return false;
     }
     if (!isfinite(turns) || turns < SAFE_TURN_MIN_TURNS ||
@@ -1744,31 +1750,39 @@ bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout
         snprintf(msg, msg_len, "多轴测试拒绝，圈数必须在 0.1~5.0 之间");
         return false;
     }
-    if (!isfinite(speed_rad_s) || speed_rad_s < 0.05f ||
-        speed_rad_s > dm_link_get_spin_limit()) {
-        snprintf(msg, msg_len, "多轴测试拒绝，速度非法或超过 spin 限幅");
-        return false;
+    const uint8_t count = s_axis_count;
+    const float spin_limit = dm_link_get_spin_limit();
+    for (uint8_t axis = 0; axis < count; axis++) {
+        if (!isfinite(speeds[axis]) || fabsf(speeds[axis]) < 0.05f ||
+            fabsf(speeds[axis]) > spin_limit) {
+            snprintf(msg, msg_len,
+                     "多轴测试拒绝，轴%u速度 %.3f 超出 ±(0.05~%.3f) rad/s",
+                     (unsigned)axis, (double)speeds[axis], (double)spin_limit);
+            return false;
+        }
     }
     if (timeout_ms < 1000u || timeout_ms > SAFE_TURN_MAX_DURATION_MS) {
         snprintf(msg, msg_len, "多轴测试拒绝，超时参数超出范围");
         return false;
     }
-    const float nominal_s = turns * 6.2831853f / speed_rad_s;
-    if (nominal_s >= (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f) {
-        snprintf(msg, msg_len, "多轴测试拒绝，预计 %.1f 秒超过 %.0f 秒运行上限",
-                 (double)nominal_s,
-                 (double)((float)SAFE_TURN_MAX_DURATION_MS / 1000.0f));
-        return false;
+    const float max_run_s = (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f;
+    for (uint8_t axis = 0; axis < count; axis++) {
+        const float nominal_s = turns * 6.2831853f / fabsf(speeds[axis]);
+        if (nominal_s >= max_run_s) {
+            snprintf(msg, msg_len,
+                     "多轴测试拒绝，轴%u预计 %.1f 秒超过 %.0f 秒运行上限",
+                     (unsigned)axis, (double)nominal_s, (double)max_run_s);
+            return false;
+        }
     }
     if (!dm_link_turns_all_ready(msg, msg_len)) {
         return false;
     }
-    s_turns_all_cancel = false;
 
-    const uint8_t count = s_axis_count;
     const float target_rad = turns * 6.2831853f;
     float prev_pos[DM_LINK_MAX_AXES] = {0};
     float total_rad[DM_LINK_MAX_AXES] = {0};
+    bool reached[DM_LINK_MAX_AXES] = {0};
     int64_t start_us = 0;
     bool ok = false;
 
@@ -1792,6 +1806,10 @@ bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout
             goto stop;
         }
     }
+    if (s_turns_all_cancel) {
+        snprintf(msg, msg_len, "多轴测试已取消（disable）");
+        goto stop;
+    }
 
     // ctrl_task 在整轮发送期间持有 s_target_mutex；这里一次提交所有轴的
     // 目标，避免第一轴已经启动、后续轴还没拿到目标的错位。
@@ -1809,7 +1827,7 @@ bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout
         prev_pos[axis] = m->pos;
     }
     for (uint8_t axis = 0; axis < count; axis++) {
-        set_target_axis_locked(axis, 0.0f, speed_rad_s, 0.0f, SAFE_SPIN_KD, 0.0f);
+        set_target_axis_locked(axis, 0.0f, speeds[axis], 0.0f, SAFE_SPIN_KD, 0.0f);
     }
     start_us = esp_timer_get_time();
     xSemaphoreGive(s_motor_mutex);
@@ -1833,19 +1851,33 @@ bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout
                          (unsigned)axis, reason, (unsigned)m.fb_err);
                 goto stop;
             }
+            if (reached[axis]) {
+                continue;
+            }
             float dp = m.pos - prev_pos[axis];
             if (m.p_max > 0.0f) {
                 if (dp > m.p_max) dp -= 2.0f * m.p_max;
                 if (dp < -m.p_max) dp += 2.0f * m.p_max;
             }
-            total_rad[axis] += dp;
+            total_rad[axis] += (speeds[axis] < 0.0f) ? -dp : dp;
             prev_pos[axis] = m.pos;
-            if (total_rad[axis] < target_rad) {
+            if (total_rad[axis] >= target_rad) {
+                // 逐轴速度不同时，先达标的轴必须立即撤掉速度；否则快轴
+                // 会一直转到最慢轴完成或超时。
+                xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+                set_target_axis_locked(axis, 0.0f, 0.0f, 0.0f, SAFE_SPIN_KD, 0.0f);
+                xSemaphoreGive(s_target_mutex);
+                reached[axis] = true;
+            } else {
                 all_done = false;
                 pending_axis = axis;
             }
         }
         if (all_done) {
+            if (s_turns_all_cancel) {
+                snprintf(msg, msg_len, "多轴测试已取消（disable）");
+                break;
+            }
             if (s_estop_latched) {
                 snprintf(msg, msg_len, "多轴测试完成前检测到急停锁存");
                 break;
@@ -1873,10 +1905,13 @@ stop:
     xSemaphoreGive(s_target_mutex);
 
     uint8_t failed_axis = count;
+    int64_t stop_sent_us[DM_LINK_MAX_AXES] = {0};
     for (uint8_t axis = 0; axis < count; axis++) {
         if (!dm_link_disable_axis(axis) && failed_axis == count) {
             failed_axis = axis;
         }
+        // 记录本次失能请求发出后的时间；确认必须早于该时间点的旧反馈不算。
+        stop_sent_us[axis] = esp_timer_get_time();
     }
     if (failed_axis != count) {
         size_t used = strlen(msg);
@@ -1895,7 +1930,8 @@ stop:
         for (uint8_t axis = 0; axis < count; axis++) {
             dm_motor_t m;
             dm_link_get_status_axis(axis, &m);
-            if (!m.online || m.enabled || m.fb_err != 0) {
+            if (!m.online || m.enabled || m.fb_err != 0 ||
+                m.last_fb_time_us < stop_sent_us[axis]) {
                 stop_confirmed = false;
                 break;
             }
@@ -1913,4 +1949,18 @@ stop:
         ok = false;
     }
     return ok;
+}
+
+bool dm_link_run_turns_all_test(float turns, float speed_rad_s, uint32_t timeout_ms,
+                                char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) {
+        return false;
+    }
+    float speeds[DM_LINK_MAX_AXES] = {0};
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        speeds[axis] = speed_rad_s;
+    }
+    return dm_link_run_turns_all_test_speeds(
+        turns, speeds, timeout_ms, msg, msg_len);
 }

@@ -33,7 +33,7 @@ static const char *HELP_TEXT =
     "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff]\n"
     "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
     "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
-    "  turnsall <n> [speed] 所有已配置轴同时做多圈测试（至少两轴，默认 speed=0.3 rad/s）\n"
+    "  turnsall <n> [speed] [speed...] 所有轴同时多圈；缺省0.3同速，逐轴速度可正可负（数量=轴数）\n"
     "  teach start|stop|status|clear|save|load|erase  单轴示教记录/Flash持久化（失能下 50Hz）\n"
     "  play [kp] [kd]       回放示教轨迹（默认用当前轴 NVS kp/kd，未配置为 5.0/0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
     "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
@@ -84,6 +84,7 @@ typedef struct {
     motion_job_kind_t kind;
     uint8_t axis;
     float f1, f2, f3, f4, f5;
+    float axis_speeds[DM_LINK_MAX_AXES];
     uint32_t duration_ms;
     char result[192];
 } motion_job_t;
@@ -135,8 +136,9 @@ static void motion_task(void *arg)
                                    s_job.result, sizeof(s_job.result));
         break;
     case JOB_TURNS_ALL:
-        ok = dm_link_run_turns_all_test(s_job.f1, s_job.f2, s_job.duration_ms,
-                                        s_job.result, sizeof(s_job.result));
+        ok = dm_link_run_turns_all_test_speeds(
+            s_job.f1, s_job.axis_speeds, s_job.duration_ms,
+            s_job.result, sizeof(s_job.result));
         break;
     case JOB_PLAY:
         ok = trajectory_play(s_job.axis, s_job.f1, s_job.f2,
@@ -913,18 +915,28 @@ static int cmd_turnsall(int argc, char **argv)
     if (motion_reject_if_busy()) {
         return 1;
     }
-    if (argc < 2 || argc > 3) {
-        printf("用法: turnsall <圈数> [速度 rad/s]\n");
+    const uint8_t count = dm_link_get_axis_count();
+    if (argc < 2) {
+        printf("用法: turnsall <圈数> [速度] [速度...]\n"
+               "  单个速度：所有轴同速同向；\n"
+               "  逐轴速度：数量必须等于轴数，正负号表示方向；\n");
+        return 1;
+    }
+    if (count < 2 || count > DM_LINK_MAX_AXES) {
+        printf("拒绝: turnsall 需要 2~%u 个运行轴\n",
+               (unsigned)DM_LINK_MAX_AXES);
+        return 1;
+    }
+    const int speed_count = argc - 2;
+    if (speed_count > 1 && speed_count != (int)count) {
+        printf("拒绝: 逐轴速度数量(%d)必须等于轴数(%u)\n",
+               speed_count, (unsigned)count);
         return 1;
     }
 
-    float turns, speed = SAFE_TURN_DEFAULT_SPEED;
+    float turns;
     if (!parse_float_strict(argv[1], &turns)) {
         printf("参数非法: 圈数必须是有限数字\n");
-        return 1;
-    }
-    if (argc == 3 && !parse_float_strict(argv[2], &speed)) {
-        printf("参数非法: 速度必须是有限数字\n");
         return 1;
     }
     if (turns < SAFE_TURN_MIN_TURNS || turns > SAFE_TURN_MAX_TURNS) {
@@ -932,10 +944,34 @@ static int cmd_turnsall(int argc, char **argv)
                (double)SAFE_TURN_MIN_TURNS, (double)SAFE_TURN_MAX_TURNS);
         return 1;
     }
-    if (speed < 0.05f || speed > dm_link_get_spin_limit()) {
-        printf("拒绝: 速度必须在 0.05~%.3f rad/s 之间\n",
-               (double)dm_link_get_spin_limit());
-        return 1;
+
+    float speeds[DM_LINK_MAX_AXES] = {0};
+    if (argc == 2) {
+        for (uint8_t i = 0; i < count; i++) {
+            speeds[i] = SAFE_TURN_DEFAULT_SPEED;
+        }
+    } else {
+        for (int i = 0; i < argc - 2; i++) {
+            if (!parse_float_strict(argv[2 + i], &speeds[i])) {
+                printf("参数非法: 第%u个轴速度必须是有限数字\n",
+                       (unsigned)(i + 1));
+                return 1;
+            }
+        }
+        if (argc == 3) {
+            for (uint8_t i = 1; i < count; i++) {
+                speeds[i] = speeds[0];
+            }
+        }
+    }
+
+    const float limit = dm_link_get_spin_limit();
+    for (uint8_t i = 0; i < count; i++) {
+        if (fabsf(speeds[i]) < 0.05f || fabsf(speeds[i]) > limit) {
+            printf("拒绝: 轴%u速度 %.3f 超出 ±(0.05~%.3f) rad/s 范围\n",
+                   (unsigned)i, (double)speeds[i], (double)limit);
+            return 1;
+        }
     }
 
     char ready_msg[192];
@@ -944,24 +980,36 @@ static int cmd_turnsall(int argc, char **argv)
         return 1;
     }
 
-    float est_s = turns * 6.2831853f / speed;
     const float max_run_s = (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f;
-    if (est_s >= max_run_s) {
-        printf("拒绝: 预计转动 %.1f 秒，需低于 %.0f 秒运行上限\n",
-               (double)est_s, (double)max_run_s);
-        return 1;
+    float est_s = 0.0f;
+    for (uint8_t i = 0; i < count; i++) {
+        float t = turns * 6.2831853f / fabsf(speeds[i]);
+        if (t >= max_run_s) {
+            printf("拒绝: 轴%u预计转动 %.1f 秒，需低于 %.0f 秒运行上限\n",
+                   (unsigned)i, (double)t, (double)max_run_s);
+            return 1;
+        }
+        if (t > est_s) est_s = t;
     }
     float timeout_s = est_s * 3.0f + 5.0f;
     if (timeout_s > max_run_s) {
         timeout_s = max_run_s;
     }
     uint32_t timeout_ms = (uint32_t)(timeout_s * 1000.0f + 0.5f);
+
     s_job.f1 = turns;
-    s_job.f2 = speed;
+    s_job.f2 = speeds[0];
+    for (uint8_t i = 0; i < count; i++) {
+        s_job.axis_speeds[i] = speeds[i];
+    }
     s_job.duration_ms = timeout_ms;
-    printf("turnsall: 启动全轴异步多圈测试（%.2f 圈, %.3f rad/s, 超时 %.0f 秒）；"
-           "输入 job 查看结果，输入 estop 可随时急停。\n",
-           (double)turns, (double)speed, (double)timeout_s);
+    printf("turnsall: 启动全轴异步多圈测试（%.2f 圈, 超时 %.0f 秒）",
+           (double)turns, (double)timeout_s);
+    for (uint8_t i = 0; i < count; i++) {
+        printf(" 轴%u=%+.3f", (unsigned)i, (double)speeds[i]);
+    }
+    printf(" rad/s；输入 job 查看结果，输入 estop 可随时急停。\n");
+    dm_link_turns_all_reset_cancel();
     return motion_job_start(JOB_TURNS_ALL) ? 0 : 1;
 }
 
