@@ -44,27 +44,29 @@ static void telemetry_task(void *arg)
         }
 
         if (s_header_pending) {
-            printf("TELHDR,t_us,pos,vel,torque,t_mos,t_rotor,fb_err,online,enabled,"
+            printf("TELHDR2,axis,t_us,pos,vel,torque,t_mos,t_rotor,fb_err,online,enabled,"
                    "p_des,v_des,kp,kd,t_ff\n");
             s_header_pending = false;
         }
 
-        dm_motor_t m;
-        dm_link_get_status(&m);
-        dm_target_t tgt;
-        dm_link_get_target(&tgt);
-
         int64_t t_us = esp_timer_get_time();
+        const uint8_t axes = dm_link_get_axis_count();
 
-        // 固定前缀 "TEL,"，与普通 ESP_LOG 输出（I/W/E (...) tag: ...）格式完全不同，
-        // PC 端只需按前缀过滤即可区分数据行与日志/命令回显。
-        printf("TEL,%lld,%.5f,%.5f,%.5f,%u,%u,%u,%d,%d,%.5f,%.5f,%.3f,%.3f,%.3f\n",
-               (long long)t_us,
-               (double)m.pos, (double)m.vel, (double)m.torque,
-               (unsigned)m.t_mos, (unsigned)m.t_rotor, (unsigned)m.fb_err,
-               m.online ? 1 : 0, m.enabled ? 1 : 0,
-               (double)tgt.p_des, (double)tgt.v_des,
-               (double)tgt.kp, (double)tgt.kd, (double)tgt.t_ff);
+        // 每个控制周期为所有已配置轴各输出一行。
+        // 固定前缀 "TEL2,"，与普通 ESP_LOG 输出和命令回显区分开。
+        for (uint8_t axis = 0; axis < axes; axis++) {
+            dm_motor_t m;
+            dm_target_t tgt;
+            dm_link_get_status_axis(axis, &m);
+            dm_link_get_target_axis(axis, &tgt);
+            printf("TEL2,%u,%lld,%.5f,%.5f,%.5f,%u,%u,%u,%d,%d,%.5f,%.5f,%.3f,%.3f,%.3f\n",
+                   (unsigned)axis, (long long)t_us,
+                   (double)m.pos, (double)m.vel, (double)m.torque,
+                   (unsigned)m.t_mos, (unsigned)m.t_rotor, (unsigned)m.fb_err,
+                   m.online ? 1 : 0, m.enabled ? 1 : 0,
+                   (double)tgt.p_des, (double)tgt.v_des,
+                   (double)tgt.kp, (double)tgt.kd, (double)tgt.t_ff);
+        }
 
         vTaskDelayUntil(&last_wake, period);
     }

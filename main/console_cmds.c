@@ -36,7 +36,7 @@ static const char *HELP_TEXT =
     "  teach start|stop|status|clear|save|load|erase  单轴示教记录/Flash持久化（失能下 50Hz）\n"
     "  play [kp] [kd]       回放示教轨迹（默认用当前轴 NVS kp/kd，未配置为 5.0/0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
     "  estop                 全轴急停锁存（立即失能所有轴；输入 estop clear 解除）\n"
-    "  log on|off           开启/关闭200Hz反馈遥测，数据行前缀为 TEL,\n"
+    "  log on|off           开启/关闭200Hz多轴反馈遥测，数据行前缀为 TEL2,\n"
     "                       （阶跃/正弦测试：先 log on，再 enable + mit/sine）\n"
     "说明: 未实现 scan（按 ID 扫描总线上的电机），建议用达妙官方上位机配置 ID。\n";
 
@@ -482,7 +482,7 @@ static int cmd_status(int argc, char **argv)
     }
     printf("量程: PMAX=%.3f VMAX=%.3f TMAX=%.3f   spin限幅=%.3f rad/s\n",
            m.p_max, m.v_max, m.t_max, dm_link_get_spin_limit());
-    printf("遥测(log): %s\n", telemetry_is_enabled() ? "on (200Hz, 前缀 TEL,)" : "off");
+    printf("遥测(log): %s\n", telemetry_is_enabled() ? "on (200Hz多轴, 前缀 TEL2,)" : "off");
     printf("急停锁存: %s\n", dm_link_is_estopped() ? "ON（estop clear 解除）" : "OFF");
     printf("TWAI RX队列丢帧累计: %u\n", (unsigned)twai_bus_rx_drops());
     printf("运动任务: %s%s\n", s_job_busy ? "RUNNING " : "IDLE",
@@ -685,7 +685,7 @@ static int cmd_log(int argc, char **argv)
     bool on = (strcmp(argv[1], "on") == 0);
     telemetry_set_enabled(on);
     if (on) {
-        printf("遥测已开启: 200Hz，数据行前缀 \"TEL,\"，表头行前缀 \"TELHDR,\"。\n"
+        printf("遥测已开启: 200Hz多轴，数据行前缀 \"TEL2,\"，表头行前缀 \"TELHDR2,\"。\n"
                "注意: 此命令不会使能电机、不会让电机动；需要自行 enable。\n");
     } else {
         printf("遥测已关闭。\n");
@@ -1056,5 +1056,5 @@ void console_cmds_register(void)
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);
     register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);
     register_cmd("estop", "estop [clear] 全轴急停锁存/清除", &cmd_estop);
-    register_cmd("log", "log on|off 开启/关闭200Hz遥测(前缀 TEL,)", &cmd_log);
+    register_cmd("log", "log on|off 开启/关闭200Hz多轴遥测(前缀 TEL2,)", &cmd_log);
 }

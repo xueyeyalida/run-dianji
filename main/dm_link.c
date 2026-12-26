@@ -907,6 +907,24 @@ void dm_link_get_status(dm_motor_t *out)
 
 // 新增：供遥测/调试只读访问当前控制目标快照。与 ctrl_task 共用 s_target_mutex，
 // 不改变 target 的生产者/消费者关系，只是多一个只读读者，不影响 200Hz 热路径。
+void dm_link_get_target_axis(uint8_t axis, dm_target_t *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!link_ready() || axis >= s_axis_count) {
+        return;
+    }
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    out->p_des = s_axes[axis].target.p_des;
+    out->v_des = s_axes[axis].target.v_des;
+    out->kp    = s_axes[axis].target.kp;
+    out->kd    = s_axes[axis].target.kd;
+    out->t_ff  = s_axes[axis].target.t_ff;
+    xSemaphoreGive(s_target_mutex);
+}
+
 void dm_link_get_target(dm_target_t *out)
 {
     if (!out) {
@@ -916,14 +934,7 @@ void dm_link_get_target(dm_target_t *out)
     if (!link_ready()) {
         return;
     }
-    uint8_t axis = snapshot_active_axis();
-    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
-    out->p_des = s_axes[axis].target.p_des;
-    out->v_des = s_axes[axis].target.v_des;
-    out->kp    = s_axes[axis].target.kp;
-    out->kd    = s_axes[axis].target.kd;
-    out->t_ff  = s_axes[axis].target.t_ff;
-    xSemaphoreGive(s_target_mutex);
+    dm_link_get_target_axis(snapshot_active_axis(), out);
 }
 
 // ---------------------------------------------------------------------

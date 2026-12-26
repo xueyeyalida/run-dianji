@@ -14,8 +14,9 @@ T-0008 达妙电机 200Hz 遥测曲线显示工具。
 行为:
     - GUI 模式连接成功后会自动发送 log on 开始 200Hz 记录；终端模式默认关闭，需要手动输入 log on，
       结束时输入 "log off" 或关闭窗口；CSV 记录会保留下来；
-    - 把收到的 "TEL,..." 行解析、追加写入 CSV，并实时刷新曲线；
-    - 其它行（"TELHDR,..."、固件的 ESP_LOGx 输出、命令回显等）会被忽略/原样打印到终端，
+    - 把收到的 "TEL2,axis,t_us,..." 多轴行解析，旧单轴 "TEL,..." 行补 axis=0
+      兼容；追加写入带 axis 列的 CSV，并实时刷新当前选中轴；
+    - 其它行（"TELHDR2,..."、固件的 ESP_LOGx 输出、命令回显等）会被忽略/原样打印，
       不会污染曲线数据；
     - 关闭绘图窗口或 Ctrl+C 退出时，自动发送 "log off\\n" 并关闭串口；
     - 串口断开/读取异常时会打印清晰错误信息并尝试重连，不会静默卡死；
@@ -176,6 +177,11 @@ _install_chinese_toolbar()
 
 FIELDS = ["t_us", "pos", "vel", "torque", "t_mos", "t_rotor",
           "fb_err", "online", "enabled", "p_des", "v_des", "kp", "kd", "t_ff"]
+MULTI_FIELDS = ["axis"] + FIELDS
+MAX_AXES = 8
+AXIS_LABELS = [f"轴{i}" for i in range(MAX_AXES)]
+PLOT_SERIES = ["t", "pos", "vel", "torque", "t_mos", "t_rotor", "fb_err",
+               "online", "enabled", "p_des", "v_des", "kp", "kd", "t_ff"]
 
 MAX_POINTS = 2000  # 实时窗口里最多保留的点数（约10秒@200Hz），CSV里不受此限制
 MAX_HISTORY_POINTS = 20000  # 历史回放最多显示的点数；CSV 文件本身不受限制
@@ -288,18 +294,29 @@ def launch_history_window(csv_path):
 
 
 def load_csv_rows(csv_path, max_points=None):
-    """读入历史 CSV；点太多时按等间隔抽稀，保留整体波形。"""
+    """读入历史 CSV，统一返回多轴格式 [axis, t_us, ...]。
+
+    兼容旧单轴 CSV（14 列，无 axis）和新多轴 CSV（15 列，第一列 axis）。
+    点太多时按等间隔抽稀，保留整体波形。
+    """
     rows = []
     with open(csv_path, "r", encoding="utf-8-sig") as f:
         r = csv.reader(f)
-        next(r, None)
+        header = next(r, None)
+        multi_axis = bool(header) and len(header) == len(MULTI_FIELDS) and header[0] == "axis"
+        expected = len(MULTI_FIELDS) if multi_axis else len(FIELDS)
         for line in r:
-            if len(line) != len(FIELDS):
+            if len(line) != expected:
                 continue
             try:
-                rows.append([float(x) for x in line])
+                if multi_axis:
+                    row = [float(x) for x in line]
+                    row[0] = float(int(row[0]))
+                else:
+                    row = [0.0] + [float(x) for x in line]
             except ValueError:
                 continue
+            rows.append(row)
     if max_points and len(rows) > max_points:
         stride = (len(rows) + max_points - 1) // max_points
         sampled = rows[::stride]
@@ -310,7 +327,7 @@ def load_csv_rows(csv_path, max_points=None):
 
 
 class SerialReader(threading.Thread):
-    """后台线程: 连接串口、持续读取并解析 TEL, 行，写入队列和 CSV。
+    """后台线程: 连接串口、持续读取并解析 TEL2/TEL 行，写入队列和 CSV。
 
     同时对外提供 send_cmd()，供主线程/命令输入线程把用户在终端里敲的固件命令
     通过同一个已打开的串口发出去，写串口用 write_lock 保护，线程安全。
@@ -338,7 +355,7 @@ class SerialReader(threading.Thread):
         self.csv_file = open(self.csv_path, "a", newline="", encoding="utf-8")
         self.csv_writer = csv.writer(self.csv_file)
         if new_file:
-            self.csv_writer.writerow(FIELDS)
+            self.csv_writer.writerow(MULTI_FIELDS)
             self.csv_file.flush()
 
     def run(self):
@@ -419,28 +436,43 @@ class SerialReader(threading.Thread):
     def _handle_line(self, line):
         if not line:
             return
-        if line.startswith("TEL,"):
+        row = None
+        if line.startswith("TEL2,"):
             parts = line.split(",")[1:]
-            if len(parts) != len(FIELDS):
+            if len(parts) != len(MULTI_FIELDS):
                 return  # 行被截断/损坏，直接丢弃，不污染数据
             try:
                 row = [float(x) for x in parts]
+                row[0] = float(int(row[0]))
             except ValueError:
                 return
-            with self.lock:
-                self.data_queue.append(row)
-            # 只有真正开始遥测、收到第一帧数据后才创建 CSV，避免空记录。
-            if self.csv_writer is None:
-                self._open_csv()
-            if self.csv_writer:
-                self.csv_writer.writerow(parts)
-        elif line.startswith("TELHDR,"):
-            pass  # 表头仅供人工核对列顺序，列顺序已在 FIELDS 里固定对应
+        elif line.startswith("TEL,"):
+            # 兼容旧单轴固件：补 axis=0。
+            parts = line.split(",")[1:]
+            if len(parts) != len(FIELDS):
+                return
+            try:
+                row = [0.0] + [float(x) for x in parts]
+            except ValueError:
+                return
+        elif line.startswith("TELHDR2,") or line.startswith("TELHDR,"):
+            pass  # 表头仅供人工核对列顺序，列顺序已固定对应
+            return
         else:
             # 固件的普通日志/命令回显，原样打印，不进入曲线数据
             with self.lock:
                 self.log_queue.append(f"[fw] {line}")
             print(f"[fw] {line}")
+            return
+        if row is None:
+            return
+        with self.lock:
+            self.data_queue.append(row)
+        # 只有真正开始遥测、收到第一帧数据后才创建 CSV，避免空记录。
+        if self.csv_writer is None:
+            self._open_csv()
+        if self.csv_writer:
+            self.csv_writer.writerow(row)
 
     def pop_all(self):
         with self.lock:
@@ -489,20 +521,15 @@ class LivePlot:
             pass
         self.fig.suptitle(title, fontsize=10, y=0.995)
 
-        self.t = deque(maxlen=max_points)
-        self.pos = deque(maxlen=max_points)
-        self.vel = deque(maxlen=max_points)
-        self.torque = deque(maxlen=max_points)
-        self.t_mos = deque(maxlen=max_points)
-        self.t_rotor = deque(maxlen=max_points)
-        self.fb_err = deque(maxlen=max_points)
-        self.p_des = deque(maxlen=max_points)
-        self.v_des = deque(maxlen=max_points)
-        self.online = deque(maxlen=max_points)
-        self.enabled = deque(maxlen=max_points)
-        self.kp = deque(maxlen=max_points)
-        self.kd = deque(maxlen=max_points)
-        self.t_ff = deque(maxlen=max_points)
+        self.max_points = max_points
+        self.selected_axis = 0
+        self.axis_ids = [0]
+        self.axis_data = {}
+        for axis in range(MAX_AXES):
+            self.axis_data[axis] = {
+                key: deque(maxlen=max_points) for key in PLOT_SERIES
+            }
+        self._bind_axis(0)
 
         # 所有曲线都建在同一张大图上；切换时只显示当前通道。
         (self.l_pos,) = self.ax.plot([], [], label="pos (rad)", linewidth=1.6)
@@ -531,32 +558,32 @@ class LivePlot:
         self.channels = {
             "位置": {
                 "lines": [(self.l_pos, "pos (rad)"), (self.l_pdes, "p_des")],
-                "data": [self.pos, self.p_des],
+                "data": ["pos", "p_des"],
                 "ylabel": "位置 (rad)",
             },
             "速度": {
                 "lines": [(self.l_vel, "vel (rad/s)"), (self.l_vdes, "v_des")],
-                "data": [self.vel, self.v_des],
+                "data": ["vel", "v_des"],
                 "ylabel": "速度 (rad/s)",
             },
             "力矩": {
                 "lines": [(self.l_tor, "torque (N·m)")],
-                "data": [self.torque],
+                "data": ["torque"],
                 "ylabel": "力矩 (N·m)",
             },
             "温度": {
                 "lines": [(self.l_tmos, "t_mos (°C)"), (self.l_trotor, "t_rotor (°C)")],
-                "data": [self.t_mos, self.t_rotor],
+                "data": ["t_mos", "t_rotor"],
                 "ylabel": "温度 (°C)",
             },
             "错误码": {
                 "lines": [(self.l_err, "fb_err")],
-                "data": [self.fb_err],
+                "data": ["fb_err"],
                 "ylabel": "错误码",
             },
             "增益": {
                 "lines": [(self.l_kp, "kp"), (self.l_kd, "kd")],
-                "data": [self.kp, self.kd],
+                "data": ["kp", "kd"],
                 "ylabel": "kp / kd",
             },
             "表盘": {
@@ -574,6 +601,11 @@ class LivePlot:
         for label in self.radio.labels:
             label.set_fontsize(8.5)
         self.radio.on_clicked(self._on_select)
+
+        self.fig.text(0.03, 0.915, "显示轴（点击切换）", fontsize=8.5)
+        axis_ax = self.fig.add_axes([0.03, 0.84, 0.18, 0.05])
+        self.axis_btn = Button(axis_ax, "轴0")
+        self.axis_btn.on_clicked(self._cycle_axis)
 
         history_ax = self.fig.add_axes([0.03, 0.38, 0.18, 0.065])
         self.history_btn = Button(history_ax, "历史数据")
@@ -601,6 +633,7 @@ class LivePlot:
 
         # 历史回放转盘动画状态：只在历史窗口里启用，不影响实时监测。
         self._history_rows = []
+        self._history_by_axis = {}
         self._history_total_s = 0.0
         self._history_t_s = 0.0
         self._history_pos = 0.0
@@ -612,6 +645,48 @@ class LivePlot:
         self._apply_selection()
         self.t0 = None
         fit_matplotlib_window(self.fig)
+
+    def _bind_axis(self, axis):
+        """把当前显示轴的 deque 绑定到 self.t/self.pos/... 旧属性。"""
+        self.selected_axis = axis
+        for key, dq in self.axis_data[axis].items():
+            setattr(self, key, dq)
+
+    def _set_history_axis(self):
+        self._history_rows = self._history_by_axis.get(self.selected_axis, [])
+        self._history_playing = False
+        self._history_started = False
+        self._history_idx = 0
+        self._history_t_s = 0.0
+        if self._history_rows:
+            self._history_pos = self._history_rows[0][1]
+            self._history_total_s = max(
+                0.0, (self._history_rows[-1][0] - self._history_rows[0][0]) / 1e6
+            )
+        else:
+            self._history_pos = 0.0
+            self._history_total_s = 0.0
+
+    def _cycle_axis(self, _event=None):
+        ids = [a for a in range(MAX_AXES) if self.axis_data[a]["t"]]
+        if not ids:
+            return
+        try:
+            pos = ids.index(self.selected_axis)
+            axis = ids[(pos + 1) % len(ids)]
+        except ValueError:
+            axis = ids[0]
+        self._bind_axis(axis)
+        try:
+            self.axis_btn.label.set_text(f"轴{axis}")
+        except Exception:  # noqa: BLE001
+            pass
+        if self._history_by_axis:
+            self._set_history_axis()
+        self._apply_selection()
+        if self.selected == "表盘" and self._history_rows:
+            self.start_history_playback()
+        self.redraw()
 
     def _on_select(self, label):
         if label == "表盘" and self._history_rows:
@@ -663,22 +738,20 @@ class LivePlot:
         self.dial_ax.set_title(title, fontsize=9)
 
     def set_history_rows(self, rows):
-        """保存历史回放的时间轴和位置，供表盘动画使用。"""
-        self._history_rows = [
-            (float(row[0]), float(row[1])) for row in rows if len(row) >= 2
-        ]
-        self._history_playing = False
-        self._history_started = False
-        self._history_idx = 0
-        self._history_t_s = 0.0
-        if self._history_rows:
-            self._history_pos = self._history_rows[0][1]
-            self._history_total_s = max(
-                0.0, (self._history_rows[-1][0] - self._history_rows[0][0]) / 1e6
-            )
-        else:
-            self._history_pos = 0.0
-            self._history_total_s = 0.0
+        """保存历史回放的时间轴和位置，按轴分组，供表盘动画使用。"""
+        self._history_by_axis = {}
+        for row in rows:
+            if len(row) < 3:
+                continue
+            try:
+                axis = int(row[0])
+                t_us = float(row[1])
+                pos = float(row[2])
+            except (TypeError, ValueError):
+                continue
+            if 0 <= axis < MAX_AXES:
+                self._history_by_axis.setdefault(axis, []).append((t_us, pos))
+        self._set_history_axis()
 
     def start_history_playback(self):
         if len(self._history_rows) < 2:
@@ -779,8 +852,8 @@ class LivePlot:
             return
         cfg = self.channels[self.selected]
         vals = []
-        for dq in cfg["data"]:
-            vals.extend(list(dq))
+        for key in cfg["data"]:
+            vals.extend(list(self.axis_data[self.selected_axis][key]))
         if not vals:
             return
         lo = min(vals)
@@ -794,26 +867,27 @@ class LivePlot:
 
     def append_rows(self, rows):
         for row in rows:
-            d = dict(zip(FIELDS, row))
+            if len(row) != len(MULTI_FIELDS):
+                continue
+            d = dict(zip(MULTI_FIELDS, row))
+            try:
+                axis = int(d["axis"])
+            except (TypeError, ValueError):
+                continue
+            if axis < 0 or axis >= MAX_AXES:
+                continue
             if self.t0 is None:
                 self.t0 = d["t_us"]
             tsec = (d["t_us"] - self.t0) / 1e6
-            self.t.append(tsec)
-            self.pos.append(d["pos"])
-            self.vel.append(d["vel"])
-            self.torque.append(d["torque"])
-            self.t_mos.append(d["t_mos"])
-            self.t_rotor.append(d["t_rotor"])
-            self.fb_err.append(d["fb_err"])
-            self.p_des.append(d["p_des"])
-            self.v_des.append(d["v_des"])
-            self.online.append(d["online"])
-            self.enabled.append(d["enabled"])
-            self.kp.append(d["kp"])
-            self.kd.append(d["kd"])
-            self.t_ff.append(d["t_ff"])
+            data = self.axis_data[axis]
+            if axis not in self.axis_ids:
+                self.axis_ids.append(axis)
+                self.axis_ids.sort()
+            data["t"].append(tsec)
+            for key in PLOT_SERIES[1:]:
+                data[key].append(d[key])
             if d["fb_err"] >= 5:
-                print(f"[警告] 反馈故障码 fb_err={d['fb_err']:.0f} @ t={tsec:.2f}s")
+                print(f"[警告] 轴{axis} 反馈故障码 fb_err={d['fb_err']:.0f} @ t={tsec:.2f}s")
 
     def redraw(self):
         if not self.t:
@@ -841,8 +915,21 @@ class LivePlot:
         online = self.online[-1]
         enabled = self.enabled[-1]
 
+        axis_parts = []
+        for axis in range(MAX_AXES):
+            data = self.axis_data[axis]
+            if not data["t"]:
+                continue
+            axis_parts.append(
+                f"轴{axis}:{'在线' if data['online'][-1] else '离线'}/"
+                f"{'使能' if data['enabled'][-1] else '失能'}/"
+                f"err{int(data['fb_err'][-1])}"
+            )
+        axis_summary = "多轴: " + (" | ".join(axis_parts) if axis_parts else "等待数据")
         self.status_text.set_text(
-            f"在线 {'YES' if online else 'NO'} | 使能 {'YES' if enabled else 'NO'} | "
+            f"{axis_summary}\n\n"
+            f"当前轴{self.selected_axis} 在线 {'YES' if online else 'NO'} | "
+            f"使能 {'YES' if enabled else 'NO'} | "
             f"fb_err {err:.0f} | 温度 {tmos:.0f}/{trotor:.0f}°C | "
             f"目标 kp {self.kp[-1]:.2f} kd {self.kd[-1]:.2f} tff {self.t_ff[-1]:.2f}\n"
             f"位置 {pos:+.4f} (目标 {pdes:+.4f}, 误差 {pdes-pos:+.4f}) | "

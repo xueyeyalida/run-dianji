@@ -70,6 +70,8 @@ typedef struct {
     float p_des, v_des, kp, kd, t_ff;
 } dm_target_t;
 void dm_link_get_target(dm_target_t *out);
+// 指定轴的控制目标快照，供多轴遥测使用。
+void dm_link_get_target_axis(uint8_t axis, dm_target_t *out);
 
 // 0x7FF 寄存器同步读写（阻塞，仅用于初始化/调试，不在 200Hz 热路径里调用）
 bool dm_link_reg_read_raw(uint8_t rid, uint8_t raw_out[4]);
