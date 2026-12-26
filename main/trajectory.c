@@ -65,29 +65,6 @@ static float wrap_delta(float delta, float pmax)
     return wrap_to_range(delta, pmax);
 }
 
-static float wrap_target(float pos, float pmax)
-{
-    return wrap_to_range(pos, pmax);
-}
-
-// 回放目标（play_origin + 记录相对位置）是否完全落在电机位置量程内。
-// 跨越 ±PMAX 时位置模式目标会跳变，必须拒绝，不能依赖 wrap_target 硬回绕。
-static bool trajectory_targets_fit(float origin, float *min_out, float *max_out)
-{
-    if (s_count == 0) return false;
-    float lo = origin + s_points[0].pos_rel;
-    float hi = lo;
-    for (size_t i = 1; i < s_count; i++) {
-        float p = origin + s_points[i].pos_rel;
-        if (!isfinite(p)) return false;
-        if (p < lo) lo = p;
-        if (p > hi) hi = p;
-    }
-    if (min_out) *min_out = lo;
-    if (max_out) *max_out = hi;
-    return lo >= -s_pmax - 1e-4f && hi <= s_pmax + 1e-4f;
-}
-
 static void record_task(void *arg)
 {
     (void)arg;
@@ -253,13 +230,9 @@ bool trajectory_record_stop(char *msg, size_t msg_len)
         if (i == 0 || s_points[i].pos_rel < min_rel) min_rel = s_points[i].pos_rel;
         if (i == 0 || s_points[i].pos_rel > max_rel) max_rel = s_points[i].pos_rel;
     }
-    float target_lo, target_hi;
-    bool targets_fit = trajectory_targets_fit(s_first_raw, &target_lo, &target_hi);
     const char *warning = "";
     if (max_rel - min_rel < 0.005f) {
         warning = "；警告:几乎未动";
-    } else if (!targets_fit) {
-        warning = "；警告:目标超PMAX,play拒绝";
     }
     snprintf(msg, msg_len, "示教完成%s: %u点, %.1fs, 范围%.3frad%s；回起点后play",
              s_buffer_full ? "(满)" : "",
@@ -609,14 +582,6 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
         return false;
     }
 
-    float target_lo, target_hi;
-    if (!trajectory_targets_fit(m.pos, &target_lo, &target_hi)) {
-        snprintf(msg, msg_len,
-                 "回放拒绝: 轨迹目标 %.2f..%.2f 超出 ±PMAX=%.2f，位置模式不能跨量程",
-                 (double)target_lo, (double)target_hi, (double)s_pmax);
-        return false;
-    }
-
     // 轨迹里的速度可能来自手动示教；如果超过 spin 限幅，则整体慢放。
     float max_v = 0.0f;
     for (size_t i = 0; i + 1 < s_count; i++) {
@@ -684,21 +649,13 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
                  (double)rel_after);
         return false;
     }
-    // 以当前位置为原点复现相对轨迹，避免首帧目标直接跳到示教起点造成阶跃。
-    float play_origin = m.pos;
+    // 回放使用速度伺服：电机 MIT 位置目标固定为 0（kp=0，不参与），
+    // v_des = 轨迹前馈 + 外环位置修正。这样不受 ±PMAX 位置目标分支影响，
+    // 可以同方向连续多圈；位置反馈用相邻帧差分展开为相对位置。
+    float prev_fb = m.pos;
+    float pos_actual = 0.0f;
 
-    float origin_lo, origin_hi;
-    if (!trajectory_targets_fit(play_origin, &origin_lo, &origin_hi)) {
-        dm_link_set_target(0.0f, 0.0f, 0.0f, 0.5f, 0.0f);
-        vTaskDelay(pdMS_TO_TICKS(20));
-        dm_link_disable();
-        snprintf(msg, msg_len,
-                 "回放中止: 使能后轨迹目标 %.2f..%.2f 超出 ±PMAX=%.2f；已失能",
-                 (double)origin_lo, (double)origin_hi, (double)s_pmax);
-        return false;
-    }
-
-    ESP_LOGI(TAG, "trajectory play: %u points, duration=%.2fs, max_v=%.2f, scale=%.2f, kp=%.2f kd=%.2f",
+    ESP_LOGI(TAG, "trajectory play(servo): %u points, duration=%.2fs, max_v=%.2f, scale=%.2f, kp_outer=%.2f kd=%.2f",
              (unsigned)s_count,
              (double)last_t_ms / 1000.0,
              (double)max_v, (double)time_scale, (double)kp, (double)kd);
@@ -716,27 +673,6 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
         while (idx + 1 < s_count && (double)s_points[idx + 1].t_ms <= src_ms) {
             idx++;
         }
-        float p_rel;
-        float v_des;
-        if (idx + 1 >= s_count) {
-            p_rel = s_points[s_count - 1].pos_rel;
-            v_des = 0.0f;
-        } else {
-            uint32_t t0 = s_points[idx].t_ms;
-            uint32_t t1 = s_points[idx + 1].t_ms;
-            uint32_t dt = (t1 > t0) ? (t1 - t0) : 1;
-            float frac = (float)((src_ms - (double)t0) / (double)dt);
-            if (frac < 0.0f) frac = 0.0f;
-            if (frac > 1.0f) frac = 1.0f;
-            p_rel = s_points[idx].pos_rel +
-                    (s_points[idx + 1].pos_rel - s_points[idx].pos_rel) * frac;
-            v_des = (float)((double)(s_points[idx + 1].pos_rel - s_points[idx].pos_rel) /
-                            ((double)dt / 1000.0) / (double)time_scale);
-        }
-
-        float target = wrap_target(play_origin + p_rel, s_pmax);
-        dm_link_set_target(target, v_des, kp, kd, 0.0f);
-
         dm_link_get_status_axis(axis, &m);
         if (!m.online) {
             snprintf(reason, sizeof(reason), "电机离线/反馈超时");
@@ -756,6 +692,45 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
         }
         if (aborted) break;
 
+        float dp = wrap_delta(m.pos - prev_fb, s_pmax);
+        if (!isfinite(dp)) {
+            snprintf(reason, sizeof(reason), "反馈位置非法");
+            aborted = true;
+            break;
+        }
+        prev_fb = m.pos;
+        pos_actual += dp;
+
+        float p_rel;
+        float v_ff;
+        if (idx + 1 >= s_count) {
+            p_rel = s_points[s_count - 1].pos_rel;
+            v_ff = 0.0f;
+        } else {
+            uint32_t t0 = s_points[idx].t_ms;
+            uint32_t t1 = s_points[idx + 1].t_ms;
+            uint32_t dt = (t1 > t0) ? (t1 - t0) : 1;
+            float frac = (float)((src_ms - (double)t0) / (double)dt);
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            p_rel = s_points[idx].pos_rel +
+                    (s_points[idx + 1].pos_rel - s_points[idx].pos_rel) * frac;
+            v_ff = (float)((double)(s_points[idx + 1].pos_rel - s_points[idx].pos_rel) /
+                           ((double)dt / 1000.0) / (double)time_scale);
+        }
+
+        // 外环位置修正只产生 v_des，不把位置目标直接交给 MIT 位置环。
+        float pos_err = p_rel - pos_actual;
+        float v_cmd = v_ff + kp * pos_err;
+        if (!isfinite(v_cmd)) {
+            snprintf(reason, sizeof(reason), "速度指令非法");
+            aborted = true;
+            break;
+        }
+        if (v_cmd > spin_limit) v_cmd = spin_limit;
+        if (v_cmd < -spin_limit) v_cmd = -spin_limit;
+        dm_link_set_target(0.0f, v_cmd, 0.0f, kd, 0.0f);
+
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5));
     }
 
@@ -768,7 +743,7 @@ bool trajectory_play(uint8_t axis, float kp, float kd,
         return false;
     }
     snprintf(msg, msg_len,
-             "轨迹回放完成: %u 点，%.1f 秒，速度缩放 %.2fx，kp=%.2f kd=%.2f；已清零并失能",
+             "轨迹回放完成: %u 点，%.1f 秒，速度缩放 %.2fx，外环kp=%.2f kd=%.2f；已清零并失能",
              (unsigned)s_count,
              (double)play_duration_ms / 1000.0,
              (double)time_scale, (double)kp, (double)kd);
