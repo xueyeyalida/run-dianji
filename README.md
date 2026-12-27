@@ -261,6 +261,23 @@ online / enabled / fb_err
 Flash，重启会恢复驱动器原来的 PMAX。实机诊断确认：PMAX=12.5 时 p_m 与反馈
 可相差 25rad；临时改到 25 后两者回到同一坐标，测试结束必须恢复 12.5。
 
+### 受控 MIT 位置实验
+
+`mitpos <target_pm> [kp] [kd] [duration_ms]` 是单独的单轴 MIT 位置实验，不是
+通用位置模式：
+
+```text
+要求已 enable
+要求 PMAX 映射下 |p_m - pos| < 0.05rad
+要求 |target_pm - p_m| <= 0.2rad
+kp 0.1~5，kd 0.05~5，时长 200~5000ms
+期间 |vel| > spin 立即中止
+期间 p_m 与 pos 差 > 0.1rad 立即中止
+结束/中止都清零并失能
+```
+
+`pos` 仍是更安全的默认位置保持；`mitpos` 只用于验证 MIT kp>0 的坐标一致性。
+
 多轴组目标可以保存为 NVS 预设：
 
 ```text

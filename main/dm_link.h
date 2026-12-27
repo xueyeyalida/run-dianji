@@ -190,6 +190,13 @@ bool dm_link_set_group_target(const dm_link_group_target_t *target,
 bool dm_link_set_position_servo(float target_rad, float kp_outer, float kd,
                                 char *msg, size_t msg_len);
 
+// 受控单轴 MIT 位置实验：必须已使能，PMAX 映射与 p_m/反馈一致，目标靠近
+// 当前 p_m（±0.2rad）。发送真正的 MIT kp>0 目标，持续 duration_ms，期间
+// 监控速度/p_m-pos 差，异常立即撤销并失能。仅用于台架验证，不是通用位置模式。
+bool dm_link_run_position_mit_test(float target_pm, float kp, float kd,
+                                   uint32_t duration_ms,
+                                   char *msg, size_t msg_len);
+
 // 组作业状态：IDLE=没有活动组目标；RUNNING=组目标已提交；FAULT=组内轴
 // 离线/失能/故障；ESTOP=急停锁存或请求中。用于总控状态展示和后续组作业机。
 typedef enum {
