@@ -73,6 +73,7 @@ enum {
     DM_RID_TMAX      = 0x17,
     DM_RID_SW_VER    = 0x0E,
     DM_RID_CAN_BR    = 0x23,
+    DM_RID_PM        = 0x50,
 };
 
 void dm_reg_build_read(uint32_t target_canid, uint8_t rid, uint8_t out[8]);

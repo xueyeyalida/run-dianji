@@ -232,6 +232,31 @@ mitgroup <v0> ... <vN-1> [kd] [tff]  逐轴提交 MIT 速度目标；需先 all 
 
 这样位置目标是安全的，但驱动器 MIT 位置环仍不开放；`sine` 和 `mit(kp>0)` 继续拒绝。
 
+### p_m 诊断
+
+`pm [axis]` 只读寄存器 `0x50` 的驱动器内部位置 `p_m`，并打印：
+
+```text
+p_m
+反馈 pos
+p_m - pos
+p_m mod 2pi
+pos mod 2pi
+online / enabled / fb_err
+```
+
+诊断步骤（只在失能、空载、固定状态下做）：
+
+```text
+1. pm            记录当前位置 p_m 和 pos
+2. 用 turns 低速转一整圈，结束后 disable
+3. pm            再看 p_m 是否累计了约 2π，而 pos 是否回绕
+4. 让轴跨过 ±PMAX，再 pm 对比
+```
+
+若 `p_m` 累计多圈、而反馈 `pos` 只显示回绕值，就说明驱动器内部位置坐标与
+固件看到的反馈分支不同；在这种情况下不要开放 MIT 位置环 `kp>0`。
+
 多轴组目标可以保存为 NVS 预设：
 
 ```text
