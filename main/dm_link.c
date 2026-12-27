@@ -67,11 +67,28 @@ static volatile uint32_t s_tx_fail_streak[DM_LINK_MAX_AXES];
 // 最近一次组目标选中的轴掩码；非零表示总控组处于活动状态。
 static volatile uint8_t s_group_active_mask = 0;
 static volatile bool s_group_fault_latched = false;
+
+// 安全位置保持（速度伺服外环）状态；只在 s_target_mutex 内读写。
+static bool s_pos_servo[DM_LINK_MAX_AXES];
+static float s_pos_target[DM_LINK_MAX_AXES];
+static float s_pos_kp[DM_LINK_MAX_AXES];
+static float s_pos_kd[DM_LINK_MAX_AXES];
 // 连续超速计数：实际反馈速度超过 spin 限幅的 1.5 倍时，连续 5 个控制
 // 周期（约 25ms）触发本轴安全停止，防止速度环/力矩指令导致失控。
 #define ACTUAL_SPEED_LIMIT_FACTOR 1.5f
 #define ACTUAL_SPEED_ABORT_CYCLES 5u
 static volatile uint32_t s_overspeed_streak[DM_LINK_MAX_AXES];
+
+static float pos_wrap_delta(float dp, float pmax)
+{
+    if (!isfinite(dp) || !isfinite(pmax) || pmax <= 0.0f) return dp;
+    if (dp >= -pmax && dp <= pmax) return dp;
+    float span = 2.0f * pmax;
+    if (!isfinite(span) || span <= 0.0f) return dp;
+    float r = fmodf(dp + pmax, span);
+    if (r < 0.0f) r += span;
+    return r - pmax;
+}
 
 // ---------------------------------------------------------------------
 // 0x7FF 寄存器事务：用 s_reg_mutex 把"发请求->等应答"整个过程串行化，
@@ -175,6 +192,7 @@ static void force_safe_stop(uint8_t axis, const char *reason)
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+    s_pos_servo[axis] = false;
     xSemaphoreGive(s_target_mutex);
 
     // 反馈故障/超时路径也必须真正发送失能帧，不能只清本机标志。
@@ -357,6 +375,8 @@ static void ctrl_task(void *arg)
             bool enabled;
             uint32_t esc_id;
             float vel;
+            float pos_fb = 0.0f;
+            float pmax_fb = 0.0f;
             xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
             int64_t last_fb = s_axes[axis].motor.last_fb_time_us;
             if (s_axes[axis].motor.online && last_fb != 0 &&
@@ -369,10 +389,13 @@ static void ctrl_task(void *arg)
             enabled = s_axes[axis].motor.enabled;
             esc_id = s_axes[axis].motor.esc_id;
             vel = s_axes[axis].motor.vel;
+            pos_fb = s_axes[axis].motor.pos;
+            pmax_fb = s_axes[axis].motor.p_max;
             xSemaphoreGive(s_motor_mutex);
 
             if (timed_out) {
                 memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+                s_pos_servo[axis] = false;
                 need_disable[axis] = true;
                 if (was_enabled) {
                     ESP_LOGE(TAG, "轴%u: 电机反馈超时(>500ms)，将清除目标并发送失能帧，需重新手动 enable 才能继续运动",
@@ -389,6 +412,7 @@ static void ctrl_task(void *arg)
                     s_axes[axis].motor.enabled = false;
                     xSemaphoreGive(s_motor_mutex);
                     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+                    s_pos_servo[axis] = false;
                     enabled = false;
                     s_overspeed_streak[axis] = 0;
                     need_disable[axis] = true;
@@ -402,9 +426,25 @@ static void ctrl_task(void *arg)
 
             float p, v, kp, kd, tff;
             if (enabled && !estop_latched_load() && !estop_request_load()) {
-                p = s_axes[axis].target.p_des; v = s_axes[axis].target.v_des;
-                kp = s_axes[axis].target.kp;   kd = s_axes[axis].target.kd;
-                tff = s_axes[axis].target.t_ff;
+                if (s_pos_servo[axis]) {
+                    // 安全位置保持：不用驱动器位置环。位置误差转成速度目标，
+                    // MIT 帧仍为 kp=0，力矩/速度环不会使用 p_des 分支。
+                    float err = pos_wrap_delta(s_pos_target[axis] - pos_fb, pmax_fb);
+                    // 0.002rad 死区，避免反馈量化噪声持续推动；到达附近后
+                    // 只保留 kd 的速度阻尼。
+                    if (fabsf(err) < 0.002f) err = 0.0f;
+                    v = s_pos_kp[axis] * err;
+                    if (v > s_spin_limit) v = s_spin_limit;
+                    if (v < -s_spin_limit) v = -s_spin_limit;
+                    p = 0.0f;
+                    kp = 0.0f;
+                    kd = s_pos_kd[axis];
+                    tff = 0.0f;
+                } else {
+                    p = s_axes[axis].target.p_des; v = s_axes[axis].target.v_des;
+                    kp = s_axes[axis].target.kp;   kd = s_axes[axis].target.kd;
+                    tff = s_axes[axis].target.t_ff;
+                }
             } else {
                 // 失能时绝不发送非零运动目标：无论目标是否被清干净，这里强制归零。
                 p = v = kp = kd = tff = 0.0f;
@@ -731,6 +771,7 @@ static void dm_link_enable_axis(uint8_t axis)
     // 使能前清零控制目标，避免残留非零目标
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+    s_pos_servo[axis] = false;
     xSemaphoreGive(s_target_mutex);
 
     if (estop_latched_load() || estop_request_load()) {
@@ -827,6 +868,7 @@ static bool dm_link_disable_axis(uint8_t axis)
     s_axes[axis].motor.enabled = false;
     esc_id = s_axes[axis].motor.esc_id;
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+    s_pos_servo[axis] = false;
     xSemaphoreGive(s_motor_mutex);
     xSemaphoreGive(s_target_mutex);
 
@@ -881,6 +923,7 @@ void dm_link_estop_all(void)
         xSemaphoreGive(s_motor_mutex);
 
         memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+        s_pos_servo[axis] = false;
         esp_err_t err = twai_bus_send(esc_id, frame, 8, 20);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "轴%u 急停失能帧发送失败: %s", (unsigned)axis, esp_err_to_name(err));
@@ -981,6 +1024,7 @@ void dm_link_clear_error(void)
 static void set_target_axis_locked(uint8_t axis, float p, float v,
                                    float kp, float kd, float tff)
 {
+    s_pos_servo[axis] = false;
     s_axes[axis].target.p_des = p;
     s_axes[axis].target.v_des = v;
     s_axes[axis].target.kp = kp;
@@ -1053,6 +1097,58 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
     s_group_active_mask = 0;
     s_group_fault_latched = false;
     axis_unlock();
+}
+
+bool dm_link_set_position_servo(float target_rad, float kp_outer, float kd,
+                                char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "位置保持拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    if (!isfinite(target_rad) || !isfinite(kp_outer) || !isfinite(kd) ||
+        kp_outer < 0.1f || kp_outer > 20.0f || kd < 0.001f || kd > 5.0f) {
+        snprintf(msg, msg_len, "位置保持拒绝: 参数非法(kp_outer 0.1~20, kd 0.001~5)");
+        return false;
+    }
+    axis_lock();
+    if (estop_latched_load() || estop_request_load()) {
+        axis_unlock();
+        snprintf(msg, msg_len, "位置保持拒绝: 急停锁存/请求中");
+        return false;
+    }
+    uint8_t axis = snapshot_active_axis();
+    dm_motor_t m;
+    dm_link_get_status_axis(axis, &m);
+    if (!m.online || !m.ranges_ok || !m.enabled || m.fb_err >= 5) {
+        axis_unlock();
+        snprintf(msg, msg_len,
+                 "位置保持拒绝: 轴%u 必须在线、量程确认、已使能且无故障", (unsigned)axis);
+        return false;
+    }
+    if (fabsf(target_rad) > m.p_max) {
+        axis_unlock();
+        snprintf(msg, msg_len, "位置保持拒绝: 目标 %.3f 超出 ±PMAX=%.3f",
+                 (double)target_rad, (double)m.p_max);
+        return false;
+    }
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    s_pos_servo[axis] = true;
+    s_pos_target[axis] = target_rad;
+    s_pos_kp[axis] = kp_outer;
+    s_pos_kd[axis] = kd;
+    s_group_active_mask = 0;
+    s_group_fault_latched = false;
+    // 静态 MIT 位置目标清零；位置保持只通过 v_des 外环实现。
+    memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+    xSemaphoreGive(s_target_mutex);
+    axis_unlock();
+    snprintf(msg, msg_len,
+             "安全位置保持已启动: 轴%u target=%.3f kp_outer=%.2f kd=%.2f；"
+             "MIT p_des=0 kp=0，stop/disable/estop 可清除",
+             (unsigned)axis, (double)target_rad, (double)kp_outer, (double)kd);
+    return true;
 }
 
 bool dm_link_enable_all(char *msg, size_t msg_len)

@@ -182,6 +182,12 @@ typedef struct {
 bool dm_link_set_group_target(const dm_link_group_target_t *target,
                               char *msg, size_t msg_len);
 
+// 安全位置保持：不使用 MIT 位置环 kp>0，而是固定 p_des=0、kp=0，
+// 由固件外环计算 v_des = kp_outer × wrapped_position_error，并限制在 spin 内。
+// 仅对已使能的当前轴生效；disable/stop/estop 会清除。
+bool dm_link_set_position_servo(float target_rad, float kp_outer, float kd,
+                                char *msg, size_t msg_len);
+
 // 组作业状态：IDLE=没有活动组目标；RUNNING=组目标已提交；FAULT=组内轴
 // 离线/失能/故障；ESTOP=急停锁存或请求中。用于总控状态展示和后续组作业机。
 typedef enum {

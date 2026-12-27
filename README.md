@@ -214,7 +214,23 @@ mitgroup <v0> ... <vN-1> [kd] [tff]  逐轴提交 MIT 速度目标；需先 all 
 
 总控组目标 API 为 `dm_link_set_group_target()`，使用 `dm_link_group_target_t`
 的 `mask` 和逐轴 `p/v/kp/kd/t_ff`；后续多轴轨迹/组合运动应通过这个入口提交，
-而不是逐轴单独改目标。当前位置模式仍封禁，所以组目标的 `kp` 必须为 0。
+而不是逐轴单独改目标。驱动器的 MIT 位置环（kp>0）仍保持封禁，所以组目标的
+`kp` 必须为 0。
+
+### 安全位置保持
+
+`pos <rad> [kp_outer] [kd]` 已改为**速度伺服位置保持**，不是 MIT kp>0 位置环：
+
+- 需要当前轴已使能；
+- 固件在 200Hz 控制循环中计算
+  `v_des = kp_outer × wrapped(target - pos)`；
+- `v_des` 受 spin 限幅；
+- MIT 帧固定 `p_des=0, kp=0`，只使用速度目标和 `kd`；
+- 0.002rad 位置死区；
+- `stop` / `disable` / `estop` / 任何静态 MIT 目标会清除位置保持；
+- `pos` 的 `kp_outer` 范围 0.1~20，`kd` 范围 0.001~5。
+
+这样位置目标是安全的，但驱动器 MIT 位置环仍不开放；`sine` 和 `mit(kp>0)` 继续拒绝。
 
 多轴组目标可以保存为 NVS 预设：
 

@@ -26,7 +26,7 @@ static const char *HELP_TEXT =
     "  preset save|load|show|clear <id>  多轴 MIT 组目标 NVS 预设(0..7)\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
     "  stop                 速度目标归零 + kd=0.5 阻尼保持（不发失能帧）\n"
-    "  pos <rad>            MIT 位置控制（暂时封禁，等待驱动器坐标确认）\n"
+    "  pos <rad> [kp_outer] [kd]  安全速度伺服位置保持（不使用MIT kp>0；需先enable）\n"
     "  zero                 [危险] 当前位置存零 (FF..FE)\n"
     "  clearerr             发送清错帧 (FF..FB)\n"
     "  setid <esc> <mst>    写 ESC_ID/MST_ID，并保存到电机和固件NVS，要求当前失能且在线\n"
@@ -785,32 +785,44 @@ static int cmd_pos(int argc, char **argv)
     if (motion_reject_if_busy()) {
         return 1;
     }
-    if (argc != 2) { printf("用法: pos <rad>（当前已暂时封禁）\n"); return 1; }
-    return reject_position_mode("pos");
-
+    if (argc < 2 || argc > 4) {
+        printf("用法: pos <rad> [kp_outer] [kd]（安全速度伺服位置保持，需先 enable）\n");
+        return 1;
+    }
     float p;
     if (!parse_float_strict(argv[1], &p)) {
-        printf("参数非法: 必须是有限数字(不接受空输入/NaN/Inf/多余字符)\n");
+        printf("参数非法: 目标位置必须是有限数字\n");
+        return 1;
+    }
+    float kp_outer = 2.0f;
+    float kd = 1.0f;
+    if (argc >= 3 && !parse_float_strict(argv[2], &kp_outer)) {
+        printf("参数非法: kp_outer 必须是有限数字\n");
+        return 1;
+    }
+    if (argc >= 4 && !parse_float_strict(argv[3], &kd)) {
+        printf("参数非法: kd 必须是有限数字\n");
         return 1;
     }
 
     dm_motor_t m;
     dm_link_get_status(&m);
     float limit = (m.p_max > 0.0f) ? m.p_max : 0.0f;
-    float clamped = p;
-    if (limit > 0.0f) {
-        if (clamped > limit) clamped = limit;
-        if (clamped < -limit) clamped = -limit;
+    if (limit <= 0.0f) {
+        printf("拒绝: PMAX 尚未确认\n");
+        return 1;
     }
+    if (p > limit) p = limit;
+    if (p < -limit) p = -limit;
 
-    printf("[风险提示] 位置控制没有独立限速，机构惯性/负载可能导致过冲，"
-           "请先空载、小幅度测试\n");
-    // kp=5.0 是一个保守的默认位置刚度，具体是否合适取决于电机/负载，必要时自行调整。
-    dm_link_set_target(clamped, 0.0f, 5.0f, 0.5f, 0.0f);
-    printf("目标位置 = %.3f rad (请求 %.3f, PMAX限幅 %.3f) kp=5.0 kd=0.5\n",
-           clamped, p, limit);
-    printf("提醒: 若电机未使能，该目标不会使其转动，请先执行 enable\n");
-    return 0;
+    char msg[192];
+    bool ok = dm_link_set_position_servo(p, kp_outer, kd, msg, sizeof(msg));
+    printf("%s\n", msg);
+    if (ok) {
+        printf("[安全模式] 位置保持使用 MIT p_des=0,kp=0，外环 v_des=kp_outer×位置误差，"
+               "受 spin 限幅；stop/disable/estop 可清除。\n");
+    }
+    return ok ? 0 : 1;
 }
 
 static int cmd_zero(int argc, char **argv)
@@ -1410,7 +1422,7 @@ void console_cmds_register(void)
     register_cmd("disable", "发送失能帧", &cmd_disable);
     register_cmd("spin", "spin <rad/s> 恒速转动", &cmd_spin);
     register_cmd("stop", "速度目标归零+阻尼保持", &cmd_stop);
-    register_cmd("pos", "pos <rad> 位置控制（暂时封禁）", &cmd_pos);
+    register_cmd("pos", "pos <rad> [kp_outer] [kd] 安全速度伺服位置保持", &cmd_pos);
     register_cmd("zero", "[危险] 当前位置存零", &cmd_zero);
     register_cmd("clearerr", "发送清错帧", &cmd_clearerr);
     register_cmd("setid", "setid <esc> <mst> 改写ID并保存", &cmd_setid);
