@@ -1657,6 +1657,68 @@ bool dm_link_reg_save(void)
     return err == ESP_OK;
 }
 
+bool dm_link_test_set_pmax(float new_pmax, char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "PMAX 测试拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    if (!isfinite(new_pmax) || new_pmax < 1.0f || new_pmax > 100.0f) {
+        snprintf(msg, msg_len, "PMAX 测试拒绝: 值必须在 1..100 rad");
+        return false;
+    }
+    axis_lock();
+    if (estop_latched_load() || estop_request_load()) {
+        axis_unlock();
+        snprintf(msg, msg_len, "PMAX 测试拒绝: 急停锁存/请求中");
+        return false;
+    }
+    uint8_t axis = snapshot_active_axis();
+    dm_motor_t m;
+    dm_link_get_status_axis(axis, &m);
+    if (!m.online || m.enabled || m.fb_err == 1 || m.fb_err >= 5) {
+        axis_unlock();
+        snprintf(msg, msg_len, "PMAX 测试拒绝: 轴%u 必须在 线、失能且无使能/故障状态",
+                 (unsigned)axis);
+        return false;
+    }
+    float old_pmax = m.p_max;
+    uint8_t raw[4] = {0};
+    if (!dm_link_reg_read_raw(DM_RID_PMAX, raw)) {
+        axis_unlock();
+        snprintf(msg, msg_len, "PMAX 测试: 读取旧 PMAX 失败");
+        return false;
+    }
+    memcpy(&old_pmax, raw, sizeof(old_pmax));
+    bool ok = dm_link_reg_write_f32(DM_RID_PMAX, new_pmax);
+    float readback = old_pmax;
+    if (ok) {
+        memset(raw, 0, sizeof(raw));
+        if (dm_link_reg_read_raw(DM_RID_PMAX, raw)) {
+            memcpy(&readback, raw, sizeof(readback));
+        } else {
+            ok = false;
+        }
+    }
+    if (!ok || !isfinite(readback) || fabsf(readback - new_pmax) > 0.01f) {
+        // 写失败或回读不符时尽量恢复旧值。
+        (void)dm_link_reg_write_f32(DM_RID_PMAX, old_pmax);
+        axis_unlock();
+        snprintf(msg, msg_len, "PMAX 测试失败: 写入 %.3f 回读 %.3f（已尝试恢复 %.3f）",
+                 (double)new_pmax, (double)readback, (double)old_pmax);
+        return false;
+    }
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    s_axes[axis].motor.p_max = readback;
+    xSemaphoreGive(s_motor_mutex);
+    axis_unlock();
+    snprintf(msg, msg_len,
+             "PMAX 测试: 轴%u %.3f -> %.3f（读回 %.3f）；未保存 Flash，重启会回退",
+             (unsigned)axis, (double)old_pmax, (double)new_pmax, (double)readback);
+    return true;
+}
+
 bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) {
