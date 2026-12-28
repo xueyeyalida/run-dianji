@@ -1881,6 +1881,90 @@ bool dm_link_test_set_pmax(float new_pmax, bool save_flash,
     return true;
 }
 
+bool dm_link_reprobe_ranges(char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "重新探测拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    axis_lock();
+    if (estop_latched_load() || estop_request_load()) {
+        axis_unlock();
+        snprintf(msg, msg_len, "重新探测拒绝: 急停锁存/请求中");
+        return false;
+    }
+    uint8_t axis = snapshot_active_axis();
+    dm_motor_t m;
+    dm_link_get_status_axis(axis, &m);
+    if (!m.online || m.enabled) {
+        axis_unlock();
+        snprintf(msg, msg_len, "重新探测拒绝: 轴%u 必须在线且失能", (unsigned)axis);
+        return false;
+    }
+    uint8_t raw[4];
+    float p_val = 0.0f, v_val = 0.0f, t_val = 0.0f;
+    bool p_ok = false, v_ok = false, t_ok = false;
+    if (dm_link_reg_read_raw_axis(axis, DM_RID_PMAX, raw)) {
+        memcpy(&p_val, raw, sizeof(p_val));
+        p_ok = isfinite(p_val) && p_val >= 1.0f && p_val <= 100.0f;
+    }
+    if (dm_link_reg_read_raw_axis(axis, DM_RID_VMAX, raw)) {
+        memcpy(&v_val, raw, sizeof(v_val));
+        v_ok = isfinite(v_val) && v_val > 0.0f;
+    }
+    if (dm_link_reg_read_raw_axis(axis, DM_RID_TMAX, raw)) {
+        memcpy(&t_val, raw, sizeof(t_val));
+        t_ok = isfinite(t_val) && t_val > 0.0f;
+    }
+    bool mode_ok = false;
+    if (dm_link_reg_write_u32(DM_RID_CTRL_MODE, 1)) {
+        uint8_t mode_raw[4] = {0};
+        if (dm_link_reg_read_raw_axis(axis, DM_RID_CTRL_MODE, mode_raw)) {
+            uint32_t mode = 0xFFFFFFFF;
+            memcpy(&mode, mode_raw, sizeof(mode));
+            mode_ok = (mode == 1);
+        }
+    }
+    if (!p_ok || !v_ok || !t_ok || !mode_ok) {
+        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+        s_axes[axis].motor.ranges_ok = false;
+        xSemaphoreGive(s_motor_mutex);
+        axis_unlock();
+        snprintf(msg, msg_len,
+                 "重新探测失败: P=%s V=%s T=%s MODE=%s；需要检查轴%u连接/供电",
+                 p_ok ? "ok" : "fail", v_ok ? "ok" : "fail",
+                 t_ok ? "ok" : "fail", mode_ok ? "ok" : "fail",
+                 (unsigned)axis);
+        return false;
+    }
+
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    s_axes[axis].motor.p_max = p_val;
+    s_axes[axis].motor.v_max = v_val;
+    s_axes[axis].motor.t_max = t_val;
+    s_axes[axis].motor.online = false;
+    s_axes[axis].motor.last_fb_time_us = 0;
+    s_axes[axis].motor.ranges_ok = false;
+    xSemaphoreGive(s_motor_mutex);
+    s_mitpos_zero_verified[axis] = false;
+    int64_t t0 = esp_timer_get_time();
+    bool fresh = pmax_wait_fresh_feedback(axis, t0, 300);
+    if (!fresh) {
+        axis_unlock();
+        snprintf(msg, msg_len, "重新探测失败: 量程读回有效，但未收到新反馈");
+        return false;
+    }
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    s_axes[axis].motor.ranges_ok = true;
+    xSemaphoreGive(s_motor_mutex);
+    axis_unlock();
+    snprintf(msg, msg_len,
+             "重新探测成功: 轴%u PMAX=%.3f VMAX=%.3f TMAX=%.3f，MODE=1，反馈已更新",
+             (unsigned)axis, (double)p_val, (double)v_val, (double)t_val);
+    return true;
+}
+
 bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, float kd,
                                    uint32_t duration_ms,
                                    char *msg, size_t msg_len)

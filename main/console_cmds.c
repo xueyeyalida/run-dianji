@@ -19,6 +19,7 @@ static const char *HELP_TEXT =
     "  status               打印当前轴最近反馈状态\n"
     "  pm [axis]            只读诊断：读驱动器0x50 p_m并与反馈pos对比\n"
     "  pmax [value] [save]  失能配置：查看/修改PMAX；save写驱动器Flash\n"
+    "  reprobe              电机重新上电后重新探测当前轴量程/模式\n"
     "  mitpos <target> [kp] [kd] [ms]  异步受控单轴MIT位置实验（需先enable）\n"
     "  axis [n]             查看/选择当前轴；axis add/count/cfg/kp/kd 配置多轴（add/count 写 NVS 后需重启生效；kp/kd 可写 axis kp [n] <v>）\n"
     "  enable               发送使能帧（量程/模式未确认时会被拒绝）\n"
@@ -913,6 +914,18 @@ static int cmd_pmax(int argc, char **argv)
     return ok ? 0 : 1;
 }
 
+static int cmd_reprobe(int argc, char **argv)
+{
+    if (argc != 1) {
+        printf("用法: reprobe（重新读取当前轴量程/模式，失能状态）\n");
+        return 1;
+    }
+    char msg[192];
+    bool ok = dm_link_reprobe_ranges(msg, sizeof(msg));
+    printf("%s\n", msg);
+    return ok ? 0 : 1;
+}
+
 static int cmd_mitpos(int argc, char **argv)
 {
     if (motion_reject_if_busy()) {
@@ -1551,6 +1564,7 @@ void console_cmds_register(void)
     register_cmd("status", "打印当前轴状态", &cmd_status);
     register_cmd("pm", "pm [axis] 读取驱动器0x50 p_m并与反馈pos对比", &cmd_pm);
     register_cmd("pmax", "pmax [value] [save] 失能修改PMAX，save写Flash", &cmd_pmax);
+    register_cmd("reprobe", "reprobe 重新读取当前轴量程/模式", &cmd_reprobe);
     register_cmd("mitpos", "mitpos <target_pm> [kp] [kd] [ms] 异步受控单轴MIT位置实验", &cmd_mitpos);
     register_cmd("axis", "axis [n]|count|add|cfg|kp [n]|kd [n] 多轴配置/选择", &cmd_axis);
     register_cmd("enable", "发送使能帧", &cmd_enable);

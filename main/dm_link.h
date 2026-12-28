@@ -84,6 +84,9 @@ bool dm_link_reg_save(void); // 仅在失能状态下调用才有意义，见手
 // save_flash=true 时在成功后调用驱动器“存储参数”(0xAA) 持久化。
 bool dm_link_test_set_pmax(float new_pmax, bool save_flash,
                            char *msg, size_t msg_len);
+// 电机晚于主控上电/重新上电后，重新读取当前轴的 PMAX/VMAX/TMAX/CTRL_MODE，
+// 更新缓存并等待新量程下的反馈；仅当前轴失能、在线时可用。
+bool dm_link_reprobe_ranges(char *msg, size_t msg_len);
 
 // 修改 ESC_ID/MST_ID 并保存。要求电机当前“失能且在线”，否则直接拒绝。
 // 新 ID 与其它已配置轴的 ESC_ID/MST_ID 冲突时直接拒绝，不写入任何寄存器。
