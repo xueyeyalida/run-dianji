@@ -240,6 +240,21 @@ static void rx_task(void *arg)
             continue;
         }
 
+        // 保存参数应答可能在 MST_ID 或 ESC_ID 上返回，且格式是 0xAA 0x01，
+        // 在按轴分派前先识别，避免非 MST_ID 的应答被当成“其它设备”丢弃。
+        if (s_reg_waiting && s_reg_wait_rid == 0xFF &&
+            msg.data[2] == 0xAA && msg.data[3] == 0x01) {
+            taskENTER_CRITICAL(&s_reg_mux);
+            if (s_reg_waiting) {
+                s_reg_save_ok = true;
+                s_reg_got_seq = s_reg_wait_seq;
+                s_reg_waiting = false;
+            }
+            taskEXIT_CRITICAL(&s_reg_mux);
+            xSemaphoreGive(s_reg_sem);
+            continue;
+        }
+
         // 按 CAN 帧 ID 找对应轴；没有匹配的帧（其它设备）直接忽略。
         int axis = -1;
         uint32_t esc_id_snapshot = 0;
@@ -283,9 +298,12 @@ static void rx_task(void *arg)
             }
         } else if (s_reg_grace_active && (uint8_t)axis == s_reg_grace_axis) {
             if (now_us <= s_reg_grace_until_us &&
-                msg.data[2] == 0x33 &&
-                msg.data[3] == s_reg_grace_rid &&
-                resp_target == s_reg_grace_target) {
+                ((msg.data[2] == 0x33 &&
+                  msg.data[3] == s_reg_grace_rid &&
+                  resp_target == s_reg_grace_target) ||
+                 (s_reg_grace_rid == 0xFF &&
+                  msg.data[2] == 0xAA &&
+                  msg.data[3] == 0x01))) {
                 is_late = true;
             }
             if (now_us > s_reg_grace_until_us || is_late) {
@@ -734,8 +752,8 @@ esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
         dm_motor_t m;
         dm_link_get_status_axis(axis, &m);
         if (m.ranges_ok) continue;
-        for (int attempt = 0; attempt < 3; attempt++) {
-            vTaskDelay(pdMS_TO_TICKS(250));
+        for (int attempt = 0; attempt < 4; attempt++) {
+            vTaskDelay(pdMS_TO_TICKS(500));
             xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
             s_active_axis = axis;
             xSemaphoreGive(s_motor_mutex);
@@ -745,7 +763,7 @@ esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
                 ESP_LOGI(TAG, "轴%u 延迟重探测成功: %s", (unsigned)axis, retry_msg);
                 break;
             }
-            ESP_LOGW(TAG, "轴%u 延迟重探测失败(%d/3): %s",
+            ESP_LOGW(TAG, "轴%u 延迟重探测失败(%d/4): %s",
                      (unsigned)axis, attempt + 1, retry_msg);
         }
     }
@@ -1748,16 +1766,21 @@ bool dm_link_reg_save(void)
     // 等待窗口内识别它并置 s_reg_save_ok。返回 false 表示没有收到保存应答。
     uint32_t seq = reg_open(axis, esc_id, 0xFF);
     dm_reg_build_save(esc_id, frame);
-    // 手册：仅失能状态下有效，写内部 Flash 最长 30ms
+    // 手册：仅失能状态下有效，写内部 Flash 最长 30ms。
+    // 实测部分 DM3520 固件保存成功但不返回 AA01；这里等待应答用于日志，
+    // 最终以“保存帧已发送”为准，持久化需要断电重启验证。
     esp_err_t err = twai_bus_send(DM_REG_ADDR, frame, 8, 50);
     bool got = (err == ESP_OK) && reg_wait(seq, 100);
     bool save_ack = false;
     taskENTER_CRITICAL(&s_reg_mux);
     save_ack = s_reg_save_ok;
     taskEXIT_CRITICAL(&s_reg_mux);
+    if (err == ESP_OK && !save_ack) {
+        ESP_LOGW(TAG, "保存参数未收到 AA01 应答；已发送保存帧，需断电验证");
+    }
     reg_close(seq, axis, esc_id, 0xFF, err == ESP_OK, got);
     xSemaphoreGive(s_reg_mutex);
-    return err == ESP_OK && got && save_ack;
+    return err == ESP_OK;
 }
 
 static bool pmax_read_axis(uint8_t axis, float *out)
@@ -1845,7 +1868,7 @@ bool dm_link_test_set_pmax(float new_pmax, bool save_flash,
         axis_unlock();
         snprintf(msg, msg_len, "PMAX 配置: 已经是 %.3f，%s",
                  (double)old_pmax,
-                 save_flash ? (saved ? "保存Flash成功" : "保存Flash失败")
+                 save_flash ? (saved ? "保存参数已发送（断电验证）" : "保存Flash失败")
                             : "未保存Flash");
         return save_flash ? saved : true;
     }
@@ -1912,7 +1935,7 @@ bool dm_link_test_set_pmax(float new_pmax, bool save_flash,
     snprintf(msg, msg_len,
              "PMAX 配置: 轴%u %.3f -> %.3f（读回 %.3f，新量程反馈已收到）；%s",
              (unsigned)axis, (double)old_pmax, (double)new_pmax, (double)readback,
-             save_flash ? "已保存Flash，重启保持" : "仅RAM，未保存Flash");
+             save_flash ? "保存参数已发送（断电验证）" : "仅RAM，未保存Flash");
     return true;
 }
 
