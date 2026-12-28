@@ -5,6 +5,47 @@
 **多轴数据结构与调度框架已加入，默认 1 个轴；可用 NVS 配置扩展到最多 8 轴，多电机实体联调未做。**
 多总线、L12 等仍未包含。
 
+## 机械臂之前版本：参考 C++ 开源的补充（2026-12-28）
+
+本分支从机械臂之前版本 `a236ef5` 分出，只补通用的电机安全配置，不引入
+`arm.c / arm_io.c / 四轴机械臂层`。
+
+参考：
+
+- i2rt：驱动器的 CAN 失联 `TIMEOUT`（默认 400ms，0 表示保护关闭）。
+- motorbridge：寄存器写入后回读、保存。
+- i2rt / USB2CAN：电机型号/量程/模式的一致性检查思路。
+- dm-arm-control：后续机械臂版本再处理单步/斜坡和关节层；本分支不做臂运动学。
+
+新增：
+
+```text
+timeout [ms] [save]     查看/修改当前轴驱动器失联保护 TIMEOUT
+motorcheck [axis]       读取 Gr/PMAX/VMAX/TMAX/CTRL_MODE/TIMEOUT
+```
+
+安全限制：
+
+```text
+pos / mitpos 前要求当前轴 TIMEOUT 在 100..5000ms
+TIMEOUT=0（失联保护关闭）时拒绝这两个位置路径
+timeout 写入后回读确认，save 后仍需断电验证
+```
+
+没有照搬：1000Hz、Linux/C++/USB2CAN、5DOF串联臂、MuJoCo重力补偿、夹爪力控。
+
+本分支保持：
+
+```text
+ESP32-C5
+200Hz
+单路CAN
+多轴MIT速度/安全位置
+```
+
+注意：`mitpos` 是受控单轴实验入口；`cmd_pos` 是速度伺服位置保持，
+不是通用关节位置控制器。
+
 ## 谁写的 + 整合记录
 
 - **Claude**：ESP-IDF 工程结构、达妙协议编解码（`dm_motor.*`）、单电机链路与状态机（`dm_link.*`）、串口命令（`console_cmds.*`）。
