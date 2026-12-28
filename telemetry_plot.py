@@ -179,6 +179,7 @@ FIELDS = ["t_us", "pos", "vel", "torque", "t_mos", "t_rotor",
           "fb_err", "online", "enabled", "p_des", "v_des", "kp", "kd", "t_ff"]
 MULTI_FIELDS = ["axis"] + FIELDS
 MAX_AXES = 8
+MULTI_AXIS_COUNT = 4  # 四轴视图: M0/M1主臂双输入, M2腕部, M3夹爪
 AXIS_LABELS = [f"轴{i}" for i in range(MAX_AXES)]
 PLOT_SERIES = ["t", "pos", "vel", "torque", "t_mos", "t_rotor", "fb_err",
                "online", "enabled", "p_des", "v_des", "kp", "kd", "t_ff"]
@@ -543,6 +544,19 @@ class LivePlot:
         (self.l_kp,) = self.ax.plot([], [], label="kp", linewidth=1.6)
         (self.l_kd,) = self.ax.plot([], [], label="kd", linewidth=1.6)
 
+        # 四轴总览：每个电机一条实际受力(torque) + 一条重力补偿指令(t_ff)。
+        # 目前固件没有重力模型时 t_ff 会是0；这里实时显示指令和反馈力矩，
+        # 不能把 t_ff 当成已经计算出的“所需重力”。
+        self.multi_axis_lines = {}
+        colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]
+        for axis in range(MULTI_AXIS_COUNT):
+            color = colors[axis % len(colors)]
+            (lt,) = self.ax.plot([], [], label=f"轴{axis}受力 torque",
+                                 color=color, linewidth=1.4)
+            (lf,) = self.ax.plot([], [], "--", label=f"轴{axis}重力补偿 t_ff",
+                                 color=color, linewidth=1.1, alpha=0.85)
+            self.multi_axis_lines[axis] = (lt, lf)
+
         self.ax.set_xlabel("time (s)")
         self.ax.grid(True, alpha=0.35)
         self.ax.tick_params(labelsize=9)
@@ -585,6 +599,13 @@ class LivePlot:
                 "lines": [(self.l_kp, "kp"), (self.l_kd, "kd")],
                 "data": ["kp", "kd"],
                 "ylabel": "kp / kd",
+            },
+            "四轴重力/受力": {
+                "lines": [line for axis in range(MULTI_AXIS_COUNT)
+                          for line in self.multi_axis_lines[axis]],
+                "data": [],
+                "ylabel": "力矩 (N·m)  /  重力补偿 t_ff (N·m)",
+                "multi": True,
             },
             "表盘": {
                 "lines": [],
@@ -807,14 +828,27 @@ class LivePlot:
             for line, _label in cfg["lines"]:
                 line.set_visible(line in chosen)
         self.ax.set_ylabel(ch["ylabel"])
+        legend_size = 7 if ch.get("multi") else 9
         self.ax.legend([line for line, _label in ch["lines"]],
                        [label for _line, label in ch["lines"]],
-                       loc="upper right", fontsize=9)
+                       loc="upper right", fontsize=legend_size, ncol=2 if ch.get("multi") else 1)
         self._update_current_text()
         self._update_ylim()
 
     def _update_current_text(self):
         if self.selected == "表盘":
+            return
+        if self.selected == "四轴重力/受力":
+            parts = []
+            for axis in range(MULTI_AXIS_COUNT):
+                data = self.axis_data[axis]
+                if not data["t"]:
+                    continue
+                parts.append(
+                    f"轴{axis}: 受力 {data['torque'][-1]:+.3f} N·m | "
+                    f"重力补偿 t_ff {data['t_ff'][-1]:+.3f} N·m"
+                )
+            self.txt_cur.set_text("\n".join(parts) if parts else "等待四轴数据...")
             return
         if not self.t:
             self.txt_cur.set_text("等待数据...")
@@ -848,12 +882,21 @@ class LivePlot:
             )
 
     def _update_ylim(self):
-        if not self.t:
-            return
-        cfg = self.channels[self.selected]
-        vals = []
-        for key in cfg["data"]:
-            vals.extend(list(self.axis_data[self.selected_axis][key]))
+        if self.selected == "四轴重力/受力":
+            vals = []
+            for axis in range(MULTI_AXIS_COUNT):
+                data = self.axis_data[axis]
+                if not data["t"]:
+                    continue
+                vals.extend(list(data["torque"]))
+                vals.extend(list(data["t_ff"]))
+        else:
+            if not self.t:
+                return
+            cfg = self.channels[self.selected]
+            vals = []
+            for key in cfg["data"]:
+                vals.extend(list(self.axis_data[self.selected_axis][key]))
         if not vals:
             return
         lo = min(vals)
@@ -904,6 +947,13 @@ class LivePlot:
         self.l_kp.set_data(t, list(self.kp))
         self.l_kd.set_data(t, list(self.kd))
 
+        # 四轴总览始终更新，不依赖当前选择的单轴通道。
+        for axis in range(MULTI_AXIS_COUNT):
+            data = self.axis_data[axis]
+            ta = list(data["t"])
+            self.multi_axis_lines[axis][0].set_data(ta, list(data["torque"]))
+            self.multi_axis_lines[axis][1].set_data(ta, list(data["t_ff"]))
+
         pos = self.pos[-1]
         vel = self.vel[-1]
         torque = self.torque[-1]
@@ -926,8 +976,20 @@ class LivePlot:
                 f"err{int(data['fb_err'][-1])}"
             )
         axis_summary = "多轴: " + (" | ".join(axis_parts) if axis_parts else "等待数据")
+        force_parts = []
+        for axis in range(MULTI_AXIS_COUNT):
+            data = self.axis_data[axis]
+            if not data["t"]:
+                continue
+            force_parts.append(
+                f"轴{axis} 受力{data['torque'][-1]:+.2f}N·m "
+                f"补偿{data['t_ff'][-1]:+.2f}N·m"
+            )
+        force_summary = "四轴受力/重力补偿: " + (
+            " | ".join(force_parts) if force_parts else "等待数据")
         self.status_text.set_text(
-            f"{axis_summary}\n\n"
+            f"{axis_summary}\n"
+            f"{force_summary}\n\n"
             f"当前轴{self.selected_axis} 在线 {'YES' if online else 'NO'} | "
             f"使能 {'YES' if enabled else 'NO'} | "
             f"fb_err {err:.0f} | 温度 {tmos:.0f}/{trotor:.0f}°C | "
