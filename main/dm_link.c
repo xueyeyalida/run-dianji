@@ -131,6 +131,8 @@ static volatile uint8_t s_reg_wait_axis = 0;
 static volatile uint32_t s_reg_wait_seq = 0;
 static volatile uint32_t s_reg_got_seq = 0;
 static uint8_t s_reg_resp[4];
+// 保存参数(0xAA)的应答格式是 MST_ID + 0xAA 0x01，不是普通寄存器 0x33。
+static volatile bool s_reg_save_ok = false;
 
 // 迟到应答宽限期：事务结束后这段时间内，来自同一轴、且完整匹配
 // (0x33 + 目标ID + RID) 的帧仍按寄存器流量丢弃，避免读超时后才到的
@@ -261,7 +263,15 @@ static void rx_task(void *arg)
         const int64_t now_us = esp_timer_get_time();
         taskENTER_CRITICAL(&s_reg_mux);
         if (s_reg_waiting && (uint8_t)axis == s_reg_wait_axis) {
-            if (msg.data[2] == 0x33 &&
+            if (s_reg_wait_rid == 0xFF &&
+                msg.data[2] == 0xAA &&
+                msg.data[3] == 0x01 &&
+                resp_target == s_reg_wait_target) {
+                s_reg_save_ok = true;
+                s_reg_got_seq = s_reg_wait_seq;
+                s_reg_waiting = false;
+                is_reg_resp = true;
+            } else if (msg.data[2] == 0x33 &&
                 msg.data[3] == s_reg_wait_rid &&
                 resp_target == s_reg_wait_target) {
                 memcpy(s_reg_resp, &msg.data[4], 4);
@@ -717,6 +727,27 @@ esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
                  (unsigned)axis, (unsigned)axes[axis].esc_id,
                  (unsigned)axes[axis].mst_id, ranges_ok ? "yes" : "no");
         axis_unlock();
+    }
+
+    // 电机可能比主控晚上电；对未读回量程的轴延迟后重试，避免必须重启主控。
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (m.ranges_ok) continue;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+            xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+            s_active_axis = axis;
+            xSemaphoreGive(s_motor_mutex);
+            char retry_msg[160] = {0};
+            bool ok = dm_link_reprobe_ranges(retry_msg, sizeof(retry_msg));
+            if (ok) {
+                ESP_LOGI(TAG, "轴%u 延迟重探测成功: %s", (unsigned)axis, retry_msg);
+                break;
+            }
+            ESP_LOGW(TAG, "轴%u 延迟重探测失败(%d/3): %s",
+                     (unsigned)axis, attempt + 1, retry_msg);
+        }
     }
 
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
@@ -1533,6 +1564,7 @@ static uint32_t reg_open(uint8_t axis, uint32_t target, uint8_t rid)
     s_reg_wait_rid = rid;
     s_reg_wait_seq = seq;
     s_reg_waiting = true;
+    s_reg_save_ok = false;
     s_reg_grace_active = false;
     taskEXIT_CRITICAL(&s_reg_mux);
     return seq;
@@ -1712,17 +1744,20 @@ bool dm_link_reg_save(void)
     esc_id = s_axes[axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
-    // 保存命令的回包操作码未经实机确认（可能是 0x33 回显，也可能没有回包），
-    // 这里用一个不会与读/写 rid 混淆的哨兵值占住等待窗口，仅用于把窗口内
-    // 收到的帧吞掉；迟到的 0x33 回显也按同样的 rid 哨兵在宽限期内丢弃。
+    // 保存命令的手册应答为 MST_ID 上的 0xAA 0x01；rx_task 在 rid=0xFF
+    // 等待窗口内识别它并置 s_reg_save_ok。返回 false 表示没有收到保存应答。
     uint32_t seq = reg_open(axis, esc_id, 0xFF);
     dm_reg_build_save(esc_id, frame);
     // 手册：仅失能状态下有效，写内部 Flash 最长 30ms
     esp_err_t err = twai_bus_send(DM_REG_ADDR, frame, 8, 50);
-    bool got = (err == ESP_OK) && reg_wait(seq, 50);
+    bool got = (err == ESP_OK) && reg_wait(seq, 100);
+    bool save_ack = false;
+    taskENTER_CRITICAL(&s_reg_mux);
+    save_ack = s_reg_save_ok;
+    taskEXIT_CRITICAL(&s_reg_mux);
     reg_close(seq, axis, esc_id, 0xFF, err == ESP_OK, got);
     xSemaphoreGive(s_reg_mutex);
-    return err == ESP_OK;
+    return err == ESP_OK && got && save_ack;
 }
 
 static bool pmax_read_axis(uint8_t axis, float *out)
