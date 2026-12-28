@@ -24,6 +24,8 @@ timeout [ms] [save]     查看/修改当前轴驱动器失联保护 TIMEOUT
 motorcheck [axis]       读取 Gr/PMAX/VMAX/TMAX/CTRL_MODE/TIMEOUT
 gmitpos <p0> ... <pN-1> [kp] [kd] [tff]
                         多轴MIT位置保持；所有轴需零位自检并使能
+preset save|load|posload|show|clear <id>
+                        posload以MIT位置保持方式加载组预设
 ```
 
 安全限制：

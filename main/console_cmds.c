@@ -30,7 +30,7 @@ static const char *HELP_TEXT =
     "  mitall <v> [kd] [tff] 多轴总控 MIT 速度目标（kp=0，需先 all enable）\n"
     "  mitgroup <v0> ... <vN-1> [kd] [tff] 逐轴 MIT 速度目标（kp=0，需先 all enable）\n"
     "  gmitpos <p0> ... <pN-1> [kp] [kd] [tff] 多轴MIT位置保持（kp>0，需零位自检/all enable）\n"
-    "  preset save|load|show|clear <id>  多轴 MIT 组目标 NVS 预设(0..7)\n"
+    "  preset save|load|posload|show|clear <id> 多轴MIT速度/位置预设(0..7)\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
     "  stop                 速度目标归零 + kd=0.5 阻尼保持（不发失能帧）\n"
     "  pos <rad> [kp_outer] [kd]  安全速度伺服位置保持（不使用MIT kp>0；需先enable）\n"
@@ -667,7 +667,7 @@ static int cmd_mitgroup(int argc, char **argv)
 static int cmd_preset(int argc, char **argv)
 {
     if (argc != 3) {
-        printf("用法: preset save|load|show|clear <id 0..%u>\n",
+        printf("用法: preset save|load|posload|show|clear <id 0..%u>\n",
                (unsigned)(GROUP_PRESET_MAX - 1));
         return 1;
     }
@@ -723,6 +723,33 @@ static int cmd_preset(int argc, char **argv)
         printf("%s\n", msg);
         return ok ? 0 : 1;
     }
+    if (strcmp(argv[1], "posload") == 0) {
+        if (motion_reject_if_busy()) return 1;
+        group_preset_t p;
+        if (!config_store_load_group_preset(id, &p, msg, sizeof(msg))) {
+            printf("%s\n", msg);
+            return 1;
+        }
+        dm_link_group_target_t target;
+        memset(&target, 0, sizeof(target));
+        target.mask = p.mask;
+        memcpy(target.p, p.p, sizeof(target.p));
+        memcpy(target.kp, p.kp, sizeof(target.kp));
+        memcpy(target.kd, p.kd, sizeof(target.kd));
+        memcpy(target.t_ff, p.t_ff, sizeof(target.t_ff));
+        // 位置预设只保存位置/增益/前馈，速度目标固定为0。
+        for (uint8_t axis = 0; axis < DM_LINK_MAX_AXES; axis++) {
+            target.v[axis] = 0.0f;
+        }
+        uint32_t session = 0;
+        bool ok = dm_link_set_group_position(&target, &session, msg, sizeof(msg));
+        printf("%s\n", msg);
+        if (ok) {
+            printf("preset posload: session=%u；all stop/disable/estop 可清除\n",
+                   (unsigned)session);
+        }
+        return ok ? 0 : 1;
+    }
     if (strcmp(argv[1], "show") == 0) {
         group_preset_t p;
         if (!config_store_load_group_preset(id, &p, msg, sizeof(msg))) {
@@ -743,7 +770,7 @@ static int cmd_preset(int argc, char **argv)
         printf("%s\n", msg);
         return ok ? 0 : 1;
     }
-    printf("用法: preset save|load|show|clear <id>\n");
+    printf("用法: preset save|load|posload|show|clear <id>\n");
     return 1;
 }
 
@@ -1807,7 +1834,7 @@ void console_cmds_register(void)
     register_cmd("mitall", "mitall <v> [kd] [tff] 多轴 MIT 速度目标(需 all enable)", &cmd_mitall);
     register_cmd("mitgroup", "mitgroup <v0> ... <vN-1> [kd] [tff] 逐轴 MIT 速度目标", &cmd_mitgroup);
     register_cmd("gmitpos", "gmitpos <p0> ... <pN-1> [kp] [kd] [tff] 多轴MIT位置保持", &cmd_gmitpos);
-    register_cmd("preset", "preset save|load|show|clear <id> 多轴 MIT 组目标预设", &cmd_preset);
+    register_cmd("preset", "preset save|load|posload|show|clear <id> 多轴MIT速度/位置预设", &cmd_preset);
     register_cmd("turnsall", "turnsall <n> [speed] [speed...] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);
     register_cmd("play", "play [kp] [kd] 回放示教轨迹", &cmd_play);
