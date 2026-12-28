@@ -344,6 +344,10 @@ arm home [ms]                回home轨迹
 arm 参数/home 从 NVS 加载；运动准入每次上电都默认关闭
 arm 命令默认拒绝，直到 arm calibrate 打开运动准入
 每个轴先完成 mitpos target=current 的写侧零位自检
+arm calibrate 还要求每轴驱动器 TIMEOUT 为 100..5000ms；
+先 axis <n>; timeout 400 save 设置（0 表示失联保护关闭）
+arm status 显示 M0/M1=主臂闭链双输入，M2=腕部，M3=夹爪
+当前4轴目标是电机空间目标，双电机闭链IK尚未实现
 arm hold 只允许目标离当前p_m <=0.10rad；远距离用 arm move
 arm move 轨迹结束后检查到位（误差<=0.02rad、|vel|<=0.05持续200ms）
 t_ff=0 没有重力补偿，默认软限位/参数未标定

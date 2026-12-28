@@ -20,6 +20,7 @@ static const char *HELP_TEXT =
     "  status               打印当前轴最近反馈状态\n"
     "  pm [axis]            只读诊断：读驱动器0x50 p_m并与反馈pos对比\n"
     "  pmax [value] [save]  失能配置：查看/修改PMAX；save写驱动器Flash\n"
+    "  timeout [ms] [save]  查看/修改驱动器失联保护TIMEOUT；0=关闭\n"
     "  reprobe              电机重新上电后重新探测当前轴量程/模式\n"
     "  arm init4            当前2轴时补第3/4轴占位ID配置（需重启）\n"
     "  arm calibrate         四轴失能/零位自检后打开运动准入（默认关闭）\n"
@@ -900,6 +901,74 @@ static int cmd_pm(int argc, char **argv)
     return 0;
 }
 
+static int cmd_timeout(int argc, char **argv)
+{
+    if (argc < 1 || argc > 3) {
+        printf("用法: timeout [ms] [save]（0=关闭失联保护；仅失能下写；save才保存Flash）\n");
+        return 1;
+    }
+    dm_motor_t m;
+    dm_link_get_status_axis(dm_link_get_active_axis(), &m);
+    if (argc == 1) {
+        uint8_t raw[4] = {0};
+        if (!dm_link_reg_read_raw_axis(dm_link_get_active_axis(), DM_RID_TIMEOUT, raw)) {
+            printf("读取TIMEOUT失败\n");
+            return 1;
+        }
+        uint32_t v = 0;
+        memcpy(&v, raw, sizeof(v));
+        printf("轴%u TIMEOUT=%u ms%s\n", (unsigned)dm_link_get_active_axis(),
+               (unsigned)v, v == 0 ? "（失联保护关闭）" : "");
+        return 0;
+    }
+    char *end = NULL;
+    long v = strtol(argv[1], &end, 10);
+    if (end == argv[1] || *end != '\0' || v < 0 || v > 10000) {
+        printf("参数非法: TIMEOUT 必须是 0..10000 的整数 ms\n");
+        return 1;
+    }
+    bool save = false;
+    if (argc == 3) {
+        if (strcmp(argv[2], "save") != 0) {
+            printf("第二个参数只能是 save\n");
+            return 1;
+        }
+        save = true;
+    }
+    if (m.enabled) {
+        printf("拒绝: 先 disable 当前轴再写TIMEOUT\n");
+        return 1;
+    }
+    if (!dm_link_reg_write_u32(DM_RID_TIMEOUT, (uint32_t)v)) {
+        printf("写TIMEOUT失败\n");
+        return 1;
+    }
+    uint8_t raw[4] = {0};
+    if (!dm_link_reg_read_raw_axis(dm_link_get_active_axis(), DM_RID_TIMEOUT, raw)) {
+        printf("TIMEOUT写后回读失败\n");
+        return 1;
+    }
+    uint32_t readback = 0;
+    memcpy(&readback, raw, sizeof(readback));
+    if (readback != (uint32_t)v) {
+        printf("TIMEOUT回读不一致: 写入%u 读回%u\n", (unsigned)v, (unsigned)readback);
+        return 1;
+    }
+    if (save) {
+        if (!dm_link_reg_save()) {
+            printf("TIMEOUT已写RAM，但保存命令发送失败\n");
+            return 1;
+        }
+        printf("轴%u TIMEOUT=%u ms 已写入并发送保存；需断电重启验证\n",
+               (unsigned)dm_link_get_active_axis(), (unsigned)v);
+    } else {
+        printf("轴%u TIMEOUT=%u ms 仅写RAM%s\n",
+               (unsigned)dm_link_get_active_axis(), (unsigned)v,
+               v == 0 ? "（失联保护关闭，危险）" : "");
+    }
+    return 0;
+}
+
 static int cmd_pmax(int argc, char **argv)
 {
     if (argc > 3) {
@@ -952,6 +1021,8 @@ static void arm_print_status(void)
            dm_link_group_state_name(dm_link_get_group_state()),
            arm_motion_enabled() ? "ON" : "OFF",
            arm_get_home(home_check) ? "yes" : "no");
+    printf("  电机映射: M0/M1=主臂闭链双输入，M2=腕部，M3=夹爪\n");
+    printf("  注意: 当前4轴是电机空间目标；双电机闭链IK尚未实现\n");
     for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
         arm_joint_cfg_t c;
         arm_get_joint_cfg(i, &c);
@@ -1870,6 +1941,7 @@ void console_cmds_register(void)
     register_cmd("status", "打印当前轴状态", &cmd_status);
     register_cmd("pm", "pm [axis] 读取驱动器0x50 p_m并与反馈pos对比", &cmd_pm);
     register_cmd("pmax", "pmax [value] [save] 失能修改PMAX，save写Flash", &cmd_pmax);
+    register_cmd("timeout", "timeout [ms] [save] 查看/修改驱动器失联保护TIMEOUT", &cmd_timeout);
     register_cmd("reprobe", "reprobe 重新读取当前轴量程/模式", &cmd_reprobe);
     register_cmd("arm", "arm status|hold|move|sethome|home 四轴机械臂MIT位置", &cmd_arm);
     register_cmd("mitpos", "mitpos <target_pm> [kp] [kd] [ms] 异步受控单轴MIT位置实验", &cmd_mitpos);

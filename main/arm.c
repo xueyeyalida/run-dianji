@@ -335,6 +335,19 @@ bool arm_calibrate(char *msg, size_t msg_len)
             snprintf(msg, msg_len, "轴%u未通过写侧零位自检", (unsigned)axis);
             return false;
         }
+        uint8_t timeout_raw[4];
+        if (!dm_link_reg_read_raw_axis(axis, DM_RID_TIMEOUT, timeout_raw)) {
+            snprintf(msg, msg_len, "轴%u读取TIMEOUT失败", (unsigned)axis);
+            return false;
+        }
+        uint32_t timeout_ms = 0;
+        memcpy(&timeout_ms, timeout_raw, sizeof(timeout_ms));
+        if (timeout_ms < 100u || timeout_ms > 5000u) {
+            snprintf(msg, msg_len,
+                     "轴%u驱动器TIMEOUT=%u ms不安全；先 timeout 400 save 再 arm calibrate",
+                     (unsigned)axis, (unsigned)timeout_ms);
+            return false;
+        }
         uint8_t raw[4];
         if (!dm_link_reg_read_raw_axis(axis, DM_RID_PM, raw)) {
             snprintf(msg, msg_len, "轴%u读取 p_m 失败", (unsigned)axis);
