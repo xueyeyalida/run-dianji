@@ -62,6 +62,12 @@ void dm_motor_build_clear_err(uint8_t out[8]);
 // 0x7FF 寄存器访问帧（新协议）
 #define DM_REG_ADDR 0x7FF
 
+// CAN 失联保护允许的范围内统一使用这组常量。
+// 0 表示关闭保护；位置/使能路径拒绝 0。
+#define DM_TIMEOUT_OFF_MS    0u
+#define DM_TIMEOUT_MIN_MS  100u
+#define DM_TIMEOUT_MAX_MS 5000u
+
 enum {
     DM_RID_MST_ID    = 0x07,
     DM_RID_ESC_ID    = 0x08,

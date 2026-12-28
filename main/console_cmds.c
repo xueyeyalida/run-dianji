@@ -793,24 +793,6 @@ static int reject_position_mode(const char *cmd)
     return 1;
 }
 
-static bool axis_timeout_ok(uint8_t axis, char *msg, size_t msg_len)
-{
-    uint8_t raw[4] = {0};
-    if (!dm_link_reg_read_raw_axis(axis, DM_RID_TIMEOUT, raw)) {
-        snprintf(msg, msg_len, "轴%u读取TIMEOUT失败；先确认电机在线", (unsigned)axis);
-        return false;
-    }
-    uint32_t v = 0;
-    memcpy(&v, raw, sizeof(v));
-    if (v < 100u || v > 5000u) {
-        snprintf(msg, msg_len,
-                 "轴%u TIMEOUT=%u ms不安全；先 timeout 400 save（100~5000ms）",
-                 (unsigned)axis, (unsigned)v);
-        return false;
-    }
-    return true;
-}
-
 static int cmd_pos(int argc, char **argv)
 {
     if (motion_reject_if_busy()) {
@@ -836,11 +818,6 @@ static int cmd_pos(int argc, char **argv)
         return 1;
     }
 
-    char tmsg[128] = {0};
-    if (!axis_timeout_ok(dm_link_get_active_axis(), tmsg, sizeof(tmsg))) {
-        printf("拒绝: %s\n", tmsg);
-        return 1;
-    }
     dm_motor_t m;
     dm_link_get_status(&m);
     float limit = (m.p_max > 0.0f) ? m.p_max : 0.0f;
@@ -909,6 +886,7 @@ static int cmd_pm(int argc, char **argv)
 
 static int cmd_pmax(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) return 1;
     if (argc > 3) {
         printf("用法: pmax | pmax <new_pmax_rad> [save]（失能配置；save才写Flash）\n");
         return 1;
@@ -941,6 +919,7 @@ static int cmd_pmax(int argc, char **argv)
 
 static int cmd_timeout(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) return 1;
     if (argc < 1 || argc > 3) {
         printf("用法: timeout [ms] [save]（0=关闭失联保护；仅失能下写；save才保存Flash）\n");
         return 1;
@@ -960,8 +939,11 @@ static int cmd_timeout(int argc, char **argv)
     }
     char *end = NULL;
     long v = strtol(argv[1], &end, 10);
-    if (end == argv[1] || *end != '\0' || v < 0 || v > 10000) {
-        printf("参数非法: TIMEOUT 必须是 0..10000 的整数 ms\n");
+    if (end == argv[1] || *end != '\0' || v < 0 ||
+        (v != DM_TIMEOUT_OFF_MS &&
+         ((uint32_t)v < DM_TIMEOUT_MIN_MS || (uint32_t)v > DM_TIMEOUT_MAX_MS))) {
+        printf("参数非法: TIMEOUT 只允许 0（关闭保护）或 %u..%u ms\n",
+               (unsigned)DM_TIMEOUT_MIN_MS, (unsigned)DM_TIMEOUT_MAX_MS);
         return 1;
     }
     bool save = false;
@@ -1009,6 +991,7 @@ static int cmd_timeout(int argc, char **argv)
 
 static int cmd_motorcheck(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) return 1;
     uint8_t axis = dm_link_get_active_axis();
     if (argc == 2) {
         char *end = NULL;
@@ -1071,6 +1054,7 @@ static int cmd_motorcheck(int argc, char **argv)
 
 static int cmd_reprobe(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) return 1;
     if (argc != 1) {
         printf("用法: reprobe（重新读取当前轴量程/模式，失能状态）\n");
         return 1;
@@ -1109,11 +1093,6 @@ static int cmd_mitpos(int argc, char **argv)
     }
     if (dur < 200.0f || dur > 5000.0f) {
         printf("拒绝: duration_ms 必须在 200~5000\n");
-        return 1;
-    }
-    char tmsg[128] = {0};
-    if (!axis_timeout_ok(dm_link_get_active_axis(), tmsg, sizeof(tmsg))) {
-        printf("拒绝: %s\n", tmsg);
         return 1;
     }
     s_job.f1 = target;

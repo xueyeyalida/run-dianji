@@ -836,10 +836,31 @@ void dm_link_start(uint32_t ctrl_rate_hz)
     ESP_LOGI(TAG, "控制任务已启动，频率 = %u Hz", (unsigned)ctrl_rate_hz);
 }
 
+static bool dm_link_timeout_ok(uint8_t axis)
+{
+    uint8_t raw[4] = {0};
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_TIMEOUT, raw)) {
+        ESP_LOGE(TAG, "轴%u 使能拒绝: 读取TIMEOUT失败", (unsigned)axis);
+        return false;
+    }
+    uint32_t timeout_ms = 0;
+    memcpy(&timeout_ms, raw, sizeof(timeout_ms));
+    if (timeout_ms < DM_TIMEOUT_MIN_MS || timeout_ms > DM_TIMEOUT_MAX_MS) {
+        ESP_LOGE(TAG,
+                 "轴%u 使能拒绝: 驱动器TIMEOUT=%u ms不安全；先 timeout 400 save",
+                 (unsigned)axis, (unsigned)timeout_ms);
+        return false;
+    }
+    return true;
+}
+
 static void dm_link_enable_axis(uint8_t axis)
 {
     if (!link_ready() || axis >= s_axis_count) {
         ESP_LOGE(TAG, "dm_link 尚未初始化，拒绝使能");
+        return;
+    }
+    if (!dm_link_timeout_ok(axis)) {
         return;
     }
     // 整个使能确认过程固定作用于本次操作的轴，避免中途换轴。
@@ -1299,6 +1320,13 @@ bool dm_link_enable_all(char *msg, size_t msg_len)
             snprintf(msg, msg_len,
                      "组使能拒绝: 轴%u 已使能；请先 all disable 再统一使能",
                      (unsigned)axis);
+            return false;
+        }
+        if (!dm_link_timeout_ok(axis)) {
+            snprintf(msg, msg_len,
+                     "组使能拒绝: 轴%u TIMEOUT不在 %u..%u ms；先 timeout 400 save",
+                     (unsigned)axis, (unsigned)DM_TIMEOUT_MIN_MS,
+                     (unsigned)DM_TIMEOUT_MAX_MS);
             return false;
         }
     }

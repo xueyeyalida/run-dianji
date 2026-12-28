@@ -27,9 +27,11 @@ motorcheck [axis]       读取 Gr/PMAX/VMAX/TMAX/CTRL_MODE/TIMEOUT
 安全限制：
 
 ```text
-pos / mitpos 前要求当前轴 TIMEOUT 在 100..5000ms
-TIMEOUT=0（失联保护关闭）时拒绝这两个位置路径
-timeout 写入后回读确认，save 后仍需断电验证
+所有使能路径（enable/all enable/自动测试）统一要求 TIMEOUT 在 100..5000ms
+TIMEOUT=0（失联保护关闭）时所有使能入口拒绝
+timeout 只允许 0 或 100..5000ms，写入后回读确认，save 后仍需断电验证
+timeout/motorcheck/pmax/reprobe 在异步运动任务运行时拒绝
+
 ```
 
 没有照搬：1000Hz、Linux/C++/USB2CAN、5DOF串联臂、MuJoCo重力补偿、夹爪力控。
@@ -474,7 +476,7 @@ play [kp] [kd]
 - 上电默认失能，必须 `enable` 后才可能转；`enable` 需要反馈 `fb_err=1` 确认；`spin` 限幅 0.5 rad/s。
 - **首次测试请空载、固定好电机/联轴器**，尤其 J4340P/J6248P 额定扭矩大；不要直接装在未完成的机构上试。
 - 本版本已有多轴数据结构/周期发送/反馈分发框架，但只配置和验证 1 轴；每轴 ID 可通过 NVS 保存，单轴示教/回放已实现（RAM + Flash 第一版），多电机实体联调、多轴示教、轨迹命名/多轨迹、CAN2、无线和物理急停均未实现。
-- 还没配置电机驱动器内部的 `TIMEOUT` 寄存器；目前断线保护依赖主控 200Hz 控制帧和 500ms 反馈看门狗。
+- 驱动器内部 `TIMEOUT` 默认不自动改写；当前使能入口要求 100..5000ms，TIMEOUT=0 时拒绝使能。需要先 `timeout 400 save` 并断电验证；主控 200Hz 控制帧和 500ms 反馈看门狗仍然保留。
 - 板子状态：原理图/BOM 上 U9 写的是 ESP32-C5-WROOM-1，不是 -1U；Flash/PSRAM 大小未知，按 4MB 保守配置。后续接 1U 模组/外置天线需核对射频路径。
 - 单电机已做过实机验证（2 圈转动、异步 `turns` 中止和 `estop` 锁存测试）；多轴实体联调仍未进行。第一次上电请先看 `status` 是否在线、反馈 ERR 是否正常，再 `enable` + 小速度 `spin`。
 
