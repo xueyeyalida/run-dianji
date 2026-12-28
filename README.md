@@ -32,6 +32,17 @@ TIMEOUT=0（失联保护关闭）时所有使能入口拒绝
 timeout 只允许 0 或 100..5000ms，写入后回读确认，save 后仍需断电验证
 timeout/motorcheck/pmax/reprobe 在异步运动任务运行时拒绝
 
+三项硬件检查改进（本分支已加入）：
+
+```text
+7 disable/estop：发送失能帧后由控制周期按20ms补发，直到反馈fb_err==0；
+  失能未确认时拒绝 enable；estop clear仍要求全部轴在线且fb_err==0
+8 save：dm_link_reg_save_result() 区分 FAILED / SENT_UNVERIFIED / ACKED；
+  timeout save会明确打印是否收到AA01；未收到仍需断电重启验证
+9 setid：ESC/MST写入或保存失败时尝试回滚旧ID，并重建缓存；
+  回滚失败时明确要求断电/单轴修复；NVS仍只在电机端成功后更新
+```
+
 ```
 
 没有照搬：1000Hz、Linux/C++/USB2CAN、5DOF串联臂、MuJoCo重力补偿、夹爪力控。

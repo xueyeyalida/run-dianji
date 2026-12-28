@@ -980,8 +980,19 @@ static int cmd_timeout(int argc, char **argv)
             printf("TIMEOUT已写RAM，但保存命令发送失败\n");
             return 1;
         }
-        printf("轴%u TIMEOUT=%u ms 已写入并发送保存；需断电重启验证\n",
-               (unsigned)axis, (unsigned)v);
+        dm_save_result_t sr = dm_link_reg_save_result();
+        if (sr == DM_SAVE_ACKED) {
+            printf("轴%u TIMEOUT=%u ms 已写入并收到AA01保存确认\n",
+                   (unsigned)axis, (unsigned)v);
+        } else if (sr == DM_SAVE_SENT_UNVERIFIED) {
+            printf("轴%u TIMEOUT=%u ms 已写入并发送保存帧，但未收到AA01；"
+                   "必须断电重启后再次timeout验证\n",
+                   (unsigned)axis, (unsigned)v);
+        } else {
+            printf("轴%u TIMEOUT=%u ms 保存失败；请重新timeout并save\n",
+                   (unsigned)axis, (unsigned)v);
+            return 1;
+        }
     } else {
         printf("轴%u TIMEOUT=%u ms 仅写RAM%s\n", (unsigned)axis, (unsigned)v,
                v == 0 ? "（失联保护关闭，危险）" : "");
