@@ -73,6 +73,18 @@ static bool s_pos_servo[DM_LINK_MAX_AXES];
 static float s_pos_target[DM_LINK_MAX_AXES];
 static float s_pos_kp[DM_LINK_MAX_AXES];
 static float s_pos_kd[DM_LINK_MAX_AXES];
+
+// 受控 MIT 位置实验在 ctrl_task 中的安全状态。active 置位期间，控制周期
+// 负责超速/反馈/位移/截止时间的撤销；motion worker 负责 p_m 读取和结果。
+static volatile bool s_mitpos_active[DM_LINK_MAX_AXES];
+static volatile bool s_mitpos_abort[DM_LINK_MAX_AXES];
+static volatile float s_mitpos_start_pos[DM_LINK_MAX_AXES];
+static volatile int64_t s_mitpos_deadline_us[DM_LINK_MAX_AXES];
+static char s_mitpos_reason[DM_LINK_MAX_AXES][96];
+// 写侧验证门：首次或 PMAX 变化后，只允许 target≈current、低 kp、短时；
+// 只有该零位移自检成功后才允许 ±0.2rad 的步进实验。它不是对 p_des 语义的
+// 最终证明，但能阻止未经验证直接发大步进/高 kp。
+static volatile bool s_mitpos_zero_verified[DM_LINK_MAX_AXES];
 // 连续超速计数：实际反馈速度超过 spin 限幅的 1.5 倍时，连续 5 个控制
 // 周期（约 25ms）触发本轴安全停止，防止速度环/力矩指令导致失控。
 #define ACTUAL_SPEED_LIMIT_FACTOR 1.5f
@@ -373,6 +385,8 @@ static void ctrl_task(void *arg)
             bool timed_out = false;
             bool was_enabled = false;
             bool enabled;
+            bool online_fb;
+            uint8_t fb_err_fb;
             uint32_t esc_id;
             float vel;
             float pos_fb = 0.0f;
@@ -387,6 +401,8 @@ static void ctrl_task(void *arg)
                 timed_out = true;
             }
             enabled = s_axes[axis].motor.enabled;
+            online_fb = s_axes[axis].motor.online;
+            fb_err_fb = s_axes[axis].motor.fb_err;
             esc_id = s_axes[axis].motor.esc_id;
             vel = s_axes[axis].motor.vel;
             pos_fb = s_axes[axis].motor.pos;
@@ -422,6 +438,39 @@ static void ctrl_task(void *arg)
                 }
             } else {
                 s_overspeed_streak[axis] = 0;
+            }
+
+            // 受控 MIT 位置实验的最终安全撤销放在 200Hz 控制周期：
+            // 截止时间、反馈新鲜度、失能/故障、超速、相对初始位置位移。
+            if (s_mitpos_active[axis]) {
+                const char *why = NULL;
+                int64_t now_ms = esp_timer_get_time();
+                if (now_ms >= s_mitpos_deadline_us[axis]) {
+                    why = "实验超时";
+                } else if (estop_latched_load() || estop_request_load()) {
+                    why = "急停锁存/请求";
+                } else if (!online_fb || !enabled || fb_err_fb != 1) {
+                    why = "离线/失能/故障";
+                } else if (last_fb == 0 || (now_ms - last_fb) > 150000) {
+                    why = "反馈不新鲜";
+                } else if (fabsf(vel) > s_spin_limit) {
+                    why = "实际速度超限";
+                } else if (fabsf(pos_fb - s_mitpos_start_pos[axis]) > 0.25f) {
+                    why = "相对初始位置位移超限";
+                }
+                if (why != NULL) {
+                    s_mitpos_abort[axis] = true;
+                    s_mitpos_active[axis] = false;
+                    snprintf(s_mitpos_reason[axis], sizeof(s_mitpos_reason[axis]),
+                             "%s", why);
+                    memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
+                    s_pos_servo[axis] = false;
+                    enabled = false;
+                    need_disable[axis] = true;
+                    ESP_LOGE(TAG,
+                             "轴%u: MIT位置实验安全撤销(%s)，清除目标并发送失能帧",
+                             (unsigned)axis, why);
+                }
             }
 
             float p, v, kp, kd, tff;
@@ -869,6 +918,12 @@ static bool dm_link_disable_axis(uint8_t axis)
     esc_id = s_axes[axis].motor.esc_id;
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     s_pos_servo[axis] = false;
+    if (s_mitpos_active[axis]) {
+        s_mitpos_abort[axis] = true;
+        s_mitpos_active[axis] = false;
+        snprintf(s_mitpos_reason[axis], sizeof(s_mitpos_reason[axis]),
+                 "外部失能");
+    }
     xSemaphoreGive(s_motor_mutex);
     xSemaphoreGive(s_target_mutex);
 
@@ -1024,6 +1079,12 @@ void dm_link_clear_error(void)
 static void set_target_axis_locked(uint8_t axis, float p, float v,
                                    float kp, float kd, float tff)
 {
+    if (s_mitpos_active[axis]) {
+        s_mitpos_abort[axis] = true;
+        s_mitpos_active[axis] = false;
+        snprintf(s_mitpos_reason[axis], sizeof(s_mitpos_reason[axis]),
+                 "被其他控制目标接管");
+    }
     s_pos_servo[axis] = false;
     s_axes[axis].target.p_des = p;
     s_axes[axis].target.v_des = v;
@@ -1695,7 +1756,8 @@ static bool pmax_wait_fresh_feedback(uint8_t axis, int64_t since_us, uint32_t ti
     return false;
 }
 
-bool dm_link_test_set_pmax(float new_pmax, char *msg, size_t msg_len)
+bool dm_link_test_set_pmax(float new_pmax, bool save_flash,
+                           char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) return false;
     if (!link_ready()) {
@@ -1743,9 +1805,14 @@ bool dm_link_test_set_pmax(float new_pmax, char *msg, size_t msg_len)
         return false;
     }
     if (fabsf(new_pmax - old_pmax) < 0.001f) {
+        bool saved = true;
+        if (save_flash) saved = dm_link_reg_save();
         axis_unlock();
-        snprintf(msg, msg_len, "PMAX 测试: 已经是 %.3f，无需修改", (double)old_pmax);
-        return true;
+        snprintf(msg, msg_len, "PMAX 配置: 已经是 %.3f，%s",
+                 (double)old_pmax,
+                 save_flash ? (saved ? "保存Flash成功" : "保存Flash失败")
+                            : "未保存Flash");
+        return save_flash ? saved : true;
     }
 
     bool ok = dm_link_reg_write_f32(DM_RID_PMAX, new_pmax);
@@ -1769,6 +1836,7 @@ bool dm_link_test_set_pmax(float new_pmax, char *msg, size_t msg_len)
             s_axes[axis].motor.ranges_ok = true;
             xSemaphoreGive(s_motor_mutex);
         }
+        s_mitpos_zero_verified[axis] = false;
         axis_unlock();
         snprintf(msg, msg_len,
                  "PMAX 测试失败: 写入%.3f 回读%.3f；恢复旧值%s，"
@@ -1793,11 +1861,23 @@ bool dm_link_test_set_pmax(float new_pmax, char *msg, size_t msg_len)
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
     s_axes[axis].motor.ranges_ok = true;
     xSemaphoreGive(s_motor_mutex);
+    s_mitpos_zero_verified[axis] = false;
+    bool saved = false;
+    if (save_flash) {
+        saved = dm_link_reg_save();
+    }
     axis_unlock();
+    if (save_flash && !saved) {
+        snprintf(msg, msg_len,
+                 "PMAX 已改为 %.3f（读回 %.3f，新量程反馈已收到），但保存Flash失败；"
+                 "当前RAM为%.3f，掉电可能回退",
+                 (double)new_pmax, (double)readback, (double)new_pmax);
+        return false;
+    }
     snprintf(msg, msg_len,
-             "PMAX 测试: 轴%u %.3f -> %.3f（读回 %.3f，已收到新量程反馈）；"
-             "未保存 Flash，重启会回退",
-             (unsigned)axis, (double)old_pmax, (double)new_pmax, (double)readback);
+             "PMAX 配置: 轴%u %.3f -> %.3f（读回 %.3f，新量程反馈已收到）；%s",
+             (unsigned)axis, (double)old_pmax, (double)new_pmax, (double)readback,
+             save_flash ? "已保存Flash，重启保持" : "仅RAM，未保存Flash");
     return true;
 }
 
@@ -1866,6 +1946,22 @@ bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, floa
         snprintf(msg, msg_len, "MIT位置实验拒绝: 目标距离当前 p_m 超过 0.2rad");
         return false;
     }
+    bool zero_target = fabsf(target_pm - p_m) <= 0.02f;
+    if (!s_mitpos_zero_verified[axis]) {
+        if (!zero_target) {
+            axis_unlock();
+            snprintf(msg, msg_len,
+                     "MIT位置实验拒绝: 该轴尚未完成写侧零位自检；先做 target=current、"
+                     "kp<=0.5、时长<=1000ms");
+            return false;
+        }
+        if (kp > 0.5f || duration_ms > 1000u) {
+            axis_unlock();
+            snprintf(msg, msg_len,
+                     "MIT位置实验拒绝: 首次零位自检限制 kp<=0.5、时长<=1000ms");
+            return false;
+        }
+    }
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     if (s_group_active_mask != 0) {
@@ -1878,6 +1974,12 @@ bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, floa
     s_pos_servo[axis] = false;
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     set_target_axis_locked(axis, target_pm, 0.0f, kp, kd, 0.0f);
+    s_mitpos_start_pos[axis] = m.pos;
+    s_mitpos_deadline_us[axis] = esp_timer_get_time() +
+                                  (int64_t)duration_ms * 1000 + 250000;
+    s_mitpos_abort[axis] = false;
+    s_mitpos_reason[axis][0] = '\0';
+    s_mitpos_active[axis] = true;
     xSemaphoreGive(s_target_mutex);
     axis_unlock();
 
@@ -1887,11 +1989,17 @@ bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, floa
     TickType_t last_wake = xTaskGetTickCount();
     float max_vel = 0.0f;
     bool aborted = false;
-    char reason[96] = {0};
+    char reason[160] = {0};
     while ((esp_timer_get_time() - start_us) / 1000 < (int64_t)duration_ms) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5));
         dm_link_get_status_axis(axis, &m);
         int64_t now = esp_timer_get_time();
+        if (s_mitpos_abort[axis]) {
+            snprintf(reason, sizeof(reason), "控制周期撤销: %s",
+                     s_mitpos_reason[axis][0] ? s_mitpos_reason[axis] : "unknown");
+            aborted = true;
+            break;
+        }
         if (dm_link_is_estopped()) {
             snprintf(reason, sizeof(reason), "急停锁存");
             aborted = true;
@@ -1940,6 +2048,8 @@ bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, floa
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     s_pos_servo[axis] = false;
+    s_mitpos_active[axis] = false;
+    s_mitpos_abort[axis] = false;
     xSemaphoreGive(s_target_mutex);
     bool disable_sent = dm_link_disable_axis(axis);
     bool disable_confirmed = false;
@@ -1953,6 +2063,7 @@ bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, floa
         vTaskDelay(pdMS_TO_TICKS(5));
     }
     if (aborted) {
+        s_mitpos_zero_verified[axis] = false;
         snprintf(msg, msg_len,
                  "MIT位置实验中止: %s；目标已清零，失能发送%s，失能确认%s；"
                  "p_m=%.3f pos=%.3f max|vel|=%.3f",
@@ -1961,12 +2072,18 @@ bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, floa
                  (double)p_m, (double)m.pos, (double)max_vel);
         return false;
     }
+    if (zero_target && disable_confirmed &&
+        fabsf(m.pos - start_pos) <= 0.02f &&
+        fabsf(p_m - m.pos) <= 0.05f) {
+        s_mitpos_zero_verified[axis] = true;
+    }
     snprintf(msg, msg_len,
              "MIT位置实验完成: 轴%u target=%.3f kp=%.2f kd=%.2f %.0fms；"
-             "p_m=%.3f pos=%.3f max|vel|=%.3f；失能确认=%s",
+             "p_m=%.3f pos=%.3f max|vel|=%.3f；失能确认=%s；零位自检=%s",
              (unsigned)axis, (double)target_pm, (double)kp, (double)kd,
              (double)duration_ms, (double)p_m, (double)m.pos, (double)max_vel,
-             disable_confirmed ? "yes" : "no");
+             disable_confirmed ? "yes" : "no",
+             s_mitpos_zero_verified[axis] ? "通过" : "未通过");
     return true;
 }
 
