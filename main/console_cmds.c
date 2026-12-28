@@ -85,6 +85,7 @@ typedef enum {
     JOB_TURNS,
     JOB_TURNS_ALL,
     JOB_PLAY,
+    JOB_MITPOS,
 } motion_job_kind_t;
 
 typedef struct {
@@ -107,6 +108,7 @@ static const char *motion_job_name(motion_job_kind_t kind)
     case JOB_TURNS: return "turns";
     case JOB_TURNS_ALL: return "turnsall";
     case JOB_PLAY: return "play";
+    case JOB_MITPOS: return "mitpos";
     default: return "none";
     }
 }
@@ -150,6 +152,11 @@ static void motion_task(void *arg)
     case JOB_PLAY:
         ok = trajectory_play(s_job.axis, s_job.f1, s_job.f2,
                              s_job.result, sizeof(s_job.result));
+        break;
+    case JOB_MITPOS:
+        ok = dm_link_run_position_mit_test(s_job.axis, s_job.f1, s_job.f2, s_job.f3,
+                                            s_job.duration_ms,
+                                            s_job.result, sizeof(s_job.result));
         break;
     default:
         snprintf(s_job.result, sizeof(s_job.result), "未知运动任务");
@@ -830,8 +837,7 @@ static int cmd_pos(int argc, char **argv)
 
 static int cmd_pm(int argc, char **argv)
 {
-    uint8_t old_axis = dm_link_get_active_axis();
-    uint8_t axis = old_axis;
+    uint8_t axis = dm_link_get_active_axis();
     if (argc > 2) {
         printf("用法: pm [axis]（读取驱动器 0x50 p_m，只读诊断）\n");
         return 1;
@@ -846,15 +852,10 @@ static int cmd_pm(int argc, char **argv)
         }
         axis = (uint8_t)v;
     }
-    if (axis != old_axis && !dm_link_select_axis(axis)) {
-        printf("切换轴失败\n");
-        return 1;
-    }
     uint8_t raw[4] = {0};
-    bool ok = dm_link_reg_read_raw(DM_RID_PM, raw);
+    bool ok = dm_link_reg_read_raw_axis(axis, DM_RID_PM, raw);
     dm_motor_t m;
     dm_link_get_status_axis(axis, &m);
-    if (axis != old_axis) (void)dm_link_select_axis(old_axis);
     if (!ok) {
         printf("读取 p_m 失败（轴%u）\n", (unsigned)axis);
         return 1;
@@ -934,12 +935,18 @@ static int cmd_mitpos(int argc, char **argv)
         printf("拒绝: duration_ms 必须在 200~5000\n");
         return 1;
     }
-    char msg[192];
-    bool ok = dm_link_run_position_mit_test(target, kp, kd,
-                                            (uint32_t)(dur + 0.5f),
-                                            msg, sizeof(msg));
-    printf("%s\n", msg);
-    return ok ? 0 : 1;
+    s_job.f1 = target;
+    s_job.f2 = kp;
+    s_job.f3 = kd;
+    s_job.duration_ms = (uint32_t)(dur + 0.5f);
+    if (!motion_job_start(JOB_MITPOS)) {
+        return 1;
+    }
+    printf("mitpos: 已启动异步位置实验（轴%u, 目标 %.3f, kp %.2f, kd %.2f, %.0fms）；"
+           "输入 job 查看结果，输入 estop 可立即停止\n",
+           (unsigned)s_job.axis, (double)target, (double)kp, (double)kd,
+           (double)dur);
+    return 0;
 }
 
 static int cmd_zero(int argc, char **argv)

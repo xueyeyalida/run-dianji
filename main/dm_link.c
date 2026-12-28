@@ -1134,12 +1134,17 @@ bool dm_link_set_position_servo(float target_rad, float kp_outer, float kd,
         return false;
     }
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    if (s_group_active_mask != 0) {
+        xSemaphoreGive(s_target_mutex);
+        axis_unlock();
+        snprintf(msg, msg_len,
+                 "位置保持拒绝: 当前有活动组目标；先 all stop / all disable，再接管单轴");
+        return false;
+    }
     s_pos_servo[axis] = true;
     s_pos_target[axis] = target_rad;
     s_pos_kp[axis] = kp_outer;
     s_pos_kd[axis] = kd;
-    s_group_active_mask = 0;
-    s_group_fault_latched = false;
     // 静态 MIT 位置目标清零；位置保持只通过 v_des 外环实现。
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     xSemaphoreGive(s_target_mutex);
@@ -1522,24 +1527,21 @@ static void reg_close(uint32_t seq, uint8_t axis, uint32_t target, uint8_t rid,
     }
 }
 
-bool dm_link_reg_read_raw(uint8_t rid, uint8_t raw_out[4])
+bool dm_link_reg_read_raw_axis(uint8_t axis, uint8_t rid, uint8_t raw_out[4])
 {
     if (!raw_out || !s_reg_mutex || !s_motor_mutex) {
         return false;
     }
     uint8_t frame[8];
-    uint8_t axis;
     uint32_t esc_id;
 
     xSemaphoreTake(s_reg_mutex, portMAX_DELAY);
-
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    if (s_axis_count == 0) {
+    if (axis >= s_axis_count) {
         xSemaphoreGive(s_motor_mutex);
         xSemaphoreGive(s_reg_mutex);
         return false;
     }
-    axis = s_active_axis;
     esc_id = s_axes[axis].motor.esc_id;
     xSemaphoreGive(s_motor_mutex);
 
@@ -1553,6 +1555,11 @@ bool dm_link_reg_read_raw(uint8_t rid, uint8_t raw_out[4])
     }
     xSemaphoreGive(s_reg_mutex);
     return got;
+}
+
+bool dm_link_reg_read_raw(uint8_t rid, uint8_t raw_out[4])
+{
+    return dm_link_reg_read_raw_axis(snapshot_active_axis(), rid, raw_out);
 }
 
 // ---------------------------------------------------------------------
@@ -1657,6 +1664,37 @@ bool dm_link_reg_save(void)
     return err == ESP_OK;
 }
 
+static bool pmax_read_axis(uint8_t axis, float *out)
+{
+    uint8_t raw[4] = {0};
+    if (!out || !dm_link_reg_read_raw_axis(axis, DM_RID_PMAX, raw)) return false;
+    memcpy(out, raw, sizeof(*out));
+    return isfinite(*out) && *out >= 1.0f && *out <= 100.0f;
+}
+
+static void pmax_invalidate_cache(uint8_t axis, float p_max)
+{
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    s_axes[axis].motor.p_max = p_max;
+    s_axes[axis].motor.online = false;
+    s_axes[axis].motor.last_fb_time_us = 0;
+    s_axes[axis].motor.ranges_ok = false;
+    xSemaphoreGive(s_motor_mutex);
+}
+
+static bool pmax_wait_fresh_feedback(uint8_t axis, int64_t since_us, uint32_t timeout_ms)
+{
+    TickType_t start = xTaskGetTickCount();
+    TickType_t wait = pdMS_TO_TICKS(timeout_ms);
+    while ((xTaskGetTickCount() - start) < wait) {
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (m.online && m.last_fb_time_us > since_us && m.fb_err < 5) return true;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return false;
+}
+
 bool dm_link_test_set_pmax(float new_pmax, char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) return false;
@@ -1674,58 +1712,102 @@ bool dm_link_test_set_pmax(float new_pmax, char *msg, size_t msg_len)
         snprintf(msg, msg_len, "PMAX 测试拒绝: 急停锁存/请求中");
         return false;
     }
+    if (s_group_active_mask != 0) {
+        axis_unlock();
+        snprintf(msg, msg_len, "PMAX 测试拒绝: 当前有活动组目标，先停止组");
+        return false;
+    }
     uint8_t axis = snapshot_active_axis();
     dm_motor_t m;
     dm_link_get_status_axis(axis, &m);
-    if (!m.online || m.enabled || m.fb_err == 1 || m.fb_err >= 5) {
+    int64_t now_us = esp_timer_get_time();
+    if (!m.online || !m.ranges_ok || m.enabled || m.fb_err != 0 ||
+        m.last_fb_time_us == 0 || (now_us - m.last_fb_time_us) > 150000) {
         axis_unlock();
-        snprintf(msg, msg_len, "PMAX 测试拒绝: 轴%u 必须在 线、失能且无使能/故障状态",
+        snprintf(msg, msg_len,
+                 "PMAX 测试拒绝: 轴%u 必须在线、量程已确认、失能、fb_err=0且反馈足够新",
                  (unsigned)axis);
         return false;
     }
-    float old_pmax = m.p_max;
-    uint8_t raw[4] = {0};
-    if (!dm_link_reg_read_raw(DM_RID_PMAX, raw)) {
+    float old_pmax = 0.0f;
+    if (!pmax_read_axis(axis, &old_pmax)) {
         axis_unlock();
-        snprintf(msg, msg_len, "PMAX 测试: 读取旧 PMAX 失败");
+        snprintf(msg, msg_len, "PMAX 测试: 读取旧 PMAX 失败或值非法");
         return false;
     }
-    memcpy(&old_pmax, raw, sizeof(old_pmax));
+    if (fabsf(old_pmax - m.p_max) > 0.01f) {
+        axis_unlock();
+        snprintf(msg, msg_len,
+                 "PMAX 测试拒绝: 寄存器PMAX=%.3f 与缓存PMAX=%.3f 不一致",
+                 (double)old_pmax, (double)m.p_max);
+        return false;
+    }
+    if (fabsf(new_pmax - old_pmax) < 0.001f) {
+        axis_unlock();
+        snprintf(msg, msg_len, "PMAX 测试: 已经是 %.3f，无需修改", (double)old_pmax);
+        return true;
+    }
+
     bool ok = dm_link_reg_write_f32(DM_RID_PMAX, new_pmax);
     float readback = old_pmax;
-    if (ok) {
-        memset(raw, 0, sizeof(raw));
-        if (dm_link_reg_read_raw(DM_RID_PMAX, raw)) {
-            memcpy(&readback, raw, sizeof(readback));
-        } else {
-            ok = false;
+    if (ok && !pmax_read_axis(axis, &readback)) ok = false;
+    if (!ok || fabsf(readback - new_pmax) > 0.01f) {
+        // 写或读回失败：尝试恢复旧值；恢复后也必须有效读回并收到新量程反馈。
+        bool restore_written = dm_link_reg_write_f32(DM_RID_PMAX, old_pmax);
+        float restored = old_pmax;
+        bool restored_readback = pmax_read_axis(axis, &restored);
+        xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+        s_axes[axis].motor.p_max = (restored_readback && restored > 0.0f) ? restored : old_pmax;
+        s_axes[axis].motor.online = false;
+        s_axes[axis].motor.last_fb_time_us = 0;
+        s_axes[axis].motor.ranges_ok = false;
+        xSemaphoreGive(s_motor_mutex);
+        int64_t t0 = esp_timer_get_time();
+        bool fresh = pmax_wait_fresh_feedback(axis, t0, 300);
+        if (fresh && restore_written && restored_readback) {
+            xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+            s_axes[axis].motor.ranges_ok = true;
+            xSemaphoreGive(s_motor_mutex);
         }
-    }
-    if (!ok || !isfinite(readback) || fabsf(readback - new_pmax) > 0.01f) {
-        // 写失败或回读不符时尽量恢复旧值。
-        (void)dm_link_reg_write_f32(DM_RID_PMAX, old_pmax);
         axis_unlock();
-        snprintf(msg, msg_len, "PMAX 测试失败: 写入 %.3f 回读 %.3f（已尝试恢复 %.3f）",
-                 (double)new_pmax, (double)readback, (double)old_pmax);
+        snprintf(msg, msg_len,
+                 "PMAX 测试失败: 写入%.3f 回读%.3f；恢复旧值%s，"
+                 "恢复读回%s(%.3f)，新量程反馈%s",
+                 (double)new_pmax, (double)readback,
+                 restore_written ? "已发送" : "发送失败",
+                 restored_readback ? "有效" : "失败", (double)restored,
+                 fresh ? "已收到" : "未收到");
+        return false;
+    }
+
+    pmax_invalidate_cache(axis, readback);
+    int64_t t0 = esp_timer_get_time();
+    bool fresh = pmax_wait_fresh_feedback(axis, t0, 300);
+    if (!fresh) {
+        axis_unlock();
+        snprintf(msg, msg_len,
+                 "PMAX 测试失败: PMAX 已读回%.3f，但未收到新量程下的新鲜反馈；"
+                 "本机量程保持未确认", (double)readback);
         return false;
     }
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-    s_axes[axis].motor.p_max = readback;
+    s_axes[axis].motor.ranges_ok = true;
     xSemaphoreGive(s_motor_mutex);
     axis_unlock();
     snprintf(msg, msg_len,
-             "PMAX 测试: 轴%u %.3f -> %.3f（读回 %.3f）；未保存 Flash，重启会回退",
+             "PMAX 测试: 轴%u %.3f -> %.3f（读回 %.3f，已收到新量程反馈）；"
+             "未保存 Flash，重启会回退",
              (unsigned)axis, (double)old_pmax, (double)new_pmax, (double)readback);
     return true;
 }
 
-bool dm_link_run_position_mit_test(float target_pm, float kp, float kd,
+bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, float kd,
                                    uint32_t duration_ms,
                                    char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) return false;
-    if (!link_ready()) {
-        snprintf(msg, msg_len, "MIT位置实验拒绝: dm_link 尚未初始化");
+    if (!link_ready() || axis >= s_axis_count) {
+        snprintf(msg, msg_len, "MIT位置实验拒绝: dm_link 尚未初始化或轴号非法");
         return false;
     }
     if (!isfinite(target_pm) || !isfinite(kp) || !isfinite(kd) ||
@@ -1741,24 +1823,25 @@ bool dm_link_run_position_mit_test(float target_pm, float kp, float kd,
         snprintf(msg, msg_len, "MIT位置实验拒绝: 急停锁存/请求中");
         return false;
     }
-    uint8_t axis = snapshot_active_axis();
     dm_motor_t m;
     dm_link_get_status_axis(axis, &m);
-    if (!m.online || !m.ranges_ok || !m.enabled || m.fb_err >= 5) {
+    int64_t now_us = esp_timer_get_time();
+    if (!m.online || !m.ranges_ok || !m.enabled || m.fb_err != 1 ||
+        m.last_fb_time_us == 0 || (now_us - m.last_fb_time_us) > 150000) {
         axis_unlock();
         snprintf(msg, msg_len,
-                 "MIT位置实验拒绝: 轴%u 必须在线、量程确认、已使能且无故障",
+                 "MIT位置实验拒绝: 轴%u 必须在线、量程确认、已使能、fb_err=1且反馈新鲜",
                  (unsigned)axis);
         return false;
     }
-    if (fabsf(target_pm) > m.p_max) {
+    if (fabsf(target_pm) > m.p_max - 0.05f) {
         axis_unlock();
-        snprintf(msg, msg_len, "MIT位置实验拒绝: 目标 %.3f 超出 ±PMAX=%.3f",
+        snprintf(msg, msg_len, "MIT位置实验拒绝: 目标 %.3f 太接近 ±PMAX=%.3f 边界",
                  (double)target_pm, (double)m.p_max);
         return false;
     }
     uint8_t raw[4];
-    if (!dm_link_reg_read_raw(DM_RID_PM, raw)) {
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_PM, raw)) {
         axis_unlock();
         snprintf(msg, msg_len, "MIT位置实验拒绝: 读取 p_m 失败");
         return false;
@@ -1785,15 +1868,22 @@ bool dm_link_run_position_mit_test(float target_pm, float kp, float kd,
     }
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    if (s_group_active_mask != 0) {
+        xSemaphoreGive(s_target_mutex);
+        axis_unlock();
+        snprintf(msg, msg_len,
+                 "MIT位置实验拒绝: 当前有活动组目标；先 all stop / all disable，再接管单轴");
+        return false;
+    }
     s_pos_servo[axis] = false;
-    s_group_active_mask = 0;
-    s_group_fault_latched = false;
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     set_target_axis_locked(axis, target_pm, 0.0f, kp, kd, 0.0f);
     xSemaphoreGive(s_target_mutex);
     axis_unlock();
 
     int64_t start_us = esp_timer_get_time();
+    int64_t next_pm_us = start_us + 50000;
+    float start_pos = m.pos;
     TickType_t last_wake = xTaskGetTickCount();
     float max_vel = 0.0f;
     bool aborted = false;
@@ -1801,18 +1891,26 @@ bool dm_link_run_position_mit_test(float target_pm, float kp, float kd,
     while ((esp_timer_get_time() - start_us) / 1000 < (int64_t)duration_ms) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5));
         dm_link_get_status_axis(axis, &m);
+        int64_t now = esp_timer_get_time();
         if (dm_link_is_estopped()) {
             snprintf(reason, sizeof(reason), "急停锁存");
             aborted = true;
             break;
         }
-        if (!m.online || !m.enabled || m.fb_err >= 5) {
-            snprintf(reason, sizeof(reason), "离线/失能/故障");
+        if (!m.online || !m.enabled || m.fb_err != 1 ||
+            m.last_fb_time_us == 0 || (now - m.last_fb_time_us) > 150000) {
+            snprintf(reason, sizeof(reason), "离线/失能/故障/反馈不新鲜");
             aborted = true;
             break;
         }
         if (!dm_link_tx_healthy(axis)) {
             snprintf(reason, sizeof(reason), "控制帧发送失败");
+            aborted = true;
+            break;
+        }
+        if (fabsf(m.pos - start_pos) > 0.25f) {
+            snprintf(reason, sizeof(reason), "相对初始位置位移超限 %.3f",
+                     (double)(m.pos - start_pos));
             aborted = true;
             break;
         }
@@ -1822,17 +1920,20 @@ bool dm_link_run_position_mit_test(float target_pm, float kp, float kd,
             aborted = true;
             break;
         }
-        memset(raw, 0, sizeof(raw));
-        if (!dm_link_reg_read_raw(DM_RID_PM, raw)) {
-            snprintf(reason, sizeof(reason), "p_m 读取失败");
-            aborted = true;
-            break;
-        }
-        memcpy(&p_m, raw, sizeof(p_m));
-        if (!isfinite(p_m) || fabsf(p_m - m.pos) > 0.1f) {
-            snprintf(reason, sizeof(reason), "p_m/pos 坐标不一致");
-            aborted = true;
-            break;
+        if (now >= next_pm_us) {
+            next_pm_us = now + 50000;
+            memset(raw, 0, sizeof(raw));
+            if (!dm_link_reg_read_raw_axis(axis, DM_RID_PM, raw)) {
+                snprintf(reason, sizeof(reason), "p_m 读取失败");
+                aborted = true;
+                break;
+            }
+            memcpy(&p_m, raw, sizeof(p_m));
+            if (!isfinite(p_m) || fabsf(p_m - m.pos) > 0.1f) {
+                snprintf(reason, sizeof(reason), "p_m/pos 坐标不一致");
+                aborted = true;
+                break;
+            }
         }
     }
 
@@ -1840,18 +1941,32 @@ bool dm_link_run_position_mit_test(float target_pm, float kp, float kd,
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     s_pos_servo[axis] = false;
     xSemaphoreGive(s_target_mutex);
-    (void)dm_link_disable_axis(axis);
+    bool disable_sent = dm_link_disable_axis(axis);
+    bool disable_confirmed = false;
+    int64_t off_start = esp_timer_get_time();
+    while ((esp_timer_get_time() - off_start) < 300000) {
+        dm_link_get_status_axis(axis, &m);
+        if (m.online && !m.enabled && m.fb_err == 0) {
+            disable_confirmed = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
     if (aborted) {
         snprintf(msg, msg_len,
-                 "MIT位置实验中止: %s；已清零并失能（p_m=%.3f pos=%.3f max|vel|=%.3f）",
-                 reason, (double)p_m, (double)m.pos, (double)max_vel);
+                 "MIT位置实验中止: %s；目标已清零，失能发送%s，失能确认%s；"
+                 "p_m=%.3f pos=%.3f max|vel|=%.3f",
+                 reason, disable_sent ? "成功" : "失败",
+                 disable_confirmed ? "yes" : "no",
+                 (double)p_m, (double)m.pos, (double)max_vel);
         return false;
     }
     snprintf(msg, msg_len,
              "MIT位置实验完成: 轴%u target=%.3f kp=%.2f kd=%.2f %.0fms；"
-             "p_m=%.3f pos=%.3f max|vel|=%.3f；已清零并失能",
+             "p_m=%.3f pos=%.3f max|vel|=%.3f；失能确认=%s",
              (unsigned)axis, (double)target_pm, (double)kp, (double)kd,
-             (double)duration_ms, (double)p_m, (double)m.pos, (double)max_vel);
+             (double)duration_ms, (double)p_m, (double)m.pos, (double)max_vel,
+             disable_confirmed ? "yes" : "no");
     return true;
 }
 

@@ -75,6 +75,8 @@ void dm_link_get_target_axis(uint8_t axis, dm_target_t *out);
 
 // 0x7FF 寄存器同步读写（阻塞，仅用于初始化/调试，不在 200Hz 热路径里调用）
 bool dm_link_reg_read_raw(uint8_t rid, uint8_t raw_out[4]);
+// 显式按轴读取寄存器；不改变 active axis，供 pm/mitpos 等避免并发选轴。
+bool dm_link_reg_read_raw_axis(uint8_t axis, uint8_t rid, uint8_t raw_out[4]);
 bool dm_link_reg_write_f32(uint8_t rid, float value);
 bool dm_link_reg_write_u32(uint8_t rid, uint32_t value);
 bool dm_link_reg_save(void); // 仅在失能状态下调用才有意义，见手册
@@ -193,7 +195,7 @@ bool dm_link_set_position_servo(float target_rad, float kp_outer, float kd,
 // 受控单轴 MIT 位置实验：必须已使能，PMAX 映射与 p_m/反馈一致，目标靠近
 // 当前 p_m（±0.2rad）。发送真正的 MIT kp>0 目标，持续 duration_ms，期间
 // 监控速度/p_m-pos 差，异常立即撤销并失能。仅用于台架验证，不是通用位置模式。
-bool dm_link_run_position_mit_test(float target_pm, float kp, float kd,
+bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, float kd,
                                    uint32_t duration_ms,
                                    char *msg, size_t msg_len);
 
