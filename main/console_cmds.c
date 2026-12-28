@@ -29,6 +29,7 @@ static const char *HELP_TEXT =
     "  all enable|disable|stop|status  多轴总控：全部使能/失能/速度归零/状态摘要\n"
     "  mitall <v> [kd] [tff] 多轴总控 MIT 速度目标（kp=0，需先 all enable）\n"
     "  mitgroup <v0> ... <vN-1> [kd] [tff] 逐轴 MIT 速度目标（kp=0，需先 all enable）\n"
+    "  gmitpos <p0> ... <pN-1> [kp] [kd] [tff] 多轴MIT位置保持（kp>0，需零位自检/all enable）\n"
     "  preset save|load|show|clear <id>  多轴 MIT 组目标 NVS 预设(0..7)\n"
     "  spin <rad/s>         恒速转动: kp=0 kd=0.5 v_des=<值>（需先 enable）\n"
     "  stop                 速度目标归零 + kd=0.5 阻尼保持（不发失能帧）\n"
@@ -1120,6 +1121,63 @@ static int cmd_mitpos(int argc, char **argv)
     return 0;
 }
 
+static int cmd_gmitpos(int argc, char **argv)
+{
+    if (motion_reject_if_busy()) return 1;
+    uint8_t axes = dm_link_get_axis_count();
+    if (axes < 1 || axes > DM_LINK_MAX_AXES) {
+        printf("拒绝: 轴数量非法\n");
+        return 1;
+    }
+    int nargs = argc - 1;
+    if (nargs < (int)axes || nargs > (int)axes + 3) {
+        printf("用法: gmitpos <p0> ... <p%u> [kp] [kd] [tff]（需先all enable）\n",
+               (unsigned)axes - 1);
+        return 1;
+    }
+    dm_link_group_target_t t;
+    memset(&t, 0, sizeof(t));
+    t.mask = (uint8_t)((1u << axes) - 1u);
+    for (uint8_t i = 0; i < axes; i++) {
+        if (!parse_float_strict(argv[1 + i], &t.p[i])) {
+            printf("参数非法: p%u 必须是有限数字\n", (unsigned)i);
+            return 1;
+        }
+        t.v[i] = 0.0f;
+    }
+    bool override = (nargs == (int)axes + 3);
+    if (nargs > (int)axes && !override) {
+        printf("参数非法: kp/kd/tff 要么全部给出，要么全省略\n");
+        return 1;
+    }
+    float kp = 0.0f, kd = 0.0f, tff = 0.0f;
+    if (override) {
+        if (!parse_float_strict(argv[1 + axes], &kp) ||
+            !parse_float_strict(argv[2 + axes], &kd) ||
+            !parse_float_strict(argv[3 + axes], &tff)) {
+            printf("参数非法: kp/kd/tff 必须是有限数字\n");
+            return 1;
+        }
+    }
+    for (uint8_t i = 0; i < axes; i++) {
+        axis_config_t cfg;
+        config_store_default_axis_config(i, &cfg);
+        (void)config_store_load_axis_config(i, &cfg);
+        t.kp[i] = override ? kp : cfg.kp;
+        t.kd[i] = override ? kd : cfg.kd;
+        t.t_ff[i] = override ? tff : 0.0f;
+    }
+    char msg[192];
+    uint32_t session = 0;
+    bool ok = dm_link_set_group_position(&t, &session, msg, sizeof(msg));
+    printf("%s\n", msg);
+    if (ok) {
+        printf("gmitpos: 多轴MIT位置保持已提交 session=%u；all stop/disable/estop 可清除\n",
+               (unsigned)session);
+    }
+    return ok ? 0 : 1;
+}
+
 static int cmd_zero(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -1748,6 +1806,7 @@ void console_cmds_register(void)
     register_cmd("all", "all enable|disable|stop|status 多轴总控", &cmd_all);
     register_cmd("mitall", "mitall <v> [kd] [tff] 多轴 MIT 速度目标(需 all enable)", &cmd_mitall);
     register_cmd("mitgroup", "mitgroup <v0> ... <vN-1> [kd] [tff] 逐轴 MIT 速度目标", &cmd_mitgroup);
+    register_cmd("gmitpos", "gmitpos <p0> ... <pN-1> [kp] [kd] [tff] 多轴MIT位置保持", &cmd_gmitpos);
     register_cmd("preset", "preset save|load|show|clear <id> 多轴 MIT 组目标预设", &cmd_preset);
     register_cmd("turnsall", "turnsall <n> [speed] [speed...] 至少两轴同时执行异步多圈测试", &cmd_turnsall);
     register_cmd("teach", "teach start|stop|status|clear|save|load|erase 单轴示教与Flash", &cmd_teach);

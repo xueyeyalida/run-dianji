@@ -201,6 +201,19 @@ typedef struct {
 bool dm_link_set_group_target(const dm_link_group_target_t *target,
                               char *msg, size_t msg_len);
 
+// 组 MIT 位置目标：允许 kp>0，但要求每个选中轴都已通过写侧零位自检
+// (dm_link_get_position_verified)、当前 p_m 与反馈同坐标、使能且反馈新鲜。
+// 目标是绝对 p_m 坐标，不自动在结束时失能；用于机械臂连续位置保持。
+bool dm_link_set_group_position(const dm_link_group_target_t *target,
+                                uint32_t *session_out,
+                                char *msg, size_t msg_len);
+// 组位置轨迹的 200Hz 快速更新：不做寄存器读取，要求组位置目标已经建立、
+// mask/session 一致、无组故障、无急停；用于 arm move 的插值目标。
+bool dm_link_update_group_position(const dm_link_group_target_t *target,
+                                   uint32_t session,
+                                   char *msg, size_t msg_len);
+bool dm_link_get_position_verified(uint8_t axis);
+
 // 安全位置保持：不使用 MIT 位置环 kp>0，而是固定 p_des=0、kp=0，
 // 由固件外环计算 v_des = kp_outer × wrapped_position_error，并限制在 spin 内。
 // 仅对已使能的当前轴生效；disable/stop/estop 会清除。
