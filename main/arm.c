@@ -5,6 +5,7 @@
 #include <string.h>
 #include <math.h>
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -23,12 +24,147 @@ static bool s_arm_motion_enabled = false;
 static uint32_t s_arm_esc_id[ARM_JOINT_COUNT];
 static uint32_t s_arm_mst_id[ARM_JOINT_COUNT];
 
+#define ARM_CFG_NAMESPACE "t0008"
+#define ARM_CFG_KEY       "armcfg"
+#define ARM_CFG_MAGIC     0x41524D31u  // "ARM1"
+#define ARM_CFG_VERSION   1u
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t home_valid;
+    uint8_t reserved;
+    arm_joint_cfg_t joint[ARM_JOINT_COUNT];
+} arm_cfg_blob_t;
+
+static bool arm_joint_valid(const arm_joint_cfg_t *c)
+{
+    if (!c) return false;
+    return isfinite(c->soft_min) && isfinite(c->soft_max) &&
+           isfinite(c->home) && isfinite(c->kp) && isfinite(c->kd) &&
+           isfinite(c->t_ff) && isfinite(c->max_vel) && isfinite(c->max_acc) &&
+           c->soft_min < c->soft_max &&
+           c->home >= c->soft_min && c->home <= c->soft_max &&
+           c->kp >= 0.1f && c->kp <= 10.0f &&
+           c->kd >= 0.05f && c->kd <= 5.0f &&
+           fabsf(c->t_ff) <= 10.0f &&
+           c->max_vel > 0.01f && c->max_vel <= 1.0f &&
+           c->max_acc > 0.01f && c->max_acc <= 2.0f;
+}
+
 void arm_load_defaults(void)
 {
     // 默认值只用于占位；真实机构必须重新设置软限位、kp/kd/t_ff 和 home。
-    // 目前 s_joint 已静态初始化，保留此入口便于以后从 NVS 加载。
     s_home_valid = false;
     s_arm_motion_enabled = false;
+}
+
+bool arm_init(void)
+{
+    arm_load_defaults();
+    nvs_handle_t h;
+    if (nvs_open(ARM_CFG_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    arm_cfg_blob_t blob;
+    size_t len = sizeof(blob);
+    esp_err_t err = nvs_get_blob(h, ARM_CFG_KEY, &blob, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len != sizeof(blob) ||
+        blob.magic != ARM_CFG_MAGIC || blob.version != ARM_CFG_VERSION) {
+        return false;
+    }
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        if (!arm_joint_valid(&blob.joint[i])) return false;
+    }
+    memcpy(s_joint, blob.joint, sizeof(s_joint));
+    s_home_valid = blob.home_valid != 0;
+    return true;
+}
+
+bool arm_save_config(char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        if (!arm_joint_valid(&s_joint[i])) {
+            snprintf(msg, msg_len, "关节%u配置非法，未保存NVS", (unsigned)i);
+            return false;
+        }
+    }
+    arm_cfg_blob_t blob;
+    memset(&blob, 0, sizeof(blob));
+    blob.magic = ARM_CFG_MAGIC;
+    blob.version = ARM_CFG_VERSION;
+    blob.home_valid = s_home_valid ? 1 : 0;
+    memcpy(blob.joint, s_joint, sizeof(blob.joint));
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ARM_CFG_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, ARM_CFG_KEY, &blob, sizeof(blob));
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "arm配置保存NVS失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    snprintf(msg, msg_len, "arm配置已保存NVS（占位/标定参数均写入）");
+    return true;
+}
+
+bool arm_set_joint_param(uint8_t joint, const char *field, float value,
+                         char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0 || !field || joint >= ARM_JOINT_COUNT ||
+        !isfinite(value)) {
+        snprintf(msg, msg_len, "arm参数非法");
+        return false;
+    }
+    if (dm_link_get_group_mask() != 0 || dm_link_get_group_state() != DM_GROUP_IDLE) {
+        snprintf(msg, msg_len, "先 all stop/disable 关闭组目标再改关节配置");
+        return false;
+    }
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(i, &m);
+        if (m.enabled) {
+            snprintf(msg, msg_len, "先 all disable 再改关节配置");
+            return false;
+        }
+    }
+    arm_joint_cfg_t old = s_joint[joint];
+    if (strcmp(field, "min") == 0) {
+        s_joint[joint].soft_min = value;
+    } else if (strcmp(field, "max") == 0) {
+        s_joint[joint].soft_max = value;
+    } else if (strcmp(field, "kp") == 0) {
+        s_joint[joint].kp = value;
+    } else if (strcmp(field, "kd") == 0) {
+        s_joint[joint].kd = value;
+    } else if (strcmp(field, "tff") == 0) {
+        s_joint[joint].t_ff = value;
+    } else if (strcmp(field, "vmax") == 0) {
+        s_joint[joint].max_vel = value;
+    } else if (strcmp(field, "amax") == 0) {
+        s_joint[joint].max_acc = value;
+    } else {
+        snprintf(msg, msg_len, "字段必须是 min/max/kp/kd/tff/vmax/amax");
+        return false;
+    }
+    if (!arm_joint_valid(&s_joint[joint]) ||
+        s_joint[joint].home < s_joint[joint].soft_min ||
+        s_joint[joint].home > s_joint[joint].soft_max) {
+        s_joint[joint] = old;
+        snprintf(msg, msg_len, "关节%u参数非法或/home不在软限位内", (unsigned)joint);
+        return false;
+    }
+    if (strcmp(field, "min") == 0 || strcmp(field, "max") == 0) {
+        s_home_valid = false;
+    }
+    s_arm_motion_enabled = false;
+    snprintf(msg, msg_len, "关节%u %s=%.4f 已修改；需重新 arm calibrate 并 arm save",
+             (unsigned)joint, field, (double)value);
+    return true;
 }
 
 void arm_get_joint_cfg(uint8_t joint, arm_joint_cfg_t *out)
@@ -125,8 +261,14 @@ bool arm_calibrate(char *msg, size_t msg_len)
     }
     s_arm_motion_enabled = true;
     s_home_valid = false;
+    char save_msg[128] = {0};
+    if (!arm_save_config(save_msg, sizeof(save_msg))) {
+        s_arm_motion_enabled = false;
+        snprintf(msg, msg_len, "四轴准入失败: home失效状态保存NVS失败: %s", save_msg);
+        return false;
+    }
     snprintf(msg, msg_len,
-             "四轴运动准入已打开；home需重新记录；参数仍是默认占位值，未做真实机构/重力/抱闸验证");
+             "四轴运动准入已打开；home需重新记录并保存；参数仍是默认占位值，未做真实机构/重力/抱闸验证");
     return true;
 }
 
@@ -164,7 +306,12 @@ bool arm_set_home_current(char *msg, size_t msg_len)
     }
     for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) s_joint[i].home = pm[i];
     s_home_valid = true;
-    snprintf(msg, msg_len, "home 已记录为当前p_m（仅本次运行，尚未持久化）");
+    char save_msg[128] = {0};
+    if (!arm_save_config(save_msg, sizeof(save_msg))) {
+        snprintf(msg, msg_len, "home已记录当前p_m，但保存NVS失败: %s", save_msg);
+        return false;
+    }
+    snprintf(msg, msg_len, "home 已记录为当前p_m并保存NVS");
     return true;
 }
 
@@ -291,6 +438,7 @@ bool arm_move(const float target[ARM_JOINT_COUNT], uint32_t duration_ms,
     uint32_t session = 0;
     dm_link_group_target_t t;
     arm_fill_target(&t, start);
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) t.kp[i] = 0.1f;
     if (!dm_link_set_group_position(&t, &session, msg, msg_len)) return false;
 
     int64_t start_us = esp_timer_get_time();
@@ -306,8 +454,11 @@ bool arm_move(const float target[ARM_JOINT_COUNT], uint32_t duration_ms,
         float u = (float)elapsed / (float)duration_us;
         if (u > 1.0f) u = 1.0f;
         float s = u * u * u * (10.0f + u * (-15.0f + 6.0f * u));
+        float gain_s = (float)elapsed / 300000.0f;
+        if (u >= 1.0f || gain_s > 1.0f) gain_s = 1.0f;
         for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
             t.p[i] = start[i] + (target[i] - start[i]) * s;
+            t.kp[i] = 0.1f + (s_joint[i].kp - 0.1f) * gain_s;
         }
         char upd_msg[96] = {0};
         if (!dm_link_update_group_position(&t, session, upd_msg, sizeof(upd_msg))) {

@@ -322,24 +322,28 @@ p_m 每 50ms 读取一次，减少寄存器事务
 命令：
 
 ```text
+arm init4                    当前2轴时补默认第3/4轴占位ID
+arm set <j> <field> <value>  修改 min/max/kp/kd/tff/vmax/amax
+arm save                     arm参数/home写入NVS
 arm status|cfg
-arm calibrate                 四轴失能、各轴零位自检后打开运动准入
-arm hold p0 p1 p2 p3          当前姿态附近持续保持（绝对p_m）
-arm move p0 p1 p2 p3 [ms]     异步 quintic 轨迹，结束时保持
-arm sethome                   记录当前四轴p_m为home（仅RAM）
-arm home [ms]                 回home轨迹
+arm calibrate                四轴失能、各轴零位自检后打开运动准入
+arm hold p0 p1 p2 p3         当前姿态附近持续保持（绝对p_m）
+arm move p0 p1 p2 p3 [ms]    异步 quintic 轨迹，结束时保持
+arm sethome                  记录当前四轴p_m为home并保存NVS
+arm home [ms]                回home轨迹
 ```
 
 要求：
 
 ```text
-必须配置4个轴（axis count/add，重启生效）
+必须配置4个轴（axis count/add 或 arm init4，重启生效）
+arm 参数/home 从 NVS 加载；运动准入每次上电都默认关闭
 arm 命令默认拒绝，直到 arm calibrate 打开运动准入
 每个轴先完成 mitpos target=current 的写侧零位自检
 arm hold 只允许目标离当前p_m <=0.10rad；远距离用 arm move
 arm move 轨迹结束后检查到位（误差<=0.02rad、|vel|<=0.05持续200ms）
 t_ff=0 没有重力补偿，默认软限位/参数未标定
-home 只保存在RAM，不持久化
+arm init4 的轴2/3 ID 只是占位值，必须按实物修改
 ```
 
 **当前两台电机台架只有2轴配置，arm 命令会拒绝。四轴实际电机未接、未标定、未做硬件抱闸/限位/急停验证前，不要上机开运动。**

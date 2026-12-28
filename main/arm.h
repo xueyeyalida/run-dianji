@@ -26,6 +26,12 @@ typedef struct {
 
 // 默认四轴配置；只使用占位数据，不包含真实机械臂参数。
 void arm_load_defaults(void);
+// 启动时从 NVS 加载 armcfg；没有配置时使用默认占位值。运动准入始终从关闭开始。
+bool arm_init(void);
+bool arm_save_config(char *msg, size_t msg_len);
+// 修改关节参数（min/max/kp/kd/tff/vmax/amax），要求四轴失能、无组目标。
+bool arm_set_joint_param(uint8_t joint, const char *field, float value,
+                         char *msg, size_t msg_len);
 // 显式运动准入：四轴失能、在线、零位自检通过、当前p_m在默认软限位内，
 // 记录当前轴ID并打开运动准入。默认关闭；旧ID/坐标变化会拒绝运行。
 bool arm_calibrate(char *msg, size_t msg_len);

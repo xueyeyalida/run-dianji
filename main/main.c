@@ -2,6 +2,7 @@
 #include "esp_log.h"
 #include "esp_console.h"
 #include "dm_link.h"
+#include "arm.h"
 #include "config_store.h"
 #include "console_cmds.h"
 #include "trajectory.h"
@@ -60,6 +61,7 @@ void app_main(void)
 
     // 先初始化 NVS；轴数量和每个轴的 ID 都从这里加载。
     config_store_init();
+    (void)arm_init();
     uint8_t axis_count = config_store_get_axis_count();
     if (axis_count < 1 || axis_count > DM_LINK_MAX_AXES) axis_count = 1;
     for (uint8_t i = 0; i < axis_count; i++) {

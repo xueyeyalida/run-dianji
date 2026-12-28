@@ -21,7 +21,10 @@ static const char *HELP_TEXT =
     "  pm [axis]            只读诊断：读驱动器0x50 p_m并与反馈pos对比\n"
     "  pmax [value] [save]  失能配置：查看/修改PMAX；save写驱动器Flash\n"
     "  reprobe              电机重新上电后重新探测当前轴量程/模式\n"
+    "  arm init4            当前2轴时补第3/4轴占位ID配置（需重启）\n"
     "  arm calibrate         四轴失能/零位自检后打开运动准入（默认关闭）\n"
+    "  arm set <j> <field> <v> 修改占位参数(min/max/kp/kd/tff/vmax/amax)\n"
+    "  arm save              arm配置.home保存到NVS\n"
     "  arm status|cfg       四轴机械臂默认配置/当前状态（需4轴配置）\n"
     "  arm hold p0 p1 p2 p3 四轴MIT位置持续保持（绝对p_m，不自动失能）\n"
     "  arm move p0 p1 p2 p3 [ms] 四轴quintic位置轨迹（异步，结束时保持）\n"
@@ -1000,8 +1003,9 @@ static bool arm_parse_duration(const char *s, uint32_t *out)
 static int cmd_arm(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("用法: arm status|cfg|calibrate | arm hold <p0> <p1> <p2> <p3> | "
-               "arm move <p0> <p1> <p2> <p3> [ms] | arm sethome | arm home [ms]\n");
+        printf("用法: arm status|cfg|calibrate|save | arm set <j> <field> <v> | "
+               "arm hold <p0> <p1> <p2> <p3> | arm move <p0> <p1> <p2> <p3> [ms] | "
+               "arm sethome | arm home [ms]\n");
         return 1;
     }
     if (strcmp(argv[1], "status") == 0 || strcmp(argv[1], "cfg") == 0) {
@@ -1011,6 +1015,69 @@ static int cmd_arm(int argc, char **argv)
         }
         arm_print_status();
         return 0;
+    }
+    if (strcmp(argv[1], "init4") == 0) {
+        if (argc != 2) {
+            printf("用法: arm init4（当前2轴时补默认第3/4轴ID，写NVS后重启；占位ID需按实物修改）\n");
+            return 1;
+        }
+        if (config_store_get_axis_count() != 2 || dm_link_get_axis_count() != 2) {
+            printf("拒绝: arm init4 只允许当前2轴配置；当前 NVS=%u 运行=%u\n",
+                   (unsigned)config_store_get_axis_count(),
+                   (unsigned)dm_link_get_axis_count());
+            return 1;
+        }
+        if (config_store_id_conflicts(2, 0x03, 0x05) ||
+            config_store_id_conflicts(3, 0x04, 0x06)) {
+            printf("拒绝: 默认ID 0x03/0x05 或 0x04/0x06 与现有轴冲突\n");
+            return 1;
+        }
+        axis_config_t a2 = { .esc_id = 0x03, .mst_id = 0x05,
+                             .kp = AXIS_DEFAULT_KP, .kd = AXIS_DEFAULT_KD };
+        axis_config_t a3 = { .esc_id = 0x04, .mst_id = 0x06,
+                             .kp = AXIS_DEFAULT_KP, .kd = AXIS_DEFAULT_KD };
+        char msg[160];
+        if (!config_store_save_axis_config(2, &a2, msg, sizeof(msg)) ||
+            !config_store_save_axis_config(3, &a3, msg, sizeof(msg)) ||
+            !config_store_set_axis_count(4, msg, sizeof(msg))) {
+            printf("%s\n", msg);
+            return 1;
+        }
+        printf("已写入4轴默认配置（轴2=0x03/0x05，轴3=0x04/0x06）；"
+               "默认ID是占位值，需按实物修改；重启后生效\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "save") == 0) {
+        if (argc != 2) {
+            printf("用法: arm save\n");
+            return 1;
+        }
+        char msg[192];
+        bool ok = arm_save_config(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "set") == 0) {
+        if (argc != 5) {
+            printf("用法: arm set <joint0..3> <min|max|kp|kd|tff|vmax|amax> <value>\n");
+            return 1;
+        }
+        char *end = NULL;
+        long joint = strtol(argv[2], &end, 10);
+        if (end == argv[2] || *end != '\0' || joint < 0 || joint >= ARM_JOINT_COUNT) {
+            printf("参数非法: joint 0..%u\n", (unsigned)ARM_JOINT_COUNT - 1);
+            return 1;
+        }
+        float value;
+        if (!parse_float_strict(argv[4], &value)) {
+            printf("参数非法: value 必须是有限数字\n");
+            return 1;
+        }
+        char msg[192];
+        bool ok = arm_set_joint_param((uint8_t)joint, argv[3], value,
+                                      msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
     }
     if (strcmp(argv[1], "calibrate") == 0) {
         if (argc != 2) {
