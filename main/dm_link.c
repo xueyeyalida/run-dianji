@@ -2341,6 +2341,29 @@ static bool dm_link_setid_restore(uint8_t axis, uint32_t old_esc, uint32_t old_m
     return ok;
 }
 
+bool dm_link_setid_restore_ids(uint32_t old_esc_id, uint32_t old_mst_id,
+                               char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "回滚拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    if (old_esc_id == 0 || old_esc_id > 0x7FE || old_mst_id > 0x7FE) {
+        snprintf(msg, msg_len, "回滚拒绝: 旧ID范围非法");
+        return false;
+    }
+    axis_lock();
+    uint8_t axis = snapshot_active_axis();
+    bool ok = dm_link_setid_restore(axis, old_esc_id, old_mst_id);
+    axis_unlock();
+    snprintf(msg, msg_len,
+             ok ? "电机端ID已恢复到旧值0x%02X/0x%02X，需断电确认"
+                : "电机端ID回滚失败，可能仍是不一致状态，请断电/单轴修复",
+             (unsigned)old_esc_id, (unsigned)old_mst_id);
+    return ok;
+}
+
 bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) {
@@ -2372,6 +2395,10 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
 
     if (enabled) {
         snprintf(msg, msg_len, "拒绝: 电机当前处于使能状态，请先执行 disable");
+        goto fail;
+    }
+    if (s_disable_pending[axis]) {
+        snprintf(msg, msg_len, "拒绝: 失能尚未确认(fb_err!=0)，不能改ID");
         goto fail;
     }
     if (!online) {

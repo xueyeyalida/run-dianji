@@ -100,6 +100,9 @@ bool dm_link_reprobe_ranges(char *msg, size_t msg_len);
 // 写完 ESC_ID 后会立即同步内部缓存，再用新 ID 寻址写 MST_ID/保存。
 // msg 用于返回成功/失败的详细原因，便于 CLI 打印；返回 true 表示三步全部确认完成。
 bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t msg_len);
+// 电机端 ID 已改但固件 NVS 保存失败时，尝试把电机端 ID 恢复到旧值。
+bool dm_link_setid_restore_ids(uint32_t old_esc_id, uint32_t old_mst_id,
+                               char *msg, size_t msg_len);
 
 // 速度安全限幅
 void dm_link_set_spin_limit(float max_abs_rad_s);

@@ -40,7 +40,7 @@ timeout/motorcheck/pmax/reprobe 在异步运动任务运行时拒绝
 8 save：dm_link_reg_save_result() 区分 FAILED / SENT_UNVERIFIED / ACKED；
   timeout save会明确打印是否收到AA01；未收到仍需断电重启验证
 9 setid：ESC/MST写入或保存失败时尝试回滚旧ID，并重建缓存；
-  回滚失败时明确要求断电/单轴修复；NVS仍只在电机端成功后更新
+  NVS保存失败时也尝试把电机端ID恢复旧值；回滚失败时明确要求断电/单轴修复
 ```
 
 ```

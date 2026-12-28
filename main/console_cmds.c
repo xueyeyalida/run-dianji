@@ -1163,13 +1163,16 @@ static int cmd_setid(int argc, char **argv)
     printf("准备写入 ESC_ID=0x%02lX MST_ID=0x%02lX 并保存，前提是电机当前已失能且在线。\n",
            (unsigned long)esc, (unsigned long)mst);
 
+    uint8_t axis = dm_link_get_active_axis();
+    dm_motor_t old_motor;
+    dm_link_get_status_axis(axis, &old_motor);
+
     char msg[160];
     bool ok = dm_link_setid((uint32_t)esc, (uint32_t)mst, msg, sizeof(msg));
     printf("%s\n", msg);
     bool saved = false;
     if (ok) {
         char cfg_msg[160];
-        uint8_t axis = dm_link_get_active_axis();
         saved = config_store_save_axis(axis, (uint32_t)esc, (uint32_t)mst,
                                        cfg_msg, sizeof(cfg_msg));
         if (saved) {
@@ -1177,8 +1180,17 @@ static int cmd_setid(int argc, char **argv)
             printf("下次上电会使用新的 ID，不需要重新编译 main.c。\n");
         } else {
             printf("错误: 电机端 ID 已写入，但固件本机配置保存失败: %s\n", cfg_msg);
-            printf("电机与本机配置现在不一致；请先处理 NVS，再继续运动。\n");
-            printf("注意: 下次上电该轴会使用旧的 NVS 配置或默认 ID。\n");
+            char rmsg[160];
+            bool restored = dm_link_setid_restore_ids(old_motor.esc_id,
+                                                      old_motor.mst_id,
+                                                      rmsg, sizeof(rmsg));
+            printf("尝试恢复电机端旧ID: %s\n", rmsg);
+            if (restored) {
+                printf("电机端已恢复到0x%02X/0x%02X；本机NVS仍是旧值，需断电确认\n",
+                       (unsigned)old_motor.esc_id, (unsigned)old_motor.mst_id);
+            } else {
+                printf("回滚失败：电机与本机配置不一致；请断电、单轴接线，用官方上位机修复\n");
+            }
         }
     }
     return (ok && saved) ? 0 : 1;
