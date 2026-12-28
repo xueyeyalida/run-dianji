@@ -25,6 +25,7 @@ static const char *HELP_TEXT =
     "  arm calibrate         四轴失能/零位自检后打开运动准入（默认关闭）\n"
     "  arm set <j> <field> <v> 修改占位参数(min/max/kp/kd/tff/vmax/amax)\n"
     "  arm save              arm配置.home保存到NVS\n"
+    "  arm pose save|show|move <id> [ms] 四轴姿态预设(NVS，最多8个)\n"
     "  arm status|cfg       四轴机械臂默认配置/当前状态（需4轴配置）\n"
     "  arm hold p0 p1 p2 p3 四轴MIT位置持续保持（绝对p_m，不自动失能）\n"
     "  arm move p0 p1 p2 p3 [ms] 四轴quintic位置轨迹（异步，结束时保持）\n"
@@ -1015,6 +1016,65 @@ static int cmd_arm(int argc, char **argv)
         }
         arm_print_status();
         return 0;
+    }
+    if (strcmp(argv[1], "pose") == 0) {
+        if (argc < 4) {
+            printf("用法: arm pose save|show|move <id0..7> [ms]\n");
+            return 1;
+        }
+        char *end = NULL;
+        long id = strtol(argv[3], &end, 10);
+        if (end == argv[3] || *end != '\0' || id < 0 || id >= ARM_POSE_MAX) {
+            printf("参数非法: 姿态id 0..%u\n", (unsigned)ARM_POSE_MAX - 1);
+            return 1;
+        }
+        char msg[192];
+        if (strcmp(argv[2], "save") == 0) {
+            if (argc != 4) {
+                printf("用法: arm pose save <id>\n");
+                return 1;
+            }
+            bool ok = arm_pose_save((uint8_t)id, msg, sizeof(msg));
+            printf("%s\n", msg);
+            return ok ? 0 : 1;
+        }
+        float target[ARM_JOINT_COUNT];
+        if (!arm_pose_get((uint8_t)id, target, msg, sizeof(msg))) {
+            printf("%s\n", msg);
+            return 1;
+        }
+        if (strcmp(argv[2], "show") == 0) {
+            if (argc != 4) {
+                printf("用法: arm pose show <id>\n");
+                return 1;
+            }
+            printf("姿态%ld: %.3f %.3f %.3f %.3f\n", id,
+                   (double)target[0], (double)target[1],
+                   (double)target[2], (double)target[3]);
+            return 0;
+        }
+        if (strcmp(argv[2], "move") == 0) {
+            uint32_t dur = 0;
+            if (argc == 5 && !arm_parse_duration(argv[4], &dur)) {
+                printf("参数非法: duration_ms 必须是 0 或 200~60000 的整数\n");
+                return 1;
+            }
+            if (argc > 5) {
+                printf("用法: arm pose move <id> [ms]\n");
+                return 1;
+            }
+            if (motion_reject_if_busy()) return 1;
+            s_job.f1 = target[0];
+            s_job.f2 = target[1];
+            s_job.f3 = target[2];
+            s_job.f4 = target[3];
+            s_job.duration_ms = dur;
+            if (!motion_job_start(JOB_ARM_MOVE)) return 1;
+            printf("armmove: 已启动姿态%ld轨迹；job 查看结果，estop 可立即停止\n", id);
+            return 0;
+        }
+        printf("未知 arm pose 子命令\n");
+        return 1;
     }
     if (strcmp(argv[1], "init4") == 0) {
         if (argc != 2) {

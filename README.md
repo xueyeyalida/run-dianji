@@ -329,9 +329,13 @@ arm status|cfg
 arm calibrate                四轴失能、各轴零位自检后打开运动准入
 arm hold p0 p1 p2 p3         当前姿态附近持续保持（绝对p_m）
 arm move p0 p1 p2 p3 [ms]    异步 quintic 轨迹，结束时保持
+arm pose save|show|move <id> [ms] 保存/查看/执行四轴姿态预设(NVS)
 arm sethome                  记录当前四轴p_m为home并保存NVS
 arm home [ms]                回home轨迹
 ```
+
+另有 `arm_io.c` 硬件 I/O 占位层：急停、抱闸、限位引脚默认全部为
+`-1`（未配置、功能禁用）。在填入真实 GPIO 并验证电平前，它不提供硬件安全保护。
 
 要求：
 

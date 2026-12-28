@@ -5,6 +5,7 @@ idf_component_register(
         "twai_bus.c"
         "dm_link.c"
         "arm.c"
+        "arm_io.c"
         "trajectory.c"
         "config_store.c"
         "console_cmds.c"
@@ -12,6 +13,7 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES
         esp_driver_twai
+        esp_driver_gpio
         esp_partition
         esp_hw_support
         nvs_flash

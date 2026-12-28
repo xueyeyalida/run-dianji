@@ -1,4 +1,5 @@
 #include "arm.h"
+#include "arm_io.h"
 #include "dm_motor.h"
 
 #include <stdio.h>
@@ -62,6 +63,7 @@ void arm_load_defaults(void)
 bool arm_init(void)
 {
     arm_load_defaults();
+    arm_io_init();
     nvs_handle_t h;
     if (nvs_open(ARM_CFG_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
         return false;
@@ -109,6 +111,90 @@ bool arm_save_config(char *msg, size_t msg_len)
         return false;
     }
     snprintf(msg, msg_len, "arm配置已保存NVS（占位/标定参数均写入）");
+    return true;
+}
+
+#define ARM_POSE_MAGIC   0x41504F53u  // "APOS"
+#define ARM_POSE_VERSION 1u
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t id;
+    uint8_t reserved;
+    float target[ARM_JOINT_COUNT];
+} arm_pose_blob_t;
+
+bool arm_pose_save(uint8_t id, char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0 || id >= ARM_POSE_MAX) return false;
+    if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
+        snprintf(msg, msg_len, "姿态保存需要4轴，当前%u轴", (unsigned)dm_link_get_axis_count());
+        return false;
+    }
+    arm_pose_blob_t blob;
+    memset(&blob, 0, sizeof(blob));
+    blob.magic = ARM_POSE_MAGIC;
+    blob.version = ARM_POSE_VERSION;
+    blob.id = id;
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        uint8_t raw[4];
+        if (!dm_link_reg_read_raw_axis(i, DM_RID_PM, raw)) {
+            snprintf(msg, msg_len, "轴%u读取 p_m 失败", (unsigned)i);
+            return false;
+        }
+        memcpy(&blob.target[i], raw, sizeof(blob.target[i]));
+        if (!isfinite(blob.target[i]) || blob.target[i] < s_joint[i].soft_min ||
+            blob.target[i] > s_joint[i].soft_max) {
+            snprintf(msg, msg_len, "轴%u当前姿态超出默认软限位", (unsigned)i);
+            return false;
+        }
+    }
+    char key[10];
+    snprintf(key, sizeof(key), "pose%u", (unsigned)id);
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ARM_CFG_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, key, &blob, sizeof(blob));
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        snprintf(msg, msg_len, "姿态%u保存NVS失败: %s", (unsigned)id, esp_err_to_name(err));
+        return false;
+    }
+    snprintf(msg, msg_len, "姿态%u已保存到NVS", (unsigned)id);
+    return true;
+}
+
+bool arm_pose_get(uint8_t id, float out[ARM_JOINT_COUNT],
+                  char *msg, size_t msg_len)
+{
+    if (!out || id >= ARM_POSE_MAX) return false;
+    char key[10];
+    snprintf(key, sizeof(key), "pose%u", (unsigned)id);
+    nvs_handle_t h;
+    if (nvs_open(ARM_CFG_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        if (msg && msg_len) snprintf(msg, msg_len, "打开NVS失败");
+        return false;
+    }
+    arm_pose_blob_t blob;
+    size_t len = sizeof(blob);
+    esp_err_t err = nvs_get_blob(h, key, &blob, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len != sizeof(blob) ||
+        blob.magic != ARM_POSE_MAGIC || blob.version != ARM_POSE_VERSION ||
+        blob.id != id) {
+        if (msg && msg_len) snprintf(msg, msg_len, "姿态%u不存在或格式不匹配", (unsigned)id);
+        return false;
+    }
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        if (!isfinite(blob.target[i])) {
+            if (msg && msg_len) snprintf(msg, msg_len, "姿态%u内容非法", (unsigned)id);
+            return false;
+        }
+        out[i] = blob.target[i];
+    }
+    if (msg && msg_len) snprintf(msg, msg_len, "姿态%u已加载", (unsigned)id);
     return true;
 }
 
@@ -195,6 +281,10 @@ bool arm_ready(char *msg, size_t msg_len)
     if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
         snprintf(msg, msg_len, "机械臂需要4轴，当前配置%u轴；先 axis count/add 并重启",
                  (unsigned)dm_link_get_axis_count());
+        return false;
+    }
+    if (arm_io_estop_active()) {
+        snprintf(msg, msg_len, "硬件急停输入有效，拒绝机械臂运动");
         return false;
     }
     if (!s_arm_motion_enabled) {
@@ -367,6 +457,7 @@ bool arm_hold(const float target[ARM_JOINT_COUNT], char *msg, size_t msg_len)
         return false;
     }
     if (!arm_validate_target(target, msg, msg_len)) return false;
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) arm_io_brake_release(i);
     for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
         uint8_t raw[4];
         if (!dm_link_reg_read_raw_axis(i, DM_RID_PM, raw)) {
@@ -397,6 +488,7 @@ bool arm_move(const float target[ARM_JOINT_COUNT], uint32_t duration_ms,
         return false;
     }
     if (!arm_validate_target(target, msg, msg_len)) return false;
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) arm_io_brake_release(i);
 
     float start[ARM_JOINT_COUNT] = {0};
     for (uint8_t axis = 0; axis < ARM_JOINT_COUNT; axis++) {

@@ -36,6 +36,11 @@ bool arm_set_joint_param(uint8_t joint, const char *field, float value,
 // 记录当前轴ID并打开运动准入。默认关闭；旧ID/坐标变化会拒绝运行。
 bool arm_calibrate(char *msg, size_t msg_len);
 bool arm_motion_enabled(void);
+// 姿态预设（NVS，最多8个）；保存当前四轴p_m，供 arm pose show/move 使用。
+#define ARM_POSE_MAX 8
+bool arm_pose_save(uint8_t id, char *msg, size_t msg_len);
+bool arm_pose_get(uint8_t id, float out[ARM_JOINT_COUNT],
+                  char *msg, size_t msg_len);
 void arm_get_joint_cfg(uint8_t joint, arm_joint_cfg_t *out);
 bool arm_get_home(float out[ARM_JOINT_COUNT]);
 bool arm_set_home_current(char *msg, size_t msg_len);
