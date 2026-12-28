@@ -72,6 +72,13 @@ static volatile bool s_group_fault_latched = false;
 static volatile uint32_t s_group_session = 0;
 static volatile bool s_group_position_active = false;
 
+// 失能确认状态：发送失能帧后等待反馈 fb_err==0；控制周期按20ms间隔补发，
+// 避免单帧丢失时本机显示失能而驱动器仍保持使能。
+static volatile bool s_disable_pending[DM_LINK_MAX_AXES];
+static int64_t s_disable_last_send_us[DM_LINK_MAX_AXES];
+
+static void dm_link_disable_retry(uint8_t axis);
+
 // 安全位置保持（速度伺服外环）状态；只在 s_target_mutex 内读写。
 static bool s_pos_servo[DM_LINK_MAX_AXES];
 static float s_pos_target[DM_LINK_MAX_AXES];
@@ -139,6 +146,7 @@ static volatile uint32_t s_reg_got_seq = 0;
 static uint8_t s_reg_resp[4];
 // 保存参数(0xAA)的应答格式是 MST_ID + 0xAA 0x01，不是普通寄存器 0x33。
 static volatile bool s_reg_save_ok = false;
+static volatile dm_save_result_t s_last_save_result = DM_SAVE_FAILED;
 
 // 迟到应答宽限期：事务结束后这段时间内，来自同一轴、且完整匹配
 // (0x33 + 目标ID + RID) 的帧仍按寄存器流量丢弃，避免读超时后才到的
@@ -454,6 +462,13 @@ static void ctrl_task(void *arg)
             pmax_fb = s_axes[axis].motor.p_max;
             xSemaphoreGive(s_motor_mutex);
 
+            if (s_disable_pending[axis] && online_fb && fb_err_fb == 0) {
+                s_disable_pending[axis] = false;
+            }
+            if (s_disable_pending[axis]) {
+                need_disable[axis] = true;
+            }
+
             if (timed_out) {
                 memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
                 s_pos_servo[axis] = false;
@@ -612,7 +627,10 @@ static void ctrl_task(void *arg)
         // 超速/反馈超时后真正发送 FF..FD；不能在持有 s_target_mutex 时调用
         // dm_link_disable_axis，否则会重复取锁而死锁。
         for (uint8_t axis = 0; axis < s_axis_count; axis++) {
-            if (need_disable[axis]) {
+            if (!need_disable[axis]) continue;
+            if (s_disable_pending[axis]) {
+                dm_link_disable_retry(axis);
+            } else {
                 (void)dm_link_disable_axis(axis);
             }
         }
@@ -887,10 +905,35 @@ void dm_link_start(uint32_t ctrl_rate_hz)
     ESP_LOGI(TAG, "控制任务已启动，频率 = %u Hz", (unsigned)ctrl_rate_hz);
 }
 
+static bool dm_link_timeout_ok(uint8_t axis)
+{
+    uint8_t raw[4] = {0};
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_TIMEOUT, raw)) {
+        ESP_LOGE(TAG, "轴%u 使能拒绝: 读取TIMEOUT失败", (unsigned)axis);
+        return false;
+    }
+    uint32_t timeout_ms = 0;
+    memcpy(&timeout_ms, raw, sizeof(timeout_ms));
+    if (timeout_ms < DM_TIMEOUT_MIN_MS || timeout_ms > DM_TIMEOUT_MAX_MS) {
+        ESP_LOGE(TAG,
+                 "轴%u 使能拒绝: 驱动器TIMEOUT=%u ms不安全；先 timeout 400 save",
+                 (unsigned)axis, (unsigned)timeout_ms);
+        return false;
+    }
+    return true;
+}
+
 static void dm_link_enable_axis(uint8_t axis)
 {
     if (!link_ready() || axis >= s_axis_count) {
         ESP_LOGE(TAG, "dm_link 尚未初始化，拒绝使能");
+        return;
+    }
+    if (s_disable_pending[axis]) {
+        ESP_LOGE(TAG, "轴%u 拒绝使能: 上一次失能尚未确认(fb_err!=0)", (unsigned)axis);
+        return;
+    }
+    if (!dm_link_timeout_ok(axis)) {
         return;
     }
     // 整个使能确认过程固定作用于本次操作的轴，避免中途换轴。
@@ -971,6 +1014,7 @@ static void dm_link_enable_axis(uint8_t axis)
             s_axes[axis].motor.enabled = false;
         } else {
             s_axes[axis].motor.enabled = true;
+            s_disable_pending[axis] = false;
         }
         xSemaphoreGive(s_motor_mutex);
         if (confirmed) {
@@ -1038,8 +1082,27 @@ static bool dm_link_disable_axis(uint8_t axis)
     } else {
         ESP_LOGI(TAG, "轴%u 已发送失能帧 (FF..FD)，控制目标已清零", (unsigned)axis);
     }
+    s_disable_pending[axis] = true;
+    s_disable_last_send_us[axis] = esp_timer_get_time();
     axis_unlock();
     return err == ESP_OK;
+}
+
+// 控制周期补发失能帧；不改变本机已置的失能/目标状态。
+static void dm_link_disable_retry(uint8_t axis)
+{
+    if (!link_ready() || axis >= s_axis_count) return;
+    int64_t now = esp_timer_get_time();
+    if (now - s_disable_last_send_us[axis] < 20000) return;
+    s_disable_last_send_us[axis] = now;
+
+    uint32_t esc_id;
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    esc_id = s_axes[axis].motor.esc_id;
+    xSemaphoreGive(s_motor_mutex);
+    uint8_t frame[8];
+    dm_motor_build_disable(frame);
+    (void)twai_bus_send(esc_id, frame, 8, 2);
 }
 
 void dm_link_disable(void)
@@ -1084,6 +1147,8 @@ void dm_link_estop_all(void)
         memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
         s_pos_servo[axis] = false;
         esp_err_t err = twai_bus_send(esc_id, frame, 8, 20);
+        s_disable_pending[axis] = true;
+        s_disable_last_send_us[axis] = esp_timer_get_time();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "轴%u 急停失能帧发送失败: %s", (unsigned)axis, esp_err_to_name(err));
         }
@@ -1115,6 +1180,9 @@ bool dm_link_clear_estop(void)
     // 不能只用本机 enabled 标志解除急停：失能帧可能发送失败、轴离线，
     // 或驱动器仍回报 fb_err=1。必须所有轴都有有效失能反馈。
     if (!any_enabled && feedback_ok) {
+        for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+            s_disable_pending[axis] = false;
+        }
         estop_latched_store(false);
     } else {
         estop_latched_store(true);
@@ -1356,6 +1424,19 @@ bool dm_link_enable_all(char *msg, size_t msg_len)
             snprintf(msg, msg_len,
                      "组使能拒绝: 轴%u 已使能；请先 all disable 再统一使能",
                      (unsigned)axis);
+            return false;
+        }
+        if (s_disable_pending[axis]) {
+            snprintf(msg, msg_len,
+                     "组使能拒绝: 轴%u 上一次失能尚未确认(fb_err!=0)",
+                     (unsigned)axis);
+            return false;
+        }
+        if (!dm_link_timeout_ok(axis)) {
+            snprintf(msg, msg_len,
+                     "组使能拒绝: 轴%u TIMEOUT不在 %u..%u ms；先 timeout 400 save",
+                     (unsigned)axis, (unsigned)DM_TIMEOUT_MIN_MS,
+                     (unsigned)DM_TIMEOUT_MAX_MS);
             return false;
         }
     }
@@ -2002,6 +2083,7 @@ bool dm_link_reg_write_u32(uint8_t rid, uint32_t value)
 bool dm_link_reg_save(void)
 {
     if (!s_reg_mutex || !s_motor_mutex) {
+        s_last_save_result = DM_SAVE_FAILED;
         return false;
     }
     uint8_t frame[8];
@@ -2013,6 +2095,7 @@ bool dm_link_reg_save(void)
     if (s_axis_count == 0) {
         xSemaphoreGive(s_motor_mutex);
         xSemaphoreGive(s_reg_mutex);
+        s_last_save_result = DM_SAVE_FAILED;
         return false;
     }
     axis = s_active_axis;
@@ -2037,7 +2120,14 @@ bool dm_link_reg_save(void)
     }
     reg_close(seq, axis, esc_id, 0xFF, err == ESP_OK, got);
     xSemaphoreGive(s_reg_mutex);
+    s_last_save_result = (err != ESP_OK) ? DM_SAVE_FAILED :
+                         (save_ack ? DM_SAVE_ACKED : DM_SAVE_SENT_UNVERIFIED);
     return err == ESP_OK;
+}
+
+dm_save_result_t dm_link_reg_save_result(void)
+{
+    return s_last_save_result;
 }
 
 static bool pmax_read_axis(uint8_t axis, float *out)
@@ -2486,6 +2576,51 @@ bool dm_link_run_position_mit_test(uint8_t axis, float target_pm, float kp, floa
     return true;
 }
 
+static bool dm_link_setid_restore(uint8_t axis, uint32_t old_esc, uint32_t old_mst)
+{
+    bool ok = true;
+    // 当前 ESC 可能是新ID；先用当前 ESC 把 MST 写回旧值，再把 ESC 写回旧值。
+    if (!dm_link_reg_write_u32(DM_RID_MST_ID, old_mst)) {
+        ok = false;
+    }
+    if (!dm_link_reg_write_u32(DM_RID_ESC_ID, old_esc)) {
+        ok = false;
+    }
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    s_axes[axis].motor.esc_id = old_esc;
+    s_axes[axis].motor.mst_id = old_mst;
+    s_axes[axis].motor.online = false;
+    s_axes[axis].motor.last_fb_time_us = 0;
+    xSemaphoreGive(s_motor_mutex);
+    if (ok) {
+        (void)dm_link_reg_save();
+    }
+    return ok;
+}
+
+bool dm_link_setid_restore_ids(uint32_t old_esc_id, uint32_t old_mst_id,
+                               char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "回滚拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    if (old_esc_id == 0 || old_esc_id > 0x7FE || old_mst_id > 0x7FE) {
+        snprintf(msg, msg_len, "回滚拒绝: 旧ID范围非法");
+        return false;
+    }
+    axis_lock();
+    uint8_t axis = snapshot_active_axis();
+    bool ok = dm_link_setid_restore(axis, old_esc_id, old_mst_id);
+    axis_unlock();
+    snprintf(msg, msg_len,
+             ok ? "电机端ID已恢复到旧值0x%02X/0x%02X，需断电确认"
+                : "电机端ID回滚失败，可能仍是不一致状态，请断电/单轴修复",
+             (unsigned)old_esc_id, (unsigned)old_mst_id);
+    return ok;
+}
+
 bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) {
@@ -2505,17 +2640,22 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
     uint8_t axis = snapshot_active_axis();
 
     bool enabled, online, conflict;
-    uint32_t old_esc;
+    uint32_t old_esc, old_mst;
 
     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
     enabled = s_axes[axis].motor.enabled;
     online = s_axes[axis].motor.online;
     old_esc = s_axes[axis].motor.esc_id;
+    old_mst = s_axes[axis].motor.mst_id;
     conflict = id_conflicts_locked(axis, new_esc_id, new_mst_id);
     xSemaphoreGive(s_motor_mutex);
 
     if (enabled) {
         snprintf(msg, msg_len, "拒绝: 电机当前处于使能状态，请先执行 disable");
+        goto fail;
+    }
+    if (s_disable_pending[axis]) {
+        snprintf(msg, msg_len, "拒绝: 失能尚未确认(fb_err!=0)，不能改ID");
         goto fail;
     }
     if (!online) {
@@ -2542,10 +2682,12 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
     xSemaphoreGive(s_motor_mutex);
 
     if (!dm_link_reg_write_u32(DM_RID_MST_ID, new_mst_id)) {
+        bool restored = dm_link_setid_restore(axis, old_esc, old_mst);
         snprintf(msg, msg_len,
-                 "ESC_ID 已改为0x%02X，但 MST_ID 写入失败；电机当前处于不一致状态，"
-                 "请用新 ESC_ID 重新操作或断电重试",
-                 (unsigned)new_esc_id);
+                 "ESC_ID 已改为0x%02X，但 MST_ID 写入失败；%s",
+                 (unsigned)new_esc_id,
+                 restored ? "已尝试回滚旧ID，需断电确认" :
+                            "回滚失败，电机可能处于不一致状态，请断电/单轴修复");
         goto fail;
     }
 
@@ -2556,10 +2698,12 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
     xSemaphoreGive(s_motor_mutex);
 
     if (!dm_link_reg_save()) {
+        bool restored = dm_link_setid_restore(axis, old_esc, old_mst);
         snprintf(msg, msg_len,
-                 "ESC_ID/MST_ID 已写为0x%02X/0x%02X，但保存(AA)失败，断电后可能回退，"
-                 "请重新执行 setid 或确认后再试",
-                 (unsigned)new_esc_id, (unsigned)new_mst_id);
+                 "ESC_ID/MST_ID 已写为0x%02X/0x%02X，但保存(AA)发送失败；%s",
+                 (unsigned)new_esc_id, (unsigned)new_mst_id,
+                 restored ? "已尝试回滚旧ID并保存，需断电确认" :
+                            "回滚失败，电机可能处于不一致状态，请断电/单轴修复");
         goto fail;
     }
 

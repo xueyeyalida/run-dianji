@@ -5,6 +5,60 @@
 **多轴数据结构与调度框架已加入，默认 1 个轴；可用 NVS 配置扩展到最多 8 轴，多电机实体联调未做。**
 多总线、L12 等仍未包含。
 
+## 机械臂之前版本：参考 C++ 开源的补充（2026-12-28）
+
+本分支从机械臂之前版本 `a236ef5` 分出，只补通用的电机安全配置，不引入
+`arm.c / arm_io.c / 四轴机械臂层`。
+
+参考：
+
+- i2rt：驱动器的 CAN 失联 `TIMEOUT`（默认 400ms，0 表示保护关闭）。
+- motorbridge：寄存器写入后回读、保存。
+- i2rt / USB2CAN：电机型号/量程/模式的一致性检查思路。
+- dm-arm-control：后续机械臂版本再处理单步/斜坡和关节层；本分支不做臂运动学。
+
+新增：
+
+```text
+timeout [ms] [save]     查看/修改当前轴驱动器失联保护 TIMEOUT
+motorcheck [axis]       读取 Gr/PMAX/VMAX/TMAX/CTRL_MODE/TIMEOUT
+```
+
+安全限制：
+
+```text
+所有使能路径（enable/all enable/自动测试）统一要求 TIMEOUT 在 100..5000ms
+TIMEOUT=0（失联保护关闭）时所有使能入口拒绝
+timeout 只允许 0 或 100..5000ms，写入后回读确认，save 后仍需断电验证
+timeout/motorcheck/pmax/reprobe 在异步运动任务运行时拒绝
+
+三项硬件检查改进（本分支已加入）：
+
+```text
+7 disable/estop：发送失能帧后由控制周期按20ms补发，直到反馈fb_err==0；
+  失能未确认时拒绝 enable；estop clear仍要求全部轴在线且fb_err==0
+8 save：dm_link_reg_save_result() 区分 FAILED / SENT_UNVERIFIED / ACKED；
+  timeout save会明确打印是否收到AA01；未收到仍需断电重启验证
+9 setid：ESC/MST写入或保存失败时尝试回滚旧ID，并重建缓存；
+  NVS保存失败时也尝试把电机端ID恢复旧值；回滚失败时明确要求断电/单轴修复
+```
+
+```
+
+没有照搬：1000Hz、Linux/C++/USB2CAN、5DOF串联臂、MuJoCo重力补偿、夹爪力控。
+
+本分支保持：
+
+```text
+ESP32-C5
+200Hz
+单路CAN
+多轴MIT速度/安全位置
+```
+
+注意：`mitpos` 是受控单轴实验入口；`cmd_pos` 是速度伺服位置保持，
+不是通用关节位置控制器。
+
 ## 谁写的 + 整合记录
 
 - **Claude**：ESP-IDF 工程结构、达妙协议编解码（`dm_motor.*`）、单电机链路与状态机（`dm_link.*`）、串口命令（`console_cmds.*`）。
@@ -482,7 +536,7 @@ play [kp] [kd]
 - 上电默认失能，必须 `enable` 后才可能转；`enable` 需要反馈 `fb_err=1` 确认；`spin` 限幅 0.5 rad/s。
 - **首次测试请空载、固定好电机/联轴器**，尤其 J4340P/J6248P 额定扭矩大；不要直接装在未完成的机构上试。
 - 本版本已有多轴数据结构/周期发送/反馈分发框架，但只配置和验证 1 轴；每轴 ID 可通过 NVS 保存，单轴示教/回放已实现（RAM + Flash 第一版），多电机实体联调、多轴示教、轨迹命名/多轨迹、CAN2、无线和物理急停均未实现。
-- 还没配置电机驱动器内部的 `TIMEOUT` 寄存器；目前断线保护依赖主控 200Hz 控制帧和 500ms 反馈看门狗。
+- 驱动器内部 `TIMEOUT` 默认不自动改写；当前使能入口要求 100..5000ms，TIMEOUT=0 时拒绝使能。需要先 `timeout 400 save` 并断电验证；主控 200Hz 控制帧和 500ms 反馈看门狗仍然保留。
 - 板子状态：原理图/BOM 上 U9 写的是 ESP32-C5-WROOM-1，不是 -1U；Flash/PSRAM 大小未知，按 4MB 保守配置。后续接 1U 模组/外置天线需核对射频路径。
 - 单电机已做过实机验证（2 圈转动、异步 `turns` 中止和 `estop` 锁存测试）；多轴实体联调仍未进行。第一次上电请先看 `status` 是否在线、反馈 ERR 是否正常，再 `enable` + 小速度 `spin`。
 

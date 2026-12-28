@@ -80,6 +80,13 @@ bool dm_link_reg_read_raw_axis(uint8_t axis, uint8_t rid, uint8_t raw_out[4]);
 bool dm_link_reg_write_f32(uint8_t rid, float value);
 bool dm_link_reg_write_u32(uint8_t rid, uint32_t value);
 bool dm_link_reg_save(void); // 仅在失能状态下调用才有意义，见手册
+// 保存结果的精确状态：发送失败 / 已发送但未收到AA01 / 收到AA01。
+typedef enum {
+    DM_SAVE_FAILED = 0,
+    DM_SAVE_SENT_UNVERIFIED = 1,
+    DM_SAVE_ACKED = 2,
+} dm_save_result_t;
+dm_save_result_t dm_link_reg_save_result(void);
 // 诊断/配置用：当前轴失能时写 PMAX (0x15)，读回并同步本机缓存。
 // save_flash=true 时在成功后调用驱动器“存储参数”(0xAA) 持久化。
 bool dm_link_test_set_pmax(float new_pmax, bool save_flash,
@@ -93,6 +100,9 @@ bool dm_link_reprobe_ranges(char *msg, size_t msg_len);
 // 写完 ESC_ID 后会立即同步内部缓存，再用新 ID 寻址写 MST_ID/保存。
 // msg 用于返回成功/失败的详细原因，便于 CLI 打印；返回 true 表示三步全部确认完成。
 bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t msg_len);
+// 电机端 ID 已改但固件 NVS 保存失败时，尝试把电机端 ID 恢复到旧值。
+bool dm_link_setid_restore_ids(uint32_t old_esc_id, uint32_t old_mst_id,
+                               char *msg, size_t msg_len);
 
 // 速度安全限幅
 void dm_link_set_spin_limit(float max_abs_rad_s);

@@ -21,6 +21,7 @@ static const char *HELP_TEXT =
     "  pm [axis]            只读诊断：读驱动器0x50 p_m并与反馈pos对比\n"
     "  pmax [value] [save]  失能配置：查看/修改PMAX；save写驱动器Flash\n"
     "  timeout [ms] [save]  查看/修改驱动器失联保护TIMEOUT；0=关闭\n"
+    "  motorcheck           读取Gr/PMAX/VMAX/TMAX/CTRL_MODE/TIMEOUT\n"
     "  reprobe              电机重新上电后重新探测当前轴量程/模式\n"
     "  arm init4            当前2轴时补第3/4轴占位ID配置（需重启）\n"
     "  arm calibrate         四轴失能/零位自检后打开运动准入（默认关闭）\n"
@@ -901,76 +902,9 @@ static int cmd_pm(int argc, char **argv)
     return 0;
 }
 
-static int cmd_timeout(int argc, char **argv)
-{
-    if (argc < 1 || argc > 3) {
-        printf("用法: timeout [ms] [save]（0=关闭失联保护；仅失能下写；save才保存Flash）\n");
-        return 1;
-    }
-    dm_motor_t m;
-    dm_link_get_status_axis(dm_link_get_active_axis(), &m);
-    if (argc == 1) {
-        uint8_t raw[4] = {0};
-        if (!dm_link_reg_read_raw_axis(dm_link_get_active_axis(), DM_RID_TIMEOUT, raw)) {
-            printf("读取TIMEOUT失败\n");
-            return 1;
-        }
-        uint32_t v = 0;
-        memcpy(&v, raw, sizeof(v));
-        printf("轴%u TIMEOUT=%u ms%s\n", (unsigned)dm_link_get_active_axis(),
-               (unsigned)v, v == 0 ? "（失联保护关闭）" : "");
-        return 0;
-    }
-    char *end = NULL;
-    long v = strtol(argv[1], &end, 10);
-    if (end == argv[1] || *end != '\0' || v < 0 || v > 10000) {
-        printf("参数非法: TIMEOUT 必须是 0..10000 的整数 ms\n");
-        return 1;
-    }
-    bool save = false;
-    if (argc == 3) {
-        if (strcmp(argv[2], "save") != 0) {
-            printf("第二个参数只能是 save\n");
-            return 1;
-        }
-        save = true;
-    }
-    if (m.enabled) {
-        printf("拒绝: 先 disable 当前轴再写TIMEOUT\n");
-        return 1;
-    }
-    if (!dm_link_reg_write_u32(DM_RID_TIMEOUT, (uint32_t)v)) {
-        printf("写TIMEOUT失败\n");
-        return 1;
-    }
-    uint8_t raw[4] = {0};
-    if (!dm_link_reg_read_raw_axis(dm_link_get_active_axis(), DM_RID_TIMEOUT, raw)) {
-        printf("TIMEOUT写后回读失败\n");
-        return 1;
-    }
-    uint32_t readback = 0;
-    memcpy(&readback, raw, sizeof(readback));
-    if (readback != (uint32_t)v) {
-        printf("TIMEOUT回读不一致: 写入%u 读回%u\n", (unsigned)v, (unsigned)readback);
-        return 1;
-    }
-    if (save) {
-        if (!dm_link_reg_save()) {
-            printf("TIMEOUT已写RAM，但保存命令发送失败\n");
-            return 1;
-        }
-        printf("轴%u TIMEOUT=%u ms 已写入并发送保存；需断电重启验证\n",
-               (unsigned)dm_link_get_active_axis(), (unsigned)v);
-    } else {
-        printf("轴%u TIMEOUT=%u ms 仅写RAM%s\n",
-               (unsigned)dm_link_get_active_axis(), (unsigned)v,
-               v == 0 ? "（失联保护关闭，危险）" : "");
-    }
-    return 0;
-}
-
 static int cmd_pmax(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) return 1;
     if (argc > 3) {
         printf("用法: pmax | pmax <new_pmax_rad> [save]（失能配置；save才写Flash）\n");
         return 1;
@@ -1001,8 +935,155 @@ static int cmd_pmax(int argc, char **argv)
     return ok ? 0 : 1;
 }
 
+static int cmd_timeout(int argc, char **argv)
+{
+    if (motion_reject_if_busy()) return 1;
+    if (argc < 1 || argc > 3) {
+        printf("用法: timeout [ms] [save]（0=关闭失联保护；仅失能下写；save才保存Flash）\n");
+        return 1;
+    }
+    uint8_t axis = dm_link_get_active_axis();
+    if (argc == 1) {
+        uint8_t raw[4] = {0};
+        if (!dm_link_reg_read_raw_axis(axis, DM_RID_TIMEOUT, raw)) {
+            printf("读取TIMEOUT失败\n");
+            return 1;
+        }
+        uint32_t v = 0;
+        memcpy(&v, raw, sizeof(v));
+        printf("轴%u TIMEOUT=%u ms%s\n", (unsigned)axis,
+               (unsigned)v, v == 0 ? "（失联保护关闭）" : "");
+        return 0;
+    }
+    char *end = NULL;
+    long v = strtol(argv[1], &end, 10);
+    if (end == argv[1] || *end != '\0' || v < 0 ||
+        (v != DM_TIMEOUT_OFF_MS &&
+         ((uint32_t)v < DM_TIMEOUT_MIN_MS || (uint32_t)v > DM_TIMEOUT_MAX_MS))) {
+        printf("参数非法: TIMEOUT 只允许 0（关闭保护）或 %u..%u ms\n",
+               (unsigned)DM_TIMEOUT_MIN_MS, (unsigned)DM_TIMEOUT_MAX_MS);
+        return 1;
+    }
+    bool save = false;
+    if (argc == 3) {
+        if (strcmp(argv[2], "save") != 0) {
+            printf("第二个参数只能是 save\n");
+            return 1;
+        }
+        save = true;
+    }
+    dm_motor_t m;
+    dm_link_get_status_axis(axis, &m);
+    if (m.enabled) {
+        printf("拒绝: 先 disable 当前轴再写TIMEOUT\n");
+        return 1;
+    }
+    if (!dm_link_reg_write_u32(DM_RID_TIMEOUT, (uint32_t)v)) {
+        printf("写TIMEOUT失败\n");
+        return 1;
+    }
+    uint8_t raw[4] = {0};
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_TIMEOUT, raw)) {
+        printf("TIMEOUT写后回读失败\n");
+        return 1;
+    }
+    uint32_t readback = 0;
+    memcpy(&readback, raw, sizeof(readback));
+    if (readback != (uint32_t)v) {
+        printf("TIMEOUT回读不一致: 写入%u 读回%u\n", (unsigned)v, (unsigned)readback);
+        return 1;
+    }
+    if (save) {
+        if (!dm_link_reg_save()) {
+            printf("TIMEOUT已写RAM，但保存命令发送失败\n");
+            return 1;
+        }
+        dm_save_result_t sr = dm_link_reg_save_result();
+        if (sr == DM_SAVE_ACKED) {
+            printf("轴%u TIMEOUT=%u ms 已写入并收到AA01保存确认\n",
+                   (unsigned)axis, (unsigned)v);
+        } else if (sr == DM_SAVE_SENT_UNVERIFIED) {
+            printf("轴%u TIMEOUT=%u ms 已写入并发送保存帧，但未收到AA01；"
+                   "必须断电重启后再次timeout验证\n",
+                   (unsigned)axis, (unsigned)v);
+        } else {
+            printf("轴%u TIMEOUT=%u ms 保存失败；请重新timeout并save\n",
+                   (unsigned)axis, (unsigned)v);
+            return 1;
+        }
+    } else {
+        printf("轴%u TIMEOUT=%u ms 仅写RAM%s\n", (unsigned)axis, (unsigned)v,
+               v == 0 ? "（失联保护关闭，危险）" : "");
+    }
+    return 0;
+}
+
+static int cmd_motorcheck(int argc, char **argv)
+{
+    if (motion_reject_if_busy()) return 1;
+    uint8_t axis = dm_link_get_active_axis();
+    if (argc == 2) {
+        char *end = NULL;
+        long v = strtol(argv[1], &end, 0);
+        if (end == argv[1] || *end != '\0' || v < 0 ||
+            v >= dm_link_get_axis_count()) {
+            printf("参数非法: 轴号 0..%u\n", (unsigned)dm_link_get_axis_count() - 1);
+            return 1;
+        }
+        axis = (uint8_t)v;
+    } else if (argc != 1) {
+        printf("用法: motorcheck [axis]\n");
+        return 1;
+    }
+    uint8_t raw[4] = {0};
+    float gr, pmax, vmax, tmax;
+    uint32_t mode, timeout;
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_Gr, raw)) {
+        printf("轴%u读取Gr失败\n", (unsigned)axis);
+        return 1;
+    }
+    memcpy(&gr, raw, sizeof(gr));
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_PMAX, raw)) {
+        printf("轴%u读取PMAX失败\n", (unsigned)axis);
+        return 1;
+    }
+    memcpy(&pmax, raw, sizeof(pmax));
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_VMAX, raw)) {
+        printf("轴%u读取VMAX失败\n", (unsigned)axis);
+        return 1;
+    }
+    memcpy(&vmax, raw, sizeof(vmax));
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_TMAX, raw)) {
+        printf("轴%u读取TMAX失败\n", (unsigned)axis);
+        return 1;
+    }
+    memcpy(&tmax, raw, sizeof(tmax));
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_CTRL_MODE, raw)) {
+        printf("轴%u读取CTRL_MODE失败\n", (unsigned)axis);
+        return 1;
+    }
+    memcpy(&mode, raw, sizeof(mode));
+    if (!dm_link_reg_read_raw_axis(axis, DM_RID_TIMEOUT, raw)) {
+        printf("轴%u读取TIMEOUT失败\n", (unsigned)axis);
+        return 1;
+    }
+    memcpy(&timeout, raw, sizeof(timeout));
+    const char *model = "unknown";
+    if (fabsf(gr - 7.0f) < 0.5f) model = "DM3507?";
+    else if (fabsf(gr - 9.0f) < 0.5f) model = "DM8009?";
+    else if (fabsf(gr - 10.0f) < 0.5f) model = "DM4310?";
+    else if (fabsf(gr - 40.0f) < 0.5f) model = "DM4340?";
+    else if (fabsf(gr - 48.0f) < 0.5f) model = "DM6248?";
+    printf("轴%u: Gr=%.2f(%s) PMAX=%.3f VMAX=%.3f TMAX=%.3f "
+           "CTRL_MODE=%u TIMEOUT=%u ms\n",
+           (unsigned)axis, (double)gr, model, (double)pmax, (double)vmax,
+           (double)tmax, (unsigned)mode, (unsigned)timeout);
+    return 0;
+}
+
 static int cmd_reprobe(int argc, char **argv)
 {
+    if (motion_reject_if_busy()) return 1;
     if (argc != 1) {
         printf("用法: reprobe（重新读取当前轴量程/模式，失能状态）\n");
         return 1;
@@ -1044,6 +1125,14 @@ static void arm_print_status(void)
             } else {
                 printf(" p_m=读取失败 pos=%.3f", (double)m.pos);
             }
+            uint8_t timeout_raw[4] = {0};
+            uint32_t timeout_ms = 0;
+            if (dm_link_reg_read_raw_axis(i, DM_RID_TIMEOUT, timeout_raw)) {
+                memcpy(&timeout_ms, timeout_raw, sizeof(timeout_ms));
+            }
+            printf(" zero=%s pmax=%.2f timeout=%u",
+                   dm_link_get_position_verified(i) ? "yes" : "no",
+                   (double)m.p_max, (unsigned)timeout_ms);
         } else {
             printf(" 未配置");
         }
@@ -1390,13 +1479,16 @@ static int cmd_setid(int argc, char **argv)
     printf("准备写入 ESC_ID=0x%02lX MST_ID=0x%02lX 并保存，前提是电机当前已失能且在线。\n",
            (unsigned long)esc, (unsigned long)mst);
 
+    uint8_t axis = dm_link_get_active_axis();
+    dm_motor_t old_motor;
+    dm_link_get_status_axis(axis, &old_motor);
+
     char msg[160];
     bool ok = dm_link_setid((uint32_t)esc, (uint32_t)mst, msg, sizeof(msg));
     printf("%s\n", msg);
     bool saved = false;
     if (ok) {
         char cfg_msg[160];
-        uint8_t axis = dm_link_get_active_axis();
         saved = config_store_save_axis(axis, (uint32_t)esc, (uint32_t)mst,
                                        cfg_msg, sizeof(cfg_msg));
         if (saved) {
@@ -1404,8 +1496,17 @@ static int cmd_setid(int argc, char **argv)
             printf("下次上电会使用新的 ID，不需要重新编译 main.c。\n");
         } else {
             printf("错误: 电机端 ID 已写入，但固件本机配置保存失败: %s\n", cfg_msg);
-            printf("电机与本机配置现在不一致；请先处理 NVS，再继续运动。\n");
-            printf("注意: 下次上电该轴会使用旧的 NVS 配置或默认 ID。\n");
+            char rmsg[160];
+            bool restored = dm_link_setid_restore_ids(old_motor.esc_id,
+                                                      old_motor.mst_id,
+                                                      rmsg, sizeof(rmsg));
+            printf("尝试恢复电机端旧ID: %s\n", rmsg);
+            if (restored) {
+                printf("电机端已恢复到0x%02X/0x%02X；本机NVS仍是旧值，需断电确认\n",
+                       (unsigned)old_motor.esc_id, (unsigned)old_motor.mst_id);
+            } else {
+                printf("回滚失败：电机与本机配置不一致；请断电、单轴接线，用官方上位机修复\n");
+            }
         }
     }
     return (ok && saved) ? 0 : 1;
@@ -1942,6 +2043,7 @@ void console_cmds_register(void)
     register_cmd("pm", "pm [axis] 读取驱动器0x50 p_m并与反馈pos对比", &cmd_pm);
     register_cmd("pmax", "pmax [value] [save] 失能修改PMAX，save写Flash", &cmd_pmax);
     register_cmd("timeout", "timeout [ms] [save] 查看/修改驱动器失联保护TIMEOUT", &cmd_timeout);
+    register_cmd("motorcheck", "motorcheck [axis] 读取Gr/PMAX/VMAX/TMAX/CTRL_MODE/TIMEOUT", &cmd_motorcheck);
     register_cmd("reprobe", "reprobe 重新读取当前轴量程/模式", &cmd_reprobe);
     register_cmd("arm", "arm status|hold|move|sethome|home 四轴机械臂MIT位置", &cmd_arm);
     register_cmd("mitpos", "mitpos <target_pm> [kp] [kd] [ms] 异步受控单轴MIT位置实验", &cmd_mitpos);

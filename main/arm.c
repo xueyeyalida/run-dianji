@@ -331,6 +331,14 @@ bool arm_calibrate(char *msg, size_t msg_len)
             snprintf(msg, msg_len, "轴%u必须在线、量程确认且失能后才能准入", (unsigned)axis);
             return false;
         }
+        float need_pmax = fmaxf(fabsf(s_joint[axis].soft_min),
+                                fabsf(s_joint[axis].soft_max)) + 0.05f;
+        if (!isfinite(m.p_max) || m.p_max < need_pmax) {
+            snprintf(msg, msg_len,
+                     "轴%u PMAX=%.3f 小于软限位所需 %.3f；先确认PMAX",
+                     (unsigned)axis, (double)m.p_max, (double)need_pmax);
+            return false;
+        }
         if (!dm_link_get_position_verified(axis)) {
             snprintf(msg, msg_len, "轴%u未通过写侧零位自检", (unsigned)axis);
             return false;
