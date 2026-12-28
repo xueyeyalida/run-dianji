@@ -307,6 +307,43 @@ p_m 每 50ms 读取一次，减少寄存器事务
 
 `pos` 仍是更安全的默认位置保持；`mitpos` 只用于验证 MIT kp>0 的坐标一致性。
 
+### 四轴机械臂默认层（arm）
+
+新增 `arm` 模块，当前为**4轴、纯MIT、默认占位参数**版本：
+
+```text
+默认软限位 ±2.0rad（占位）
+默认 kp=5.0，kd=1.0，t_ff=0.0
+默认 max_vel=0.2rad/s，max_acc=0.4rad/s²
+默认 home=0，但 home_valid=false
+默认运动准入关闭
+```
+
+命令：
+
+```text
+arm status|cfg
+arm calibrate                 四轴失能、各轴零位自检后打开运动准入
+arm hold p0 p1 p2 p3          当前姿态附近持续保持（绝对p_m）
+arm move p0 p1 p2 p3 [ms]     异步 quintic 轨迹，结束时保持
+arm sethome                   记录当前四轴p_m为home（仅RAM）
+arm home [ms]                 回home轨迹
+```
+
+要求：
+
+```text
+必须配置4个轴（axis count/add，重启生效）
+arm 命令默认拒绝，直到 arm calibrate 打开运动准入
+每个轴先完成 mitpos target=current 的写侧零位自检
+arm hold 只允许目标离当前p_m <=0.10rad；远距离用 arm move
+arm move 轨迹结束后检查到位（误差<=0.02rad、|vel|<=0.05持续200ms）
+t_ff=0 没有重力补偿，默认软限位/参数未标定
+home 只保存在RAM，不持久化
+```
+
+**当前两台电机台架只有2轴配置，arm 命令会拒绝。四轴实际电机未接、未标定、未做硬件抱闸/限位/急停验证前，不要上机开运动。**
+
 多轴组目标可以保存为 NVS 预设：
 
 ```text

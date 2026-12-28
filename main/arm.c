@@ -1,0 +1,361 @@
+#include "arm.h"
+#include "dm_motor.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static arm_joint_cfg_t s_joint[ARM_JOINT_COUNT] = {
+    [0] = { .soft_min = -2.0f, .soft_max = 2.0f, .home = 0.0f, .kp = 5.0f, .kd = 1.0f,
+            .t_ff = 0.0f, .max_vel = 0.2f, .max_acc = 0.4f },
+    [1] = { .soft_min = -2.0f, .soft_max = 2.0f, .home = 0.0f, .kp = 5.0f, .kd = 1.0f,
+            .t_ff = 0.0f, .max_vel = 0.2f, .max_acc = 0.4f },
+    [2] = { .soft_min = -2.0f, .soft_max = 2.0f, .home = 0.0f, .kp = 5.0f, .kd = 1.0f,
+            .t_ff = 0.0f, .max_vel = 0.2f, .max_acc = 0.4f },
+    [3] = { .soft_min = -2.0f, .soft_max = 2.0f, .home = 0.0f, .kp = 5.0f, .kd = 1.0f,
+            .t_ff = 0.0f, .max_vel = 0.2f, .max_acc = 0.4f },
+};
+static bool s_home_valid = false;
+static bool s_arm_motion_enabled = false;
+static uint32_t s_arm_esc_id[ARM_JOINT_COUNT];
+static uint32_t s_arm_mst_id[ARM_JOINT_COUNT];
+
+void arm_load_defaults(void)
+{
+    // 默认值只用于占位；真实机构必须重新设置软限位、kp/kd/t_ff 和 home。
+    // 目前 s_joint 已静态初始化，保留此入口便于以后从 NVS 加载。
+    s_home_valid = false;
+    s_arm_motion_enabled = false;
+}
+
+void arm_get_joint_cfg(uint8_t joint, arm_joint_cfg_t *out)
+{
+    if (!out) return;
+    if (joint >= ARM_JOINT_COUNT) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    *out = s_joint[joint];
+}
+
+bool arm_motion_enabled(void)
+{
+    return s_arm_motion_enabled;
+}
+
+bool arm_get_home(float out[ARM_JOINT_COUNT])
+{
+    if (!out || !s_home_valid) return false;
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) out[i] = s_joint[i].home;
+    return true;
+}
+
+bool arm_ready(char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
+        snprintf(msg, msg_len, "机械臂需要4轴，当前配置%u轴；先 axis count/add 并重启",
+                 (unsigned)dm_link_get_axis_count());
+        return false;
+    }
+    if (!s_arm_motion_enabled) {
+        snprintf(msg, msg_len, "机械臂运动准入未打开；四轴完成零位自检/失能后执行 arm calibrate");
+        return false;
+    }
+    for (uint8_t axis = 0; axis < ARM_JOINT_COUNT; axis++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.ranges_ok || !m.enabled || m.fb_err != 1) {
+            snprintf(msg, msg_len,
+                     "机械臂轴%u未就绪: online=%s ranges=%s enabled=%s fb_err=%u",
+                     (unsigned)axis, m.online ? "yes" : "no",
+                     m.ranges_ok ? "yes" : "no", m.enabled ? "yes" : "no",
+                     (unsigned)m.fb_err);
+            return false;
+        }
+        if (m.esc_id != s_arm_esc_id[axis] || m.mst_id != s_arm_mst_id[axis]) {
+            snprintf(msg, msg_len, "机械臂轴%u ID与准入时不一致，请重新 arm calibrate",
+                     (unsigned)axis);
+            return false;
+        }
+        if (!dm_link_get_position_verified(axis)) {
+            snprintf(msg, msg_len,
+                     "机械臂轴%u未完成写侧零位自检: 先逐个 mitpos target=current", 
+                     (unsigned)axis);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool arm_calibrate(char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
+        snprintf(msg, msg_len, "机械臂需要4轴，当前%u轴", (unsigned)dm_link_get_axis_count());
+        return false;
+    }
+    for (uint8_t axis = 0; axis < ARM_JOINT_COUNT; axis++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.ranges_ok || m.enabled) {
+            snprintf(msg, msg_len, "轴%u必须在线、量程确认且失能后才能准入", (unsigned)axis);
+            return false;
+        }
+        if (!dm_link_get_position_verified(axis)) {
+            snprintf(msg, msg_len, "轴%u未通过写侧零位自检", (unsigned)axis);
+            return false;
+        }
+        uint8_t raw[4];
+        if (!dm_link_reg_read_raw_axis(axis, DM_RID_PM, raw)) {
+            snprintf(msg, msg_len, "轴%u读取 p_m 失败", (unsigned)axis);
+            return false;
+        }
+        float pm;
+        memcpy(&pm, raw, sizeof(pm));
+        if (!isfinite(pm) || pm < s_joint[axis].soft_min || pm > s_joint[axis].soft_max) {
+            snprintf(msg, msg_len, "轴%u当前位置不在默认软限位内", (unsigned)axis);
+            return false;
+        }
+        s_arm_esc_id[axis] = m.esc_id;
+        s_arm_mst_id[axis] = m.mst_id;
+    }
+    s_arm_motion_enabled = true;
+    s_home_valid = false;
+    snprintf(msg, msg_len,
+             "四轴运动准入已打开；home需重新记录；参数仍是默认占位值，未做真实机构/重力/抱闸验证");
+    return true;
+}
+
+bool arm_set_home_current(char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
+        snprintf(msg, msg_len, "机械臂需要4轴，当前%u轴", (unsigned)dm_link_get_axis_count());
+        return false;
+    }
+    float pm[ARM_JOINT_COUNT] = {0};
+    for (uint8_t axis = 0; axis < ARM_JOINT_COUNT; axis++) {
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.ranges_ok) {
+            snprintf(msg, msg_len, "轴%u必须在线且量程确认", (unsigned)axis);
+            return false;
+        }
+        if (m.enabled) {
+            snprintf(msg, msg_len, "先 all disable 再设置home（当前轴%u使能）", (unsigned)axis);
+            return false;
+        }
+        uint8_t raw[4];
+        if (!dm_link_reg_read_raw_axis(axis, DM_RID_PM, raw)) {
+            snprintf(msg, msg_len, "轴%u读取 p_m 失败", (unsigned)axis);
+            return false;
+        }
+        memcpy(&pm[axis], raw, sizeof(pm[axis]));
+        if (!isfinite(pm[axis]) || pm[axis] < s_joint[axis].soft_min ||
+            pm[axis] > s_joint[axis].soft_max) {
+            snprintf(msg, msg_len, "轴%u当前位置 %.3f 超出软限位", (unsigned)axis,
+                     (double)pm[axis]);
+            return false;
+        }
+    }
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) s_joint[i].home = pm[i];
+    s_home_valid = true;
+    snprintf(msg, msg_len, "home 已记录为当前p_m（仅本次运行，尚未持久化）");
+    return true;
+}
+
+static void arm_fill_target(dm_link_group_target_t *t, const float p[ARM_JOINT_COUNT])
+{
+    memset(t, 0, sizeof(*t));
+    t->mask = 0x0F;
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        t->p[i] = p[i];
+        t->v[i] = 0.0f;
+        t->kp[i] = s_joint[i].kp;
+        t->kd[i] = s_joint[i].kd;
+        t->t_ff[i] = s_joint[i].t_ff;
+    }
+}
+
+static bool arm_validate_target(const float target[ARM_JOINT_COUNT],
+                                char *msg, size_t msg_len)
+{
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        if (!isfinite(target[i]) || target[i] < s_joint[i].soft_min ||
+            target[i] > s_joint[i].soft_max) {
+            snprintf(msg, msg_len, "轴%u目标 %.3f 超出默认软限位 [%.2f, %.2f]",
+                     (unsigned)i, (double)target[i], (double)s_joint[i].soft_min,
+                     (double)s_joint[i].soft_max);
+            return false;
+        }
+        if (s_joint[i].max_vel <= 0.0f || s_joint[i].max_acc <= 0.0f ||
+            s_joint[i].kp < 0.1f || s_joint[i].kp > 10.0f ||
+            s_joint[i].kd < 0.05f || s_joint[i].kd > 5.0f) {
+            snprintf(msg, msg_len, "轴%u默认轨迹/增益参数非法", (unsigned)i);
+            return false;
+        }
+    }
+    return true;
+}
+
+static float arm_wrap_delta(float dp, float pmax)
+{
+    if (pmax <= 0.0f) return dp;
+    float span = 2.0f * pmax;
+    while (dp > pmax) dp -= span;
+    while (dp < -pmax) dp += span;
+    return dp;
+}
+
+bool arm_hold(const float target[ARM_JOINT_COUNT], char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    char why[96] = {0};
+    if (!arm_ready(why, sizeof(why))) {
+        snprintf(msg, msg_len, "%s", why);
+        return false;
+    }
+    if (!arm_validate_target(target, msg, msg_len)) return false;
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        uint8_t raw[4];
+        if (!dm_link_reg_read_raw_axis(i, DM_RID_PM, raw)) {
+            snprintf(msg, msg_len, "轴%u读取 p_m 失败", (unsigned)i);
+            return false;
+        }
+        float pm;
+        memcpy(&pm, raw, sizeof(pm));
+        if (!isfinite(pm) || fabsf(target[i] - pm) > 0.10f) {
+            snprintf(msg, msg_len,
+                     "轴%u hold 目标离当前 p_m %.3f 太远；请用 arm move", (unsigned)i,
+                     (double)(target[i] - pm));
+            return false;
+        }
+    }
+    dm_link_group_target_t t;
+    arm_fill_target(&t, target);
+    return dm_link_set_group_position(&t, NULL, msg, msg_len);
+}
+
+bool arm_move(const float target[ARM_JOINT_COUNT], uint32_t duration_ms,
+              char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    char why[96] = {0};
+    if (!arm_ready(why, sizeof(why))) {
+        snprintf(msg, msg_len, "%s", why);
+        return false;
+    }
+    if (!arm_validate_target(target, msg, msg_len)) return false;
+
+    float start[ARM_JOINT_COUNT] = {0};
+    for (uint8_t axis = 0; axis < ARM_JOINT_COUNT; axis++) {
+        uint8_t raw[4];
+        if (!dm_link_reg_read_raw_axis(axis, DM_RID_PM, raw)) {
+            snprintf(msg, msg_len, "轴%u读取 p_m 失败", (unsigned)axis);
+            return false;
+        }
+        memcpy(&start[axis], raw, sizeof(start[axis]));
+        if (!isfinite(start[axis]) || start[axis] < s_joint[axis].soft_min ||
+            start[axis] > s_joint[axis].soft_max) {
+            snprintf(msg, msg_len, "轴%u当前位置 %.3f 超出默认软限位",
+                     (unsigned)axis, (double)start[axis]);
+            return false;
+        }
+    }
+
+    // quintic s(t): max |ds/du|=1.875, max |d2s/du2|≈5.7735.
+    float required_s = 0.0f;
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        float d = fabsf(target[i] - start[i]);
+        float tv = (d * 1.875f) / s_joint[i].max_vel;
+        float ta = sqrtf((d * 5.7735f) / s_joint[i].max_acc);
+        if (tv > required_s) required_s = tv;
+        if (ta > required_s) required_s = ta;
+    }
+    uint32_t required_ms = (uint32_t)(required_s * 1100.0f + 0.999f);
+    if (duration_ms == 0) {
+        duration_ms = required_ms > 3000u ? required_ms : 3000u;
+    } else if (duration_ms < required_ms) {
+        snprintf(msg, msg_len, "轨迹时长不足: 至少需要 %u ms", (unsigned)required_ms);
+        return false;
+    }
+    if (duration_ms < 200u || duration_ms > 60000u) {
+        snprintf(msg, msg_len, "轨迹时长必须在 200~60000ms");
+        return false;
+    }
+
+    uint32_t session = 0;
+    dm_link_group_target_t t;
+    arm_fill_target(&t, start);
+    if (!dm_link_set_group_position(&t, &session, msg, msg_len)) return false;
+
+    int64_t start_us = esp_timer_get_time();
+    int64_t duration_us = (int64_t)duration_ms * 1000;
+    TickType_t last_wake = xTaskGetTickCount();
+    while (true) {
+        int64_t now_us = esp_timer_get_time();
+        if (dm_link_is_estopped() || dm_link_get_group_state() != DM_GROUP_RUNNING) {
+            snprintf(msg, msg_len, "机械臂轨迹中止: 急停/组故障/组目标被清除");
+            return false;
+        }
+        int64_t elapsed = now_us - start_us;
+        float u = (float)elapsed / (float)duration_us;
+        if (u > 1.0f) u = 1.0f;
+        float s = u * u * u * (10.0f + u * (-15.0f + 6.0f * u));
+        for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+            t.p[i] = start[i] + (target[i] - start[i]) * s;
+        }
+        char upd_msg[96] = {0};
+        if (!dm_link_update_group_position(&t, session, upd_msg, sizeof(upd_msg))) {
+            snprintf(msg, msg_len, "机械臂轨迹中止: %s", upd_msg);
+            return false;
+        }
+        if (u >= 1.0f && elapsed >= duration_us) break;
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5));
+    }
+
+    // 轨迹末点转入保持；报告成功前要求四轴误差/速度在容差内持续 200ms。
+    int64_t settle_since = 0;
+    int64_t settle_deadline = esp_timer_get_time() + 1500000;
+    bool settled = false;
+    while (esp_timer_get_time() < settle_deadline) {
+        if (dm_link_is_estopped() || dm_link_get_group_state() != DM_GROUP_RUNNING) {
+            snprintf(msg, msg_len, "机械臂到位检查中止: 急停/组故障");
+            return false;
+        }
+        bool all_ok = true;
+        for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+            dm_motor_t m;
+            dm_link_get_status_axis(i, &m);
+            float err = arm_wrap_delta(target[i] - m.pos, m.p_max);
+            if (!m.online || !m.enabled || m.fb_err != 1 ||
+                fabsf(err) > 0.02f || fabsf(m.vel) > 0.05f) {
+                all_ok = false;
+                break;
+            }
+        }
+        int64_t now_us = esp_timer_get_time();
+        if (all_ok) {
+            if (settle_since == 0) settle_since = now_us;
+            if (now_us - settle_since >= 200000) {
+                settled = true;
+                break;
+            }
+        } else {
+            settle_since = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (!settled) {
+        snprintf(msg, msg_len,
+                 "机械臂轨迹完成但未在容差内到位/保持；目标已提交，保持使能（kp/kd/tff默认为占位值）");
+        return false;
+    }
+    snprintf(msg, msg_len,
+             "机械臂轨迹到位并保持（kp/kd/tff为默认占位值，尚未标定）");
+    return true;
+}

@@ -4,6 +4,7 @@ idf_component_register(
         "dm_motor.c"
         "twai_bus.c"
         "dm_link.c"
+        "arm.c"
         "trajectory.c"
         "config_store.c"
         "console_cmds.c"

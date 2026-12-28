@@ -67,6 +67,10 @@ static volatile uint32_t s_tx_fail_streak[DM_LINK_MAX_AXES];
 // 最近一次组目标选中的轴掩码；非零表示总控组处于活动状态。
 static volatile uint8_t s_group_active_mask = 0;
 static volatile bool s_group_fault_latched = false;
+// 组位置会话：每次组位置/组速度/停止/失能/故障都会更换，防止旧轨迹 worker
+// 用相同 mask 覆盖新目标。位置组只允许本会话的 update 更新。
+static volatile uint32_t s_group_session = 0;
+static volatile bool s_group_position_active = false;
 
 // 安全位置保持（速度伺服外环）状态；只在 s_target_mutex 内读写。
 static bool s_pos_servo[DM_LINK_MAX_AXES];
@@ -89,6 +93,8 @@ static volatile bool s_mitpos_zero_verified[DM_LINK_MAX_AXES];
 // 周期（约 25ms）触发本轴安全停止，防止速度环/力矩指令导致失控。
 #define ACTUAL_SPEED_LIMIT_FACTOR 1.5f
 #define ACTUAL_SPEED_ABORT_CYCLES 5u
+// 组位置保持/轨迹的跟随误差上限；超过则整组故障撤销。占位默认值。
+#define GROUP_POSITION_ERROR_LIMIT_RAD 0.35f
 static volatile uint32_t s_overspeed_streak[DM_LINK_MAX_AXES];
 
 static float pos_wrap_delta(float dp, float pmax)
@@ -156,6 +162,13 @@ static void axis_unlock(void)
     xSemaphoreGiveRecursive(s_axis_mutex);
 }
 
+// 调用方应持有 s_target_mutex（或处在目标提交流程中）。
+static void group_position_invalidate_locked(void)
+{
+    s_group_position_active = false;
+    s_group_session++;
+}
+
 static bool link_ready(void)
 {
     return s_motor_mutex != NULL && s_axis_count > 0;
@@ -207,6 +220,9 @@ static void force_safe_stop(uint8_t axis, const char *reason)
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     memset(&s_axes[axis].target, 0, sizeof(s_axes[axis].target));
     s_pos_servo[axis] = false;
+    if (s_group_active_mask != 0 || s_group_position_active) {
+        group_position_invalidate_locked();
+    }
     xSemaphoreGive(s_target_mutex);
 
     // 反馈故障/超时路径也必须真正发送失能帧，不能只清本机标志。
@@ -396,6 +412,7 @@ static void ctrl_task(void *arg)
             }
             if (group_fault) {
                 s_group_fault_latched = true;
+                group_position_invalidate_locked();
                 for (uint8_t axis = 0; axis < s_axis_count; axis++) {
                     if (s_group_active_mask & (1u << axis)) {
                         need_disable[axis] = true;
@@ -498,6 +515,40 @@ static void ctrl_task(void *arg)
                     ESP_LOGE(TAG,
                              "轴%u: MIT位置实验安全撤销(%s)，清除目标并发送失能帧",
                              (unsigned)axis, why);
+                }
+            }
+
+            if (s_group_position_active &&
+                (s_group_active_mask & (1u << axis))) {
+                const char *why = NULL;
+                int64_t now_gp = esp_timer_get_time();
+                if (estop_latched_load() || estop_request_load()) {
+                    why = "急停";
+                } else if (!online_fb || !enabled || fb_err_fb != 1) {
+                    why = "离线/失能/故障";
+                } else if (last_fb == 0 || (now_gp - last_fb) > 150000) {
+                    why = "反馈不新鲜";
+                } else {
+                    float err = pos_wrap_delta(s_axes[axis].target.p_des - pos_fb,
+                                               pmax_fb);
+                    if (fabsf(err) > GROUP_POSITION_ERROR_LIMIT_RAD) {
+                        why = "组位置跟随误差超限";
+                    }
+                }
+                if (why != NULL) {
+                    s_group_fault_latched = true;
+                    group_position_invalidate_locked();
+                    for (uint8_t ga = 0; ga < s_axis_count; ga++) {
+                        if (s_group_active_mask & (1u << ga)) {
+                            need_disable[ga] = true;
+                            memset(&s_axes[ga].target, 0,
+                                   sizeof(s_axes[ga].target));
+                            s_pos_servo[ga] = false;
+                        }
+                    }
+                    ESP_LOGE(TAG,
+                             "轴%u: 组位置安全撤销(%s)，整组 mask=0x%02X 清除目标",
+                             (unsigned)axis, why, (unsigned)s_group_active_mask);
                 }
             }
 
@@ -973,6 +1024,9 @@ static bool dm_link_disable_axis(uint8_t axis)
         snprintf(s_mitpos_reason[axis], sizeof(s_mitpos_reason[axis]),
                  "外部失能");
     }
+    if (s_group_active_mask != 0 || s_group_position_active) {
+        group_position_invalidate_locked();
+    }
     xSemaphoreGive(s_motor_mutex);
     xSemaphoreGive(s_target_mutex);
 
@@ -1010,6 +1064,7 @@ void dm_link_estop_all(void)
 
     s_group_active_mask = 0;
     s_group_fault_latched = false;
+    group_position_invalidate_locked();
     // 先取得轴锁和整轮目标锁，再置锁存位；这样急停生效前已经进入
     // 控制周期的那一帧可以完成，但锁存之后 ctrl_task 不能再发送新帧。
     // axis_lock 同时阻止 enable/disable 与急停交错。
@@ -1203,9 +1258,10 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
 
     xSemaphoreTake(s_target_mutex, portMAX_DELAY);
     set_target_axis_locked(axis, p_des, v_des, kp, kd, t_ff);
-    xSemaphoreGive(s_target_mutex);
     s_group_active_mask = 0;
     s_group_fault_latched = false;
+    group_position_invalidate_locked();
+    xSemaphoreGive(s_target_mutex);
     axis_unlock();
 }
 
@@ -1279,6 +1335,7 @@ bool dm_link_enable_all(char *msg, size_t msg_len)
     }
     s_group_active_mask = 0;
     s_group_fault_latched = false;
+    group_position_invalidate_locked();
     if (estop_latched_load() || estop_request_load()) {
         snprintf(msg, msg_len, "组使能拒绝: 急停锁存/请求中");
         return false;
@@ -1327,6 +1384,7 @@ bool dm_link_disable_all(char *msg, size_t msg_len)
     bool all_ok = true;
     s_group_active_mask = 0;
     s_group_fault_latched = false;
+    group_position_invalidate_locked();
     uint8_t failed = 0xFF;
     for (uint8_t axis = 0; axis < s_axis_count; axis++) {
         if (!dm_link_disable_axis(axis)) {
@@ -1362,6 +1420,7 @@ bool dm_link_stop_all(char *msg, size_t msg_len)
     }
     s_group_active_mask = 0;
     s_group_fault_latched = false;
+    group_position_invalidate_locked();
     xSemaphoreGive(s_target_mutex);
     snprintf(msg, msg_len, "全部 %u 轴速度目标已归零（保持使能）", (unsigned)s_axis_count);
     return true;
@@ -1416,6 +1475,13 @@ bool dm_link_set_group_target(const dm_link_group_target_t *target,
         snprintf(msg, msg_len, "组目标拒绝: 急停锁存/请求中");
         return false;
     }
+    if (s_group_active_mask != 0 && s_group_active_mask != target->mask) {
+        axis_unlock();
+        snprintf(msg, msg_len,
+                 "组目标拒绝: 已有组目标 mask=0x%02X，换 mask 前先 all stop",
+                 (unsigned)s_group_active_mask);
+        return false;
+    }
     float v_clamped[DM_LINK_MAX_AXES] = {0};
     for (uint8_t axis = 0; axis < s_axis_count; axis++) {
         if (!(target->mask & (1u << axis))) continue;
@@ -1428,6 +1494,11 @@ bool dm_link_set_group_target(const dm_link_group_target_t *target,
                      (unsigned)axis, m.online ? "yes" : "no",
                      m.ranges_ok ? "yes" : "no", m.enabled ? "yes" : "no",
                      (unsigned)m.fb_err);
+            return false;
+        }
+        if (s_mitpos_active[axis]) {
+            axis_unlock();
+            snprintf(msg, msg_len, "组目标拒绝: 轴%u 正在单轴位置实验", (unsigned)axis);
             return false;
         }
         float p = target->p[axis], v = target->v[axis];
@@ -1463,9 +1534,11 @@ bool dm_link_set_group_target(const dm_link_group_target_t *target,
                                    0.0f, target->kd[axis], target->t_ff[axis]);
         }
     }
-    xSemaphoreGive(s_target_mutex);
     s_group_active_mask = target->mask;
     s_group_fault_latched = false;
+    s_group_position_active = false;
+    s_group_session++;
+    xSemaphoreGive(s_target_mutex);
     axis_unlock();
     snprintf(msg, msg_len, "组目标已提交: mask=0x%02X", (unsigned)target->mask);
     return true;
@@ -1485,6 +1558,190 @@ const char *dm_link_group_state_name(dm_link_group_state_t state)
 uint8_t dm_link_get_group_mask(void)
 {
     return s_group_active_mask;
+}
+
+bool dm_link_get_position_verified(uint8_t axis)
+{
+    return axis < s_axis_count && s_mitpos_zero_verified[axis];
+}
+
+bool dm_link_set_group_position(const dm_link_group_target_t *target,
+                                uint32_t *session_out,
+                                char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0 || !target) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "组位置拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    if (target->mask == 0) {
+        snprintf(msg, msg_len, "组位置拒绝: mask=0");
+        return false;
+    }
+    for (uint8_t axis = 0; axis < DM_LINK_MAX_AXES; axis++) {
+        if ((target->mask & (1u << axis)) && axis >= s_axis_count) {
+            snprintf(msg, msg_len, "组位置拒绝: mask 包含不存在的轴%u", (unsigned)axis);
+            return false;
+        }
+    }
+    if (estop_latched_load() || estop_request_load()) {
+        snprintf(msg, msg_len, "组位置拒绝: 急停锁存/请求中");
+        return false;
+    }
+    if (s_group_fault_latched) {
+        snprintf(msg, msg_len, "组位置拒绝: 组故障锁存中，先 all stop / all disable");
+        return false;
+    }
+    if (s_group_active_mask != 0 && s_group_active_mask != target->mask) {
+        snprintf(msg, msg_len,
+                 "组位置拒绝: 已有组目标 mask=0x%02X，换 mask 前先 all stop",
+                 (unsigned)s_group_active_mask);
+        return false;
+    }
+    uint32_t entry_session = s_group_session;
+
+    // 阻塞读取放在 axis_lock 外；随后提交时再复核一次关键状态。
+    int64_t now = esp_timer_get_time();
+    float pm_snapshot[DM_LINK_MAX_AXES] = {0};
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(target->mask & (1u << axis))) continue;
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.ranges_ok || !m.enabled || m.fb_err != 1 ||
+            m.last_fb_time_us == 0 || (now - m.last_fb_time_us) > 150000) {
+            snprintf(msg, msg_len,
+                     "组位置拒绝: 轴%u 必须在线、量程确认、已使能、fb_err=1且反馈新鲜",
+                     (unsigned)axis);
+            return false;
+        }
+        if (!s_mitpos_zero_verified[axis]) {
+            snprintf(msg, msg_len,
+                     "组位置拒绝: 轴%u 尚未完成写侧零位自检；先 mitpos target=current",
+                     (unsigned)axis);
+            return false;
+        }
+        float p = target->p[axis], v = target->v[axis];
+        float kp = target->kp[axis], kd = target->kd[axis], tff = target->t_ff[axis];
+        if (!isfinite(p) || !isfinite(v) || !isfinite(kp) || !isfinite(kd) ||
+            !isfinite(tff) || kp < 0.1f || kp > 10.0f || kd < 0.05f || kd > 5.0f ||
+            fabsf(p) > m.p_max - 0.05f || fabsf(tff) > m.t_max) {
+            snprintf(msg, msg_len,
+                     "组位置拒绝: 轴%u 参数/限幅非法(kp 0.1~10, kd 0.05~5, |tff|<=TMAX, |p|<PMAX)",
+                     (unsigned)axis);
+            return false;
+        }
+        uint8_t raw[4];
+        if (!dm_link_reg_read_raw_axis(axis, DM_RID_PM, raw)) {
+            snprintf(msg, msg_len, "组位置拒绝: 轴%u 读取 p_m 失败", (unsigned)axis);
+            return false;
+        }
+        memcpy(&pm_snapshot[axis], raw, sizeof(pm_snapshot[axis]));
+        if (!isfinite(pm_snapshot[axis]) ||
+            fabsf(pm_snapshot[axis] - m.pos) > 0.05f) {
+            snprintf(msg, msg_len,
+                     "组位置拒绝: 轴%u p_m=%.3f 与反馈pos=%.3f 不同坐标",
+                     (unsigned)axis, (double)pm_snapshot[axis], (double)m.pos);
+            return false;
+        }
+        if (s_mitpos_active[axis]) {
+            snprintf(msg, msg_len, "组位置拒绝: 轴%u 正在单轴位置实验", (unsigned)axis);
+            return false;
+        }
+    }
+
+    axis_lock();
+    if (estop_latched_load() || estop_request_load() || s_group_fault_latched ||
+        s_group_session != entry_session) {
+        axis_unlock();
+        snprintf(msg, msg_len, "组位置拒绝: 提交前状态改变(急停/组故障/组会话已更换)");
+        return false;
+    }
+    now = esp_timer_get_time();
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(target->mask & (1u << axis))) continue;
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.ranges_ok || !m.enabled || m.fb_err != 1 ||
+            m.last_fb_time_us == 0 || (now - m.last_fb_time_us) > 150000 ||
+            !s_mitpos_zero_verified[axis] || s_mitpos_active[axis] ||
+            fabsf(pm_snapshot[axis] - m.pos) > 0.05f) {
+            axis_unlock();
+            snprintf(msg, msg_len, "组位置拒绝: 轴%u 提交前变为未就绪/坐标变化",
+                     (unsigned)axis);
+            return false;
+        }
+    }
+
+    uint32_t session = 0;
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(target->mask & (1u << axis))) continue;
+        set_target_axis_locked(axis, target->p[axis], target->v[axis],
+                               target->kp[axis], target->kd[axis], target->t_ff[axis]);
+    }
+    s_group_active_mask = target->mask;
+    s_group_fault_latched = false;
+    s_group_position_active = true;
+    session = ++s_group_session;
+    xSemaphoreGive(s_target_mutex);
+    axis_unlock();
+    if (session_out) *session_out = session;
+    snprintf(msg, msg_len,
+             "组位置已提交: mask=0x%02X session=%u（MIT kp>0，持续保持，不自动失能）",
+             (unsigned)target->mask, (unsigned)session);
+    return true;
+}
+
+bool dm_link_update_group_position(const dm_link_group_target_t *target,
+                                   uint32_t session,
+                                   char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0 || !target) return false;
+    if (!link_ready() || target->mask == 0) {
+        snprintf(msg, msg_len, "组位置更新拒绝: 未初始化或 mask=0");
+        return false;
+    }
+    if (estop_latched_load() || estop_request_load()) {
+        snprintf(msg, msg_len, "组位置更新拒绝: 急停");
+        return false;
+    }
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(target->mask & (1u << axis))) continue;
+        if (!isfinite(target->p[axis]) || !isfinite(target->v[axis]) ||
+            !isfinite(target->kp[axis]) || !isfinite(target->kd[axis]) ||
+            !isfinite(target->t_ff[axis]) ||
+            target->kp[axis] < 0.1f || target->kp[axis] > 10.0f ||
+            target->kd[axis] < 0.05f || target->kd[axis] > 5.0f) {
+            snprintf(msg, msg_len, "组位置更新拒绝: 参数非法");
+            return false;
+        }
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        int64_t now = esp_timer_get_time();
+        if (!m.online || !m.ranges_ok || !m.enabled || m.fb_err != 1 ||
+            m.last_fb_time_us == 0 || (now - m.last_fb_time_us) > 150000 ||
+            fabsf(target->p[axis]) > m.p_max - 0.05f ||
+            fabsf(target->t_ff[axis]) > m.t_max ||
+            fabsf(target->v[axis]) > s_spin_limit) {
+            snprintf(msg, msg_len, "组位置更新拒绝: 轴%u 状态/限幅/新鲜度非法",
+                     (unsigned)axis);
+            return false;
+        }
+    }
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    if (!s_group_position_active || s_group_session != session ||
+        s_group_active_mask != target->mask || s_group_fault_latched) {
+        xSemaphoreGive(s_target_mutex);
+        snprintf(msg, msg_len, "组位置更新拒绝: 会话/组目标已改变或故障");
+        return false;
+    }
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(target->mask & (1u << axis))) continue;
+        set_target_axis_locked(axis, target->p[axis], target->v[axis],
+                               target->kp[axis], target->kd[axis], target->t_ff[axis]);
+    }
+    xSemaphoreGive(s_target_mutex);
+    return true;
 }
 
 dm_link_group_state_t dm_link_get_group_state(void)
@@ -2842,6 +3099,7 @@ bool dm_link_run_turns_all_test_speeds(float turns, const float *speeds,
     }
     s_group_active_mask = 0;
     s_group_fault_latched = false;
+    group_position_invalidate_locked();
 
     const float target_rad = turns * 6.2831853f;
     float prev_pos[DM_LINK_MAX_AXES] = {0};

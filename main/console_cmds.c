@@ -1,5 +1,6 @@
 #include "console_cmds.h"
 #include "dm_link.h"
+#include "arm.h"
 #include "config_store.h"
 #include "trajectory.h"
 #include "telemetry.h"
@@ -20,6 +21,11 @@ static const char *HELP_TEXT =
     "  pm [axis]            只读诊断：读驱动器0x50 p_m并与反馈pos对比\n"
     "  pmax [value] [save]  失能配置：查看/修改PMAX；save写驱动器Flash\n"
     "  reprobe              电机重新上电后重新探测当前轴量程/模式\n"
+    "  arm calibrate         四轴失能/零位自检后打开运动准入（默认关闭）\n"
+    "  arm status|cfg       四轴机械臂默认配置/当前状态（需4轴配置）\n"
+    "  arm hold p0 p1 p2 p3 四轴MIT位置持续保持（绝对p_m，不自动失能）\n"
+    "  arm move p0 p1 p2 p3 [ms] 四轴quintic位置轨迹（异步，结束时保持）\n"
+    "  arm sethome / arm home [ms] 记录当前四轴p_m为home / 回home轨迹\n"
     "  mitpos <target> [kp] [kd] [ms]  异步受控单轴MIT位置实验（需先enable）\n"
     "  axis [n]             查看/选择当前轴；axis add/count/cfg/kp/kd 配置多轴（add/count 写 NVS 后需重启生效；kp/kd 可写 axis kp [n] <v>）\n"
     "  enable               发送使能帧（量程/模式未确认时会被拒绝）\n"
@@ -87,6 +93,7 @@ typedef enum {
     JOB_TURNS_ALL,
     JOB_PLAY,
     JOB_MITPOS,
+    JOB_ARM_MOVE,
 } motion_job_kind_t;
 
 typedef struct {
@@ -110,6 +117,7 @@ static const char *motion_job_name(motion_job_kind_t kind)
     case JOB_TURNS_ALL: return "turnsall";
     case JOB_PLAY: return "play";
     case JOB_MITPOS: return "mitpos";
+    case JOB_ARM_MOVE: return "armmove";
     default: return "none";
     }
 }
@@ -159,6 +167,12 @@ static void motion_task(void *arg)
                                             s_job.duration_ms,
                                             s_job.result, sizeof(s_job.result));
         break;
+    case JOB_ARM_MOVE: {
+        float target[ARM_JOINT_COUNT] = { s_job.f1, s_job.f2, s_job.f3, s_job.f4 };
+        ok = arm_move(target, s_job.duration_ms,
+                      s_job.result, sizeof(s_job.result));
+        break;
+    }
     default:
         snprintf(s_job.result, sizeof(s_job.result), "未知运动任务");
         break;
@@ -926,6 +940,171 @@ static int cmd_reprobe(int argc, char **argv)
     return ok ? 0 : 1;
 }
 
+static void arm_print_status(void)
+{
+    float home_check[ARM_JOINT_COUNT];
+    printf("机械臂: 需要%u轴，当前%u轴；组状态=%s；motion=%s；home_valid=%s\n",
+           (unsigned)ARM_JOINT_COUNT, (unsigned)dm_link_get_axis_count(),
+           dm_link_group_state_name(dm_link_get_group_state()),
+           arm_motion_enabled() ? "ON" : "OFF",
+           arm_get_home(home_check) ? "yes" : "no");
+    for (uint8_t i = 0; i < ARM_JOINT_COUNT; i++) {
+        arm_joint_cfg_t c;
+        arm_get_joint_cfg(i, &c);
+        printf("  J%u: soft=[%.2f,%.2f] home=%.2f kp=%.2f kd=%.2f tff=%.3f "
+               "vmax=%.2f amax=%.2f",
+               (unsigned)i, (double)c.soft_min, (double)c.soft_max,
+               (double)c.home, (double)c.kp, (double)c.kd, (double)c.t_ff,
+               (double)c.max_vel, (double)c.max_acc);
+        if (i < dm_link_get_axis_count()) {
+            dm_motor_t m;
+            dm_link_get_status_axis(i, &m);
+            uint8_t raw[4] = {0};
+            if (dm_link_reg_read_raw_axis(i, DM_RID_PM, raw)) {
+                float pm;
+                memcpy(&pm, raw, sizeof(pm));
+                printf(" p_m=%.3f pos=%.3f online=%s enabled=%s",
+                       (double)pm, (double)m.pos, m.online ? "yes" : "no",
+                       m.enabled ? "yes" : "no");
+            } else {
+                printf(" p_m=读取失败 pos=%.3f", (double)m.pos);
+            }
+        } else {
+            printf(" 未配置");
+        }
+        printf("\n");
+    }
+    printf("  注意: 软限位/kp/kd/t_ff/home 目前是占位默认值，未做真实机构标定\n");
+}
+
+static bool arm_parse_targets(int argc, char **argv, int first, float target[ARM_JOINT_COUNT])
+{
+    if (argc < first + ARM_JOINT_COUNT) return false;
+    for (int i = 0; i < ARM_JOINT_COUNT; i++) {
+        if (!parse_float_strict(argv[first + i], &target[i])) return false;
+    }
+    return true;
+}
+
+static bool arm_parse_duration(const char *s, uint32_t *out)
+{
+    if (!s || !*s || !out) return false;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < 0 || v > 60000) return false;
+    if (v != 0 && v < 200) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+static int cmd_arm(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("用法: arm status|cfg|calibrate | arm hold <p0> <p1> <p2> <p3> | "
+               "arm move <p0> <p1> <p2> <p3> [ms] | arm sethome | arm home [ms]\n");
+        return 1;
+    }
+    if (strcmp(argv[1], "status") == 0 || strcmp(argv[1], "cfg") == 0) {
+        if (argc != 2) {
+            printf("用法: arm status\n");
+            return 1;
+        }
+        arm_print_status();
+        return 0;
+    }
+    if (strcmp(argv[1], "calibrate") == 0) {
+        if (argc != 2) {
+            printf("用法: arm calibrate（四轴失能、每个轴零位自检通过后）\n");
+            return 1;
+        }
+        if (motion_reject_if_busy()) return 1;
+        char msg[224];
+        bool ok = arm_calibrate(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "sethome") == 0) {
+        if (argc != 2) {
+            printf("用法: arm sethome（四轴失能，手动放在机械home后执行）\n");
+            return 1;
+        }
+        if (motion_reject_if_busy()) return 1;
+        char msg[192];
+        bool ok = arm_set_home_current(msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "hold") == 0) {
+        if (argc != 2 + ARM_JOINT_COUNT) {
+            printf("用法: arm hold <p0> <p1> <p2> <p3>（绝对p_m，持续保持，不自动失能）\n");
+            return 1;
+        }
+        float target[ARM_JOINT_COUNT];
+        if (!arm_parse_targets(argc, argv, 2, target)) {
+            printf("参数非法: 四个目标都必须是有限数字\n");
+            return 1;
+        }
+        if (motion_reject_if_busy()) return 1;
+        char msg[192];
+        bool ok = arm_hold(target, msg, sizeof(msg));
+        printf("%s\n", msg);
+        return ok ? 0 : 1;
+    }
+    if (strcmp(argv[1], "move") == 0) {
+        if (argc != 2 + ARM_JOINT_COUNT && argc != 3 + ARM_JOINT_COUNT) {
+            printf("用法: arm move <p0> <p1> <p2> <p3> [duration_ms]（异步轨迹，结束时保持）\n");
+            return 1;
+        }
+        float target[ARM_JOINT_COUNT];
+        if (!arm_parse_targets(argc, argv, 2, target)) {
+            printf("参数非法: 四个目标都必须是有限数字\n");
+            return 1;
+        }
+        uint32_t dur = 0;
+        if (argc == 3 + ARM_JOINT_COUNT && !arm_parse_duration(argv[6], &dur)) {
+            printf("参数非法: duration_ms 必须是 0 或 200~60000 的整数\n");
+            return 1;
+        }
+        if (motion_reject_if_busy()) return 1;
+        s_job.f1 = target[0];
+        s_job.f2 = target[1];
+        s_job.f3 = target[2];
+        s_job.f4 = target[3];
+        s_job.duration_ms = dur;
+        if (!motion_job_start(JOB_ARM_MOVE)) return 1;
+        printf("armmove: 已启动四轴轨迹（绝对p_m，默认kp/kd/tff占位）；"
+               "job 查看结果，estop 可立即停止\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "home") == 0) {
+        if (argc > 3) {
+            printf("用法: arm home [duration_ms]\n");
+            return 1;
+        }
+        float home[ARM_JOINT_COUNT];
+        if (!arm_get_home(home)) {
+            printf("拒绝: home 尚未记录；先在机械home位置失能执行 arm sethome\n");
+            return 1;
+        }
+        uint32_t dur = 0;
+        if (argc == 3 && !arm_parse_duration(argv[2], &dur)) {
+            printf("参数非法: duration_ms 必须是 0 或 200~60000 的整数\n");
+            return 1;
+        }
+        if (motion_reject_if_busy()) return 1;
+        s_job.f1 = home[0];
+        s_job.f2 = home[1];
+        s_job.f3 = home[2];
+        s_job.f4 = home[3];
+        s_job.duration_ms = dur;
+        if (!motion_job_start(JOB_ARM_MOVE)) return 1;
+        printf("armmove: 已启动回home轨迹；job 查看结果，estop 可立即停止\n");
+        return 0;
+    }
+    printf("未知 arm 子命令\n");
+    return 1;
+}
+
 static int cmd_mitpos(int argc, char **argv)
 {
     if (motion_reject_if_busy()) {
@@ -1565,6 +1744,7 @@ void console_cmds_register(void)
     register_cmd("pm", "pm [axis] 读取驱动器0x50 p_m并与反馈pos对比", &cmd_pm);
     register_cmd("pmax", "pmax [value] [save] 失能修改PMAX，save写Flash", &cmd_pmax);
     register_cmd("reprobe", "reprobe 重新读取当前轴量程/模式", &cmd_reprobe);
+    register_cmd("arm", "arm status|hold|move|sethome|home 四轴机械臂MIT位置", &cmd_arm);
     register_cmd("mitpos", "mitpos <target_pm> [kp] [kd] [ms] 异步受控单轴MIT位置实验", &cmd_mitpos);
     register_cmd("axis", "axis [n]|count|add|cfg|kp [n]|kd [n] 多轴配置/选择", &cmd_axis);
     register_cmd("enable", "发送使能帧", &cmd_enable);
