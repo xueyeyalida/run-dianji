@@ -52,7 +52,7 @@ static const char *HELP_TEXT =
     "  gain <kp> <kd> [tff]  只改当前目标的增益/前馈，保留p/v\n"
     "  sine <amp> <freq_hz> <duration_s> [kp] [kd] [tff] 位置正弦（暂时封禁）\n"
     "                       异步安全位置正弦测试；自动使能，结束自动清零失能\n"
-    "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能（默认 speed=0.3 rad/s）\n"
+    "  turns <n> [speed]    异步速度模式转 n 圈，自动停止失能；speed可负=反向（默认0.3）\n"
     "  turnsall <n> [speed] [speed...] 所有轴同时多圈；缺省0.3同速，逐轴速度可正可负（数量=轴数）\n"
     "  teach start|stop|status|clear|save|load|erase  单轴示教记录/Flash持久化（失能下 50Hz）\n"
     "  play [kp] [kd]       回放示教轨迹（默认用当前轴 NVS kp/kd，未配置为 5.0/0.5；以当前位置为原点，需在示教起点0.2rad内）\n"
@@ -1764,13 +1764,14 @@ static int cmd_turns(int argc, char **argv)
                (double)SAFE_TURN_MIN_TURNS, (double)SAFE_TURN_MAX_TURNS);
         return 1;
     }
-    if (speed < 0.05f || speed > dm_link_get_spin_limit()) {
-        printf("拒绝: 速度必须在 0.05~%.3f rad/s 之间\n",
+    float speed_abs = fabsf(speed);
+    if (speed_abs < 0.05f || speed_abs > dm_link_get_spin_limit()) {
+        printf("拒绝: 速度绝对值必须在 0.05~%.3f rad/s 之间\n",
                (double)dm_link_get_spin_limit());
         return 1;
     }
 
-    float est_s = turns * 6.2831853f / speed;
+    float est_s = turns * 6.2831853f / speed_abs;
     float timeout_s = est_s * 3.0f + 5.0f;
     if (timeout_s > (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f) {
         timeout_s = (float)SAFE_TURN_MAX_DURATION_MS / 1000.0f;

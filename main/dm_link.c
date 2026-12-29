@@ -3039,9 +3039,10 @@ bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
                  (double)SAFE_TURN_MIN_TURNS, (double)SAFE_TURN_MAX_TURNS);
         return false;
     }
-    if (speed_rad_s < 0.05f || speed_rad_s > dm_link_get_spin_limit()) {
+    float speed_abs = fabsf(speed_rad_s);
+    if (speed_abs < 0.05f || speed_abs > dm_link_get_spin_limit()) {
         snprintf(msg, msg_len,
-                 "拒绝多圈测试: 速度必须在 0.05~%.3f rad/s 之间",
+                 "拒绝多圈测试: 速度绝对值必须在 0.05~%.3f rad/s 之间",
                  (double)dm_link_get_spin_limit());
         return false;
     }
@@ -3066,6 +3067,7 @@ bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
     }
 
     const float target_rad = turns * 2.0f * 3.14159265358979323846f;
+    const float dir = (speed_rad_s >= 0.0f) ? 1.0f : -1.0f;
     const float p_span = 2.0f * m.p_max;
     const int64_t start_us = esp_timer_get_time();
     const int64_t timeout_us = (int64_t)timeout_ms * 1000;
@@ -3120,7 +3122,7 @@ bool dm_link_run_turn_test(float turns, float speed_rad_s, uint32_t timeout_ms,
             if (dp > m.p_max) dp -= p_span;
             if (dp < -m.p_max) dp += p_span;
         }
-        total_rad += dp;
+        total_rad += dp * dir;
         prev_pos = m.pos;
     }
 

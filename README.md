@@ -486,6 +486,46 @@ python telemetry_plot.py --history        # 弹窗选择历史 CSV
 
 实时曲线窗口增加了异常保护：单帧刷新异常不会退出；如果绘图窗口被意外销毁，会保留串口/遥测线程并自动重开，只有手动关闭窗口才真正退出。GUI 模式没有终端窗口；`--gui` 的命令输入和日志都在曲线窗口内。
 
+### 单圈测试脚本
+
+`one_turn_test.py` 用于选择电机后自动跑一圈并保存CSV：
+
+```text
+选择串口
+选择轴号0..7
+输入速度0.05..0.50 rad/s
+选择正方向/反方向
+```
+
+启动后脚本发送：
+
+```text
+axis N
+log on
+turns 1 +/-speed
+```
+
+结束后自动保存：
+
+```text
+one_turn_logs/one_turn_axisN_pos|neg_speed_timestamp.csv
+one_turn_logs/..._meta.txt
+```
+
+CSV 与监视器格式一致，可用监视器的历史回放打开。启动方式：
+
+```powershell
+python one_turn_test.py
+```
+
+或者双击：
+
+```text
+one_turn_test_launch.bat
+```
+
+注意：脚本会占用串口，运行时先关闭当前监视器。`turns` 现在支持带符号速度，反向需要烧录本版固件；现有旧固件反向会被拒绝。
+
 ### 发送目标（串口 / API 中转站 / 本机 DSH）
 
 GUI 左侧“发送到”单选项决定底部输入框把内容发到哪里：
