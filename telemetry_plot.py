@@ -601,8 +601,13 @@ class LivePlot:
                 "ylabel": "kp / kd",
             },
             "四轴重力/受力": {
-                "lines": [line for axis in range(MULTI_AXIS_COUNT)
-                          for line in self.multi_axis_lines[axis]],
+                "lines": [
+                    (self.multi_axis_lines[axis][0], f"轴{axis}受力 torque")
+                    for axis in range(MULTI_AXIS_COUNT)
+                ] + [
+                    (self.multi_axis_lines[axis][1], f"轴{axis}重力补偿 t_ff")
+                    for axis in range(MULTI_AXIS_COUNT)
+                ],
                 "data": [],
                 "ylabel": "力矩 (N·m)  /  重力补偿 t_ff (N·m)",
                 "multi": True,
