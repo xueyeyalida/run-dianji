@@ -39,6 +39,7 @@ import argparse
 import csv
 import ctypes
 import datetime
+import json
 import math
 import os
 import queue
@@ -286,6 +287,101 @@ def choose_serial_port_gui():
 
 ONE_TURN_MIN_SPEED = 0.05
 ONE_TURN_MAX_SPEED = 0.50
+INERTIA_CONFIG_FILE = "inertia_config.json"
+ALPHA_FILTER_TAU_S = 0.05  # 角加速度一阶低通，避免200Hz速度差分噪声
+
+
+def load_inertia_values():
+    """读取每轴等效惯量J(kg·m²)；未配置则为0。"""
+    values = [0.0] * MAX_AXES
+    try:
+        path = os.path.join(os.getcwd(), INERTIA_CONFIG_FILE)
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            raw = raw.get("J", [])
+        for i, value in enumerate(raw[:MAX_AXES]):
+            v = float(value)
+            if math.isfinite(v) and v >= 0.0:
+                values[i] = v
+    except Exception:
+        pass
+    return values
+
+
+def save_inertia_values(values):
+    path = os.path.join(os.getcwd(), INERTIA_CONFIG_FILE)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"unit": "kg*m^2", "axis": "J",
+                   "J": [float(v) for v in values[:MAX_AXES]]}, f,
+                  ensure_ascii=False, indent=2)
+
+
+def ask_inertia_values(parent, values, default_axis=0):
+    """每轴等效惯量J输入窗口；J·α由监视器实时计算。"""
+    if tk is None:
+        return None
+    top = tk.Toplevel(parent)
+    top.title("惯量设置 J")
+    top.geometry("620x600")
+    top.minsize(580, 560)
+    top.resizable(True, True)
+    top.transient(parent)
+    top.grab_set()
+    font = ("Microsoft YaHei UI", 11)
+
+    tk.Label(top, text="每轴等效惯量 J（kg·m²）", font=font).pack(
+        anchor="w", padx=18, pady=(14, 4))
+    tk.Label(top, text="运动惯量力矩 = J·α；α 由速度差分并低通滤波得到。",
+             fg="#555555", font=font, wraplength=570,
+             justify="left").pack(anchor="w", padx=18, pady=(0, 10))
+
+    row_frame = tk.Frame(top)
+    row_frame.pack(fill="both", expand=True, padx=18)
+    vars_ = []
+    for axis in range(MAX_AXES):
+        r, c = divmod(axis, 2)
+        tk.Label(row_frame, text=f"轴{axis}", font=font).grid(
+            row=r, column=c * 2, sticky="e", padx=(8, 4), pady=8)
+        var = tk.StringVar(value=f"{values[axis] if axis < len(values) else 0.0:.6f}")
+        vars_.append(var)
+        tk.Entry(row_frame, textvariable=var, width=14, font=font).grid(
+            row=r, column=c * 2 + 1, sticky="w", padx=(0, 20), pady=8)
+    for c in (1, 3):
+        row_frame.columnconfigure(c, weight=1)
+
+    error_var = tk.StringVar(value="")
+    tk.Label(top, textvariable=error_var, fg="#b00020", font=font).pack(
+        anchor="w", padx=18)
+
+    def on_ok():
+        out = []
+        for axis, var in enumerate(vars_):
+            try:
+                v = float(var.get())
+            except ValueError:
+                error_var.set(f"轴{axis} J 不是数字")
+                return
+            if not math.isfinite(v) or v < 0.0:
+                error_var.set(f"轴{axis} J 必须是非负有限数")
+                return
+            out.append(v)
+        result["values"] = out
+        top.destroy()
+
+    result = {"values": None}
+    btns = tk.Frame(top)
+    btns.pack(fill="x", padx=18, pady=(8, 14))
+    tk.Button(btns, text="取消", width=10, font=font,
+              command=top.destroy).pack(side="right")
+    tk.Button(btns, text="保存", width=10, font=font,
+              command=on_ok).pack(side="right", padx=8)
+    top.protocol("WM_DELETE_WINDOW", top.destroy)
+    top.bind("<Escape>", lambda _e: top.destroy())
+    top.bind("<Return>", lambda _e: on_ok())
+    top.focus_force()
+    top.wait_window()
+    return result["values"]
 
 
 def ask_one_turn_params(parent, default_axis=0):
@@ -827,11 +923,14 @@ class LivePlot:
         self.max_points = max_points
         self.selected_axis = 0
         self.axis_ids = [0]
+        self.inertia_j = load_inertia_values()
         self.axis_data = {}
         for axis in range(MAX_AXES):
             self.axis_data[axis] = {
                 key: deque(maxlen=max_points) for key in PLOT_SERIES
             }
+            self.axis_data[axis]["accel"] = deque(maxlen=max_points)
+            self.axis_data[axis]["jtorque"] = deque(maxlen=max_points)
         self._bind_axis(0)
 
         # 所有曲线都建在同一张大图上；切换时只显示当前通道。
@@ -845,6 +944,7 @@ class LivePlot:
         (self.l_err,) = self.ax.plot([], [], label="fb_err", drawstyle="steps-post", linewidth=1.6)
         (self.l_kp,) = self.ax.plot([], [], label="kp", linewidth=1.6)
         (self.l_kd,) = self.ax.plot([], [], label="kd", linewidth=1.6)
+        (self.l_jtorque,) = self.ax.plot([], [], label="J·α (N·m)", linewidth=1.6)
 
         # 四轴总览：每个电机一条实际受力(torque) + 一条重力补偿指令(t_ff)。
         # 目前固件没有重力模型时 t_ff 会是0；这里实时显示指令和反馈力矩，
@@ -901,6 +1001,12 @@ class LivePlot:
                 "lines": [(self.l_kp, "kp"), (self.l_kd, "kd")],
                 "data": ["kp", "kd"],
                 "ylabel": "kp / kd",
+            },
+            "运动惯量": {
+                "lines": [(self.l_jtorque, "J·α (N·m)"),
+                          (self.l_tor, "torque (N·m)")],
+                "data": ["jtorque", "torque"],
+                "ylabel": "运动惯量 J·α / 反馈力矩 (N·m)",
             },
             "四轴重力/受力": {
                 "lines": [
@@ -979,6 +1085,20 @@ class LivePlot:
         self.selected_axis = axis
         for key, dq in self.axis_data[axis].items():
             setattr(self, key, dq)
+
+    def set_inertia_values(self, values):
+        """更新每轴J，并重算已采样的J·α。"""
+        self.inertia_j = [float(v) for v in values[:MAX_AXES]]
+        while len(self.inertia_j) < MAX_AXES:
+            self.inertia_j.append(0.0)
+        for axis in range(MAX_AXES):
+            data = self.axis_data[axis]
+            data["jtorque"] = deque(
+                (self.inertia_j[axis] * a for a in data["accel"]),
+                maxlen=self.max_points)
+        self._bind_axis(self.selected_axis)
+        if self.t:
+            self.redraw()
 
     def _set_history_axis(self):
         self._history_rows = self._history_by_axis.get(self.selected_axis, [])
@@ -1182,6 +1302,12 @@ class LivePlot:
             self.txt_cur.set_text(
                 f"kp {self.kp[-1]:.3f}   kd {self.kd[-1]:.3f}   "
                 f"t_ff {self.t_ff[-1]:.3f} N·m")
+        elif self.selected == "运动惯量":
+            J = self.inertia_j[self.selected_axis]
+            self.txt_cur.set_text(
+                f"J {J:.6f} kg·m²   α {self.accel[-1]:+.3f} rad/s²\n"
+                f"J·α {self.jtorque[-1]:+.4f} N·m   "
+                f"torque {torque:+.4f} N·m")
         else:
             self.txt_cur.set_text(
                 f"fb_err {err:.0f} | online {'Y' if online else 'N'} | "
@@ -1236,6 +1362,17 @@ class LivePlot:
             data["t"].append(tsec)
             for key in PLOT_SERIES[1:]:
                 data[key].append(d[key])
+            # 角加速度：速度差分 + 一阶低通。J·α由当前J实时算出。
+            alpha = 0.0
+            if len(data["t"]) >= 2:
+                dt = data["t"][-1] - data["t"][-2]
+                if 0.0005 <= dt <= 0.2:
+                    raw_alpha = (data["vel"][-1] - data["vel"][-2]) / dt
+                    prev_alpha = data["accel"][-2] if len(data["accel"]) >= 2 else 0.0
+                    alpha = prev_alpha + (raw_alpha - prev_alpha) * (
+                        dt / (ALPHA_FILTER_TAU_S + dt))
+            data["accel"].append(alpha)
+            data["jtorque"].append(self.inertia_j[axis] * alpha)
             if d["fb_err"] >= 5:
                 print(f"[警告] 轴{axis} 反馈故障码 fb_err={d['fb_err']:.0f} @ t={tsec:.2f}s")
 
@@ -1253,6 +1390,7 @@ class LivePlot:
         self.l_err.set_data(t, list(self.fb_err))
         self.l_kp.set_data(t, list(self.kp))
         self.l_kd.set_data(t, list(self.kd))
+        self.l_jtorque.set_data(t, list(self.jtorque))
 
         # 四轴总览始终更新，不依赖当前选择的单轴通道。
         for axis in range(MULTI_AXIS_COUNT):
@@ -1398,6 +1536,26 @@ def run_live(port, baud, csv_path, gui_mode=False):
 
                 ai_btn.on_clicked(on_ai_settings)
 
+                def on_inertia_settings(_event, plot=plot, reader=reader):
+                    try:
+                        parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+                        values = ask_inertia_values(parent, plot.inertia_j,
+                                                    plot.selected_axis)
+                    except Exception as exc:  # noqa: BLE001
+                        reader.push_log(f"[惯量设置] {exc}")
+                        return
+                    if values is None:
+                        return
+                    try:
+                        plot.set_inertia_values(values)
+                        save_inertia_values(values)
+                        reader.push_log(
+                            "[惯量] J已保存: "
+                            + ", ".join(f"轴{i}={v:.6f}" for i, v in enumerate(values)
+                                        if v > 0.0))
+                    except Exception as exc:  # noqa: BLE001
+                        reader.push_log(f"[惯量设置失败] {exc}")
+
                 def on_submit(text, reader=reader, box=cmd_box, plot=plot):
                     if not text.strip():
                         return
@@ -1432,6 +1590,7 @@ def run_live(port, baud, csv_path, gui_mode=False):
                     ("全部失能", "all disable"),
                     ("全部停止", "all stop"),
                     ("急停", "estop"),
+                    ("惯量设置", "__inertia__"),
                     ("单圈测试", "__one_turn__"),
                 ]
                 plot.group_buttons = []
@@ -1446,6 +1605,8 @@ def run_live(port, baud, csv_path, gui_mode=False):
                         btn.on_clicked(
                             lambda _event, reader=reader, plot=plot:
                             start_builtin_one_turn(reader, plot))
+                    elif command == "__inertia__":
+                        btn.on_clicked(on_inertia_settings)
                     else:
                         btn.on_clicked(
                             lambda _event, reader=reader, command=command:
