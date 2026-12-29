@@ -449,13 +449,15 @@ axis,t_us,pos,vel,torque,t_mos,t_rotor,fb_err,online,enabled,p_des,v_des,kp,kd,t
 
 ```powershell
 pip install -r requirements.txt
-python telemetry_plot.py --port COM13
+python telemetry_plot.py                # 自动识别ESP32串口
+python telemetry_plot.py --port COM13   # 也可手动指定
 ```
 
-桌面快捷方式默认启动无终端的 **GUI 模式**（`telemetry_gui_launch.bat` → `telemetry_plot.py --gui --port COM13`）：直接在曲线窗口底部命令框输入固件命令并回车，例如 `log on`、`status`、`turns 2`、`enable`，不需要另开终端。关闭窗口才会退出；命令日志显示在命令框上方。终端模式仍可用：
+桌面快捷方式默认启动无终端的 **GUI 模式**（`telemetry_gui_launch.bat` → `telemetry_plot.py --gui`）：启动时优先自动识别唯一一个 ESP32 USB Serial/JTAG 串口；检测到多个或找不到时，会弹出串口选择窗口（可点“刷新”后再选）。可以直接在曲线窗口底部命令框输入固件命令并回车，例如 `log on`、`status`、`turns 2`、`enable`，不需要另开终端。关闭窗口才会退出；命令日志显示在命令框上方。终端模式仍可用：
 
 ```powershell
-python telemetry_plot.py --port COM13
+python telemetry_plot.py                # 自动识别
+python telemetry_plot.py --port COMx    # 手动指定
 ```
 
 GUI 模式连接串口成功后会自动发送 `log on`，直接开始 200Hz 记录和实时曲线；仍然可以输入 `log off` 或关闭窗口停止。终端模式默认不开启遥测，需要手动输入 `log on`。只有真正收到 `TEL2`（或兼容旧 `TEL`）数据后才会创建 CSV 文件，测试记录会保留在工程目录；顶部会显示所有已收到数据的轴摘要，左上角 **“显示轴（点击切换）”** 按钮在轴0/轴1/...之间循环，左侧单选按钮切换 位置/速度/力矩/温度/错误码/增益/**四轴重力/受力**/表盘，只放大显示当前选中轴的那一路曲线。关闭窗口会 `log off` 并保存带 `axis` 列的 CSV；之后可离线回放：

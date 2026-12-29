@@ -188,21 +188,100 @@ MAX_POINTS = 2000  # 实时窗口里最多保留的点数（约10秒@200Hz），
 MAX_HISTORY_POINTS = 20000  # 历史回放最多显示的点数；CSV 文件本身不受限制
 
 
+def _is_esp_serial_port(port):
+    """True for ESP32 native USB Serial/JTAG (or a likely Espressif port)."""
+    desc = (port.description or "").upper()
+    if getattr(port, "vid", None) == 0x303A:  # Espressif VID
+        return True
+    return ("ESP32" in desc or "JTAG" in desc or "USB 串行设备" in desc
+            or "USB SERIAL DEVICE" in desc or "USB SERIAL/JTAG" in desc)
+
+
 def find_serial_port():
     """自动搜索一个看起来像 ESP32 USB Serial/JTAG 的端口；找不到/有多个就返回 None。"""
     ports = list(serial.tools.list_ports.comports())
     if not ports:
         return None
+    esp_candidates = [p for p in ports if _is_esp_serial_port(p)]
+    if len(esp_candidates) == 1:
+        return esp_candidates[0].device
     candidates = [p for p in ports if "USB" in (p.description or "").upper()
                   or "JTAG" in (p.description or "").upper()
                   or "CDC" in (p.description or "").upper()]
-    pool = candidates if candidates else ports
+    pool = esp_candidates if esp_candidates else candidates
     if len(pool) == 1:
         return pool[0].device
-    print("检测到多个串口，请用 --port 明确指定其中一个:")
-    for p in pool:
+    print("检测到多个候选串口，将在GUI中让用户选择；也可用 --port 明确指定:")
+    for p in (pool or ports):
         print(f"  {p.device}  {p.description}")
     return None
+
+
+def choose_serial_port_gui():
+    """启动时选择串口。用于不同开发板/不同COM口，可刷新列表。"""
+    if tk is None:
+        return None
+    ports = list(serial.tools.list_ports.comports())
+
+    root = tk.Tk()
+    root.title("选择电机监测串口")
+    root.geometry("560x380")
+    root.resizable(False, False)
+    tk.Label(root, text="请选择当前开发板的串口：", anchor="w").pack(
+        fill="x", padx=12, pady=(12, 6))
+    listbox = tk.Listbox(root, font=("Consolas", 11), activestyle="dotbox")
+    listbox.pack(fill="both", expand=True, padx=12, pady=6)
+    info = tk.Label(root, text="", anchor="w", fg="#555555")
+    info.pack(fill="x", padx=12)
+
+    result = {"port": None}
+
+    def refresh(select_preferred=True):
+        listbox.delete(0, tk.END)
+        ports[:] = list(serial.tools.list_ports.comports())
+        if not ports:
+            listbox.insert(tk.END, "  未发现串口，请插好开发板并点击刷新")
+            info.configure(text="")
+            return
+        preferred = find_serial_port()
+        preferred_index = 0
+        for idx, port in enumerate(ports):
+            desc = port.description or ""
+            listbox.insert(tk.END, f"{port.device}    {desc}")
+            if preferred and port.device == preferred:
+                preferred_index = idx
+        listbox.selection_clear(0, tk.END)
+        listbox.selection_set(preferred_index)
+        listbox.activate(preferred_index)
+        info.configure(text="找到的候选会自动选中；多块板时请按设备管理器选择。")
+
+    def on_ok(_event=None):
+        if not ports:
+            return
+        selection = listbox.curselection()
+        if not selection:
+            return
+        result["port"] = ports[selection[0]].device
+        root.destroy()
+
+    def on_cancel(_event=None):
+        root.destroy()
+
+    def on_refresh():
+        refresh()
+
+    buttons = tk.Frame(root)
+    buttons.pack(fill="x", padx=12, pady=(4, 12))
+    tk.Button(buttons, text="刷新", width=10, command=on_refresh).pack(side="left")
+    tk.Button(buttons, text="取消", width=10, command=on_cancel).pack(side="right")
+    tk.Button(buttons, text="确定", width=10, command=on_ok).pack(side="right", padx=6)
+    listbox.bind("<Double-Button-1>", on_ok)
+    root.protocol("WM_DELETE_WINDOW", on_cancel)
+    refresh()
+    root.lift()
+    root.focus_force()
+    root.wait_window()
+    return result["port"]
 
 
 def fit_matplotlib_window(fig, width=1000, height=700):
@@ -1245,6 +1324,8 @@ def main():
         return
 
     port = args.port or find_serial_port()
+    if not port and args.gui and args.port is None:
+        port = choose_serial_port_gui()
     if not port:
         msg = ("未能确定串口。请连接控制板后重启监测；"
                "如果仍有多个串口，请在启动脚本里把 PORT 改成设备管理器中的 COM 号，"
