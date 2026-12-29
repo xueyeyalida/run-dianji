@@ -284,7 +284,187 @@ def choose_serial_port_gui():
     return result["port"]
 
 
-def fit_matplotlib_window(fig, width=1000, height=700):
+ONE_TURN_MIN_SPEED = 0.05
+ONE_TURN_MAX_SPEED = 0.50
+
+
+def ask_one_turn_params(parent, default_axis=0):
+    """内置单圈测试的参数窗口：轴、速度、方向。"""
+    if tk is None:
+        return None
+    result = {"ok": False, "axis": default_axis, "speed": 0.2, "direction": "+"}
+    top = tk.Toplevel(parent)
+    top.title("单圈测试")
+    top.geometry("430x270")
+    top.resizable(False, False)
+    top.transient(parent)
+    top.grab_set()
+
+    axis_var = tk.StringVar(value=str(default_axis))
+    speed_var = tk.StringVar(value="0.200")
+    dir_var = tk.StringVar(value="+")
+    error_var = tk.StringVar(value="")
+
+    tk.Label(top, text="轴号（0~7）").grid(row=0, column=0, sticky="w", padx=14, pady=8)
+    tk.Spinbox(top, from_=0, to=7, textvariable=axis_var, width=8).grid(
+        row=0, column=1, sticky="w", padx=14, pady=8)
+    tk.Label(top, text="速度 rad/s").grid(row=1, column=0, sticky="w", padx=14, pady=8)
+    tk.Entry(top, textvariable=speed_var, width=10).grid(
+        row=1, column=1, sticky="w", padx=14, pady=8)
+    tk.Label(top, text=f"范围 {ONE_TURN_MIN_SPEED:.2f}~{ONE_TURN_MAX_SPEED:.2f}",
+             fg="#666666").grid(row=1, column=2, sticky="w", padx=4)
+    tk.Label(top, text="方向").grid(row=2, column=0, sticky="w", padx=14, pady=8)
+    tk.Radiobutton(top, text="正方向（+）", variable=dir_var, value="+").grid(
+        row=2, column=1, sticky="w", padx=14)
+    tk.Radiobutton(top, text="反方向（-）", variable=dir_var, value="-").grid(
+        row=3, column=1, sticky="w", padx=14)
+    tk.Label(top, text="测试会自动发送 turns 1 +/-速度，结束时自动失能。",
+             fg="#555555").grid(row=4, column=0, columnspan=3, sticky="w",
+                                padx=14, pady=(12, 2))
+    tk.Label(top, textvariable=error_var, fg="#b00020").grid(
+        row=5, column=0, columnspan=3, sticky="w", padx=14)
+
+    def on_ok(_event=None):
+        try:
+            axis = int(axis_var.get())
+            speed = float(speed_var.get())
+        except ValueError:
+            error_var.set("轴必须是整数，速度必须是数字")
+            return
+        if not 0 <= axis <= 7:
+            error_var.set("轴必须在0~7")
+            return
+        if not ONE_TURN_MIN_SPEED <= speed <= ONE_TURN_MAX_SPEED:
+            error_var.set(f"速度必须在{ONE_TURN_MIN_SPEED:.2f}~{ONE_TURN_MAX_SPEED:.2f} rad/s")
+            return
+        result.update(ok=True, axis=axis, speed=speed, direction=dir_var.get())
+        top.destroy()
+
+    def on_cancel():
+        top.destroy()
+
+    btns = tk.Frame(top)
+    btns.grid(row=6, column=0, columnspan=3, sticky="e", padx=14, pady=(4, 10))
+    tk.Button(btns, text="取消", width=9, command=on_cancel).pack(side="right")
+    tk.Button(btns, text="开始", width=9, command=on_ok).pack(side="right", padx=6)
+    top.protocol("WM_DELETE_WINDOW", on_cancel)
+    top.bind("<Return>", on_ok)
+    top.bind("<Escape>", lambda _e: on_cancel())
+    top.focus_force()
+    top.wait_window()
+    return result if result["ok"] else None
+
+
+def write_one_turn_csv(rows, axis, signed_speed, direction, port=""):
+    """把内置单圈测试采集到的选定轴数据写成可回放的 CSV。"""
+    out_dir = os.path.join(os.getcwd(), "one_turn_logs")
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    tag = "pos" if signed_speed >= 0 else "neg"
+    path = os.path.join(
+        out_dir, f"one_turn_axis{axis}_{tag}_{abs(signed_speed):.3f}_{stamp}.csv")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(MULTI_FIELDS)
+        writer.writerows(rows)
+    meta = path[:-4] + "_meta.txt"
+    with open(meta, "w", encoding="utf-8") as f:
+        f.write(f"axis={axis}\nspeed_rad_s={signed_speed:+.6f}\n"
+                f"direction={direction}\nturns=1\nport={port}\n"
+                f"source=monitor_button\n"
+                f"finished={datetime.datetime.now().isoformat(timespec='seconds')}\n"
+                f"csv_rows={len(rows)}\n")
+    return path
+
+
+def _run_builtin_one_turn(reader, axis, speed, direction):
+    """在监测器已占用的串口上执行单圈测试，不另开串口。"""
+    signed_speed = abs(float(speed)) * (1.0 if direction == "+" else -1.0)
+    reader.clear_job_result()
+    reader.begin_capture(axis)
+    reader.send_cmd(f"axis {axis}")
+
+    # 监测器通常已经log on；重复一次也无害，确保有TEL2数据。
+    reader.send_cmd("log on")
+    time.sleep(0.15)
+    reader.send_cmd(f"turns 1 {signed_speed:.6f}")
+
+    timeout_s = (2.0 * math.pi / abs(signed_speed)) * 3.0 + 10.0
+    deadline = time.monotonic() + timeout_s
+    seen_running = False
+    next_job = time.monotonic() + 0.5
+    try:
+        while time.monotonic() < deadline:
+            if time.monotonic() >= next_job:
+                reader.send_cmd("job")
+                next_job = time.monotonic() + 0.35
+            if reader.job_running:
+                seen_running = True
+            elif seen_running:
+                break
+            time.sleep(0.1)
+
+        time.sleep(0.15)
+        rows = reader.end_capture()
+        if not seen_running:
+            raise RuntimeError("turns 1 未报告运行中（固件可能拒绝/旧版本不支持反向）")
+        if reader.job_running:
+            reader.send_cmd("disable")
+            raise RuntimeError("单圈测试超时，已发送 disable")
+        if reader.job_result and "多圈测试完成" not in reader.job_result:
+            raise RuntimeError(f"turns 1 中止: {reader.job_result}")
+        if not rows:
+            raise RuntimeError("未收到选定轴的 TEL2 数据")
+        path = write_one_turn_csv(rows, axis, signed_speed, direction, reader.port_name)
+        reader.push_log(f"[单圈] 完成 轴{axis} {signed_speed:+.3f} rad/s，"
+                        f"{len(rows)}行 -> {os.path.basename(path)}")
+        return path
+    except Exception as exc:  # noqa: BLE001
+        # 保存已经采到的数据，便于排查；然后重新抛出给线程记录错误。
+        rows = reader.end_capture()
+        if rows:
+            try:
+                write_one_turn_csv(rows, axis, signed_speed, direction, reader.port_name)
+            except Exception:
+                pass
+        raise exc
+
+
+def start_builtin_one_turn(reader, plot):
+    """按钮回调：弹出参数窗口，在线执行单圈测试。"""
+    if plot is None or reader is None:
+        return
+    if not reader.connected:
+        reader.push_log("[单圈] 串口未连接，先连接开发板")
+        return
+    if getattr(reader, "one_turn_active", False):
+        reader.push_log("[单圈] 已有一个单圈测试在进行")
+        return
+    if reader.job_running:
+        reader.push_log("[单圈] 当前有运动任务运行中")
+        return
+    try:
+        parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+    except Exception:
+        parent = None
+    params = ask_one_turn_params(parent, default_axis=plot.selected_axis)
+    if not params:
+        return
+    reader.one_turn_active = True
+
+    def worker():
+        try:
+            _run_builtin_one_turn(reader, params["axis"], params["speed"],
+                                  params["direction"])
+        except Exception as exc:  # noqa: BLE001
+            reader.push_log(f"[单圈] 失败: {exc}")
+        finally:
+            reader.one_turn_active = False
+
+    threading.Thread(target=worker, daemon=True, name="one-turn-test").start()
+
+
+def fit_matplotlib_window(fig, width=1380, height=930):
     """把 Tk 窗口放进屏幕内，避免底部命令框被屏幕边缘裁掉。
 
     Windows 高 DPI 下 Tk 自己的 geometry 位置可能和实际物理窗口不一致，
@@ -430,6 +610,28 @@ class SerialReader(threading.Thread):
         self.csv_file = None
         self.csv_writer = None
 
+        # 内置单圈测试的采集缓冲；只在测试期间收集选定轴。
+        self.capture_lock = threading.Lock()
+        self.capture_axis = None
+        self.capture_rows = []
+        self.job_running = False
+        self.job_result = ""
+        self.one_turn_active = False
+
+    def begin_capture(self, axis):
+        with self.capture_lock:
+            self.capture_axis = int(axis)
+            self.capture_rows = []
+
+    def end_capture(self):
+        with self.capture_lock:
+            rows = list(self.capture_rows)
+            self.capture_axis = None
+            return rows
+
+    def clear_job_result(self):
+        self.job_result = ""
+
     def _open_csv(self):
         new_file = not os.path.exists(self.csv_path)
         self.csv_file = open(self.csv_path, "a", newline="", encoding="utf-8")
@@ -539,13 +741,24 @@ class SerialReader(threading.Thread):
             pass  # 表头仅供人工核对列顺序，列顺序已固定对应
             return
         else:
-            # 固件的普通日志/命令回显，原样打印，不进入曲线数据
+            # 固件的普通日志/命令回显，原样打印，不进入曲线数据。
+            # 同时跟踪运动任务状态，供内置“单圈测试”按钮判断结束。
+            if "运动任务:" in line:
+                if "运行中" in line:
+                    self.job_running = True
+                elif "空闲" in line:
+                    self.job_running = False
+            elif "最近结果:" in line:
+                self.job_result = line.split("最近结果:", 1)[-1].strip()
             with self.lock:
                 self.log_queue.append(f"[fw] {line}")
             print(f"[fw] {line}")
             return
         if row is None:
             return
+        if self.capture_axis is not None and int(row[0]) == self.capture_axis:
+            with self.capture_lock:
+                self.capture_rows.append(row)
         with self.lock:
             self.data_queue.append(row)
         # 只有真正开始遥测、收到第一帧数据后才创建 CSV，避免空记录。
@@ -593,13 +806,13 @@ class SerialReader(threading.Thread):
 
 class LivePlot:
     def __init__(self, title, max_points=MAX_POINTS, window_title=None):
-        self.fig, self.ax = plt.subplots(figsize=(10, 6.0))
+        self.fig, self.ax = plt.subplots(figsize=(12.8, 7.8))
         try:
             self.fig.canvas.manager.set_window_title(
                 window_title or "T-0008 达妙电机曲线")
         except Exception:
             pass
-        self.fig.suptitle(title, fontsize=10, y=0.995)
+        self.fig.suptitle(title, fontsize=12, y=0.995)
 
         self.max_points = max_points
         self.selected_axis = 0
@@ -638,13 +851,13 @@ class LivePlot:
 
         self.ax.set_xlabel("time (s)")
         self.ax.grid(True, alpha=0.35)
-        self.ax.tick_params(labelsize=9)
+        self.ax.tick_params(labelsize=10.5)
 
         self.status_text = self.fig.text(0.30, 0.955,
                                          "遥测未开启：在终端输入 log on 开始调试监测（关闭窗口时自动保存）",
-                                         fontsize=9.5, va="top", ha="left")
+                                         fontsize=11, va="top", ha="left")
         self.txt_cur = self.ax.text(0.01, 0.96, "", transform=self.ax.transAxes,
-                                    fontsize=9, va="top", ha="left",
+                                    fontsize=10.5, va="top", ha="left",
                                     bbox=dict(boxstyle="round", facecolor="white",
                                               alpha=0.85, edgecolor="none", pad=2))
 
@@ -700,14 +913,14 @@ class LivePlot:
         self.selected = "位置"
 
         self.fig.subplots_adjust(left=0.31, right=0.98, top=0.80, bottom=0.12)
-        self.fig.text(0.03, 0.80, "选择曲线", fontsize=10)
+        self.fig.text(0.03, 0.80, "选择曲线", fontsize=11)
         radio_ax = self.fig.add_axes([0.03, 0.45, 0.18, 0.31])
         self.radio = RadioButtons(radio_ax, list(self.channels.keys()))
         for label in self.radio.labels:
-            label.set_fontsize(8.5)
+            label.set_fontsize(9.5)
         self.radio.on_clicked(self._on_select)
 
-        self.fig.text(0.03, 0.915, "显示轴（点击切换）", fontsize=8.5)
+        self.fig.text(0.03, 0.915, "显示轴（点击切换）", fontsize=9.5)
         axis_ax = self.fig.add_axes([0.03, 0.84, 0.18, 0.05])
         self.axis_btn = Button(axis_ax, "轴0")
         self.axis_btn.on_clicked(self._cycle_axis)
@@ -728,13 +941,13 @@ class LivePlot:
         self.dial_ax.set_xticklabels(
             ["0°" if d == 0 else "90°" if d == 90 else "180°" if d == 180
              else "270°" if d == 270 else "" for d in range(0, 360, 30)])
-        self.dial_ax.tick_params(labelsize=8)
+        self.dial_ax.tick_params(labelsize=9)
         self.dial_ax.grid(True, alpha=0.35)
         self.dial_ax.set_facecolor("white")
         (self.dial_needle,) = self.dial_ax.plot(
             [], [], color="#e53935", linewidth=2.8, solid_capstyle="round", zorder=4)
         self.dial_ax.plot([0], [0], "o", color="black", markersize=4, zorder=5)
-        self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）", fontsize=9)
+        self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）", fontsize=10)
 
         # 历史回放转盘动画状态：只在历史窗口里启用，不影响实时监测。
         self._history_rows = []
@@ -827,7 +1040,7 @@ class LivePlot:
         else:
             self.dial_needle.set_data([], [])
             self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）\n等待数据...",
-                                   fontsize=9)
+                                   fontsize=10)
             return
         deg = math.degrees(pos)
         theta = math.radians(deg % 360.0)
@@ -840,7 +1053,7 @@ class LivePlot:
         if self._history_rows and self._history_started:
             title += (f"\n回放 {self._history_t_s:.1f} / "
                       f"{self._history_total_s:.1f} s")
-        self.dial_ax.set_title(title, fontsize=9)
+        self.dial_ax.set_title(title, fontsize=10)
 
     def set_history_rows(self, rows):
         """保存历史回放的时间轴和位置，按轴分组，供表盘动画使用。"""
@@ -912,7 +1125,7 @@ class LivePlot:
             for line, _label in cfg["lines"]:
                 line.set_visible(line in chosen)
         self.ax.set_ylabel(ch["ylabel"])
-        legend_size = 7 if ch.get("multi") else 9
+        legend_size = 9 if ch.get("multi") else 10.5
         self.ax.legend([line for line, _label in ch["lines"]],
                        [label for _line, label in ch["lines"]],
                        loc="upper right", fontsize=legend_size, ncol=2 if ch.get("multi") else 1)
@@ -1066,11 +1279,15 @@ class LivePlot:
             if not data["t"]:
                 continue
             force_parts.append(
-                f"轴{axis} 受力{data['torque'][-1]:+.2f}N·m "
-                f"补偿{data['t_ff'][-1]:+.2f}N·m"
+                f"轴{axis} 受{data['torque'][-1]:+.2f} "
+                f"补{data['t_ff'][-1]:+.2f}"
             )
-        force_summary = "四轴受力/重力补偿: " + (
-            " | ".join(force_parts) if force_parts else "等待数据")
+        if force_parts:
+            force_summary = "四轴受力/补偿: " + " | ".join(force_parts[:2])
+            if len(force_parts) > 2:
+                force_summary += "\n              " + " | ".join(force_parts[2:])
+        else:
+            force_summary = "四轴受力/补偿: 等待数据"
         self.status_text.set_text(
             f"{axis_summary}\n"
             f"{force_summary}\n\n"
@@ -1135,21 +1352,21 @@ def run_live(port, baud, csv_path, gui_mode=False):
                 plot.status_text.set_text(
                     "正在自动开启遥测，等待数据...（关闭窗口时自动保存）")
                 # GUI 模式保留命令框所需的下方空间。
-                plot.fig.set_size_inches(9.5, 4.8, forward=True)
-                plot.fig.subplots_adjust(bottom=0.28)
+                plot.fig.set_size_inches(13.2, 8.2, forward=True)
+                plot.fig.subplots_adjust(bottom=0.36)
                 cmd_ax = plot.fig.add_axes([0.31, 0.06, 0.55, 0.05])
                 cmd_box = TextBox(cmd_ax, "输入", initial="")
                 plot.cmd_box = cmd_box
                 plot.log_text = plot.fig.text(
-                    0.31, 0.135, "", fontsize=7.5, va="bottom", ha="left")
+                    0.31, 0.135, "", fontsize=9.5, va="bottom", ha="left")
 
                 # 发送目标：串口 / OpenAI 兼容 API 中转站 / 本机 DSH。
-                plot.fig.text(0.03, 0.292, "发送到", fontsize=9)
+                plot.fig.text(0.03, 0.292, "发送到", fontsize=10)
                 mode_ax = plot.fig.add_axes([0.03, 0.095, 0.18, 0.17])
                 plot.send_mode = "串口"
                 mode_radio = RadioButtons(mode_ax, ["串口", "API 中转站", "本机 DSH"])
                 for label in mode_radio.labels:
-                    label.set_fontsize(8.5)
+                    label.set_fontsize(9.5)
                 plot.mode_radio = mode_radio
 
                 def on_mode(label, plot=plot, reader=reader):
@@ -1205,14 +1422,24 @@ def run_live(port, baud, csv_path, gui_mode=False):
                     ("全部失能", "all disable"),
                     ("全部停止", "all stop"),
                     ("急停", "estop"),
+                    ("单圈测试", "__one_turn__"),
                 ]
                 plot.group_buttons = []
                 for idx, (label, command) in enumerate(group_buttons):
                     btn_ax = plot.fig.add_axes([0.31 + idx * 0.105, 0.012, 0.095, 0.038])
                     btn = Button(btn_ax, label)
-                    btn.on_clicked(
-                        lambda _event, reader=reader, command=command:
-                        reader.send_cmd(command))
+                    try:
+                        btn.label.set_fontsize(9.5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if command == "__one_turn__":
+                        btn.on_clicked(
+                            lambda _event, reader=reader, plot=plot:
+                            start_builtin_one_turn(reader, plot))
+                    else:
+                        btn.on_clicked(
+                            lambda _event, reader=reader, command=command:
+                            reader.send_cmd(command))
                     plot.group_buttons.append(btn)
 
                 fit_matplotlib_window(plot.fig)
