@@ -65,8 +65,17 @@ def ask_params(default_axis=0, default_speed=DEFAULT_SPEED, direction="+",
         raise RuntimeError("没有 tkinter，请用命令行参数 --port/--axis/--speed/--direction")
     root = tk.Tk()
     root.title("达妙电机 单圈测试")
-    root.geometry("560x360")
-    root.resizable(False, False)
+    root.geometry("760x500")
+    root.minsize(680, 460)
+    root.resizable(True, True)
+    style = ttk.Style(root)
+    font = ("Microsoft YaHei UI", 11)
+    style.configure("TLabel", font=font)
+    style.configure("TButton", font=font)
+    style.configure("TRadiobutton", font=font)
+    style.configure("TEntry", font=font)
+    style.configure("TSpinbox", font=font)
+    style.configure("TCombobox", font=font)
 
     ports_now = _ports()
     preferred = default_port or find_port()
@@ -75,37 +84,37 @@ def ask_params(default_axis=0, default_speed=DEFAULT_SPEED, direction="+",
     speed_var = tk.StringVar(value=f"{default_speed:.3f}")
     dir_var = tk.StringVar(value=direction)
 
-    frame = ttk.Frame(root, padding=14)
+    frame = ttk.Frame(root, padding=20)
     frame.pack(fill="both", expand=True)
-    ttk.Label(frame, text="串口:").grid(row=0, column=0, sticky="w", pady=4)
-    port_box = ttk.Combobox(frame, textvariable=port_var, width=48,
+    ttk.Label(frame, text="串口:").grid(row=0, column=0, sticky="w", pady=8)
+    port_box = ttk.Combobox(frame, textvariable=port_var, width=60,
                             values=[f"{p.device}  {p.description}" for p in ports_now],
                             state="normal")
-    port_box.grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
+    port_box.grid(row=0, column=1, columnspan=2, sticky="ew", pady=8)
     if preferred:
         port_var.set(preferred)
     elif ports_now:
         port_var.set(f"{ports_now[0].device}  {ports_now[0].description}")
 
-    ttk.Label(frame, text="电机轴:").grid(row=1, column=0, sticky="w", pady=4)
-    ttk.Spinbox(frame, from_=0, to=7, textvariable=axis_var, width=8).grid(
-        row=1, column=1, sticky="w", pady=4)
-    ttk.Label(frame, text="速度 rad/s:").grid(row=2, column=0, sticky="w", pady=4)
-    ttk.Entry(frame, textvariable=speed_var, width=12).grid(
-        row=2, column=1, sticky="w", pady=4)
+    ttk.Label(frame, text="电机轴:").grid(row=1, column=0, sticky="w", pady=8)
+    ttk.Spinbox(frame, from_=0, to=7, textvariable=axis_var, width=10).grid(
+        row=1, column=1, sticky="w", pady=8)
+    ttk.Label(frame, text="速度 rad/s:").grid(row=2, column=0, sticky="w", pady=8)
+    ttk.Entry(frame, textvariable=speed_var, width=14).grid(
+        row=2, column=1, sticky="w", pady=8)
     ttk.Label(frame, text=f"范围 {MIN_SPEED:.2f}~{MAX_SPEED:.2f}").grid(
-        row=2, column=2, sticky="w", pady=4)
+        row=2, column=2, sticky="w", pady=8)
 
-    ttk.Label(frame, text="方向:").grid(row=3, column=0, sticky="w", pady=4)
+    ttk.Label(frame, text="方向:").grid(row=3, column=0, sticky="w", pady=8)
     ttk.Radiobutton(frame, text="正方向（+）", variable=dir_var, value="+").grid(
-        row=3, column=1, sticky="w", pady=4)
+        row=3, column=1, sticky="w", pady=8)
     ttk.Radiobutton(frame, text="反方向（-）", variable=dir_var, value="-").grid(
-        row=3, column=2, sticky="w", pady=4)
+        row=3, column=2, sticky="w", pady=8)
 
     note = ttk.Label(frame, text="测试开始后自动发送 turns 1 +/-速度，结束时失能。\n"
                                   "请先关闭已经占用该串口的监测软件。",
-                     foreground="#555555", justify="left")
-    note.grid(row=4, column=0, columnspan=3, sticky="w", pady=(14, 4))
+                     foreground="#555555", justify="left", wraplength=660)
+    note.grid(row=4, column=0, columnspan=3, sticky="w", pady=(18, 8))
     status = ttk.Label(frame, text="", foreground="#b00020")
     status.grid(row=5, column=0, columnspan=3, sticky="w")
     result = {"ok": False, "port": None, "axis": 0, "speed": 0.0, "direction": "+"}
@@ -142,7 +151,7 @@ def ask_params(default_axis=0, default_speed=DEFAULT_SPEED, direction="+",
         root.destroy()
 
     buttons = ttk.Frame(frame)
-    buttons.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(18, 0))
+    buttons.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(22, 0))
     ttk.Button(buttons, text="刷新串口", command=refresh_ports).pack(side="left")
     ttk.Button(buttons, text="取消", command=root.destroy).pack(side="right")
     ttk.Button(buttons, text="开始", command=on_ok).pack(side="right", padx=6)

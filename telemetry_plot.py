@@ -295,34 +295,42 @@ def ask_one_turn_params(parent, default_axis=0):
     result = {"ok": False, "axis": default_axis, "speed": 0.2, "direction": "+"}
     top = tk.Toplevel(parent)
     top.title("单圈测试")
-    top.geometry("430x270")
-    top.resizable(False, False)
+    top.geometry("680x450")
+    top.minsize(620, 420)
+    top.resizable(True, True)
     top.transient(parent)
     top.grab_set()
+    top.columnconfigure(1, weight=1)
+    font = ("Microsoft YaHei UI", 11)
 
     axis_var = tk.StringVar(value=str(default_axis))
     speed_var = tk.StringVar(value="0.200")
     dir_var = tk.StringVar(value="+")
     error_var = tk.StringVar(value="")
 
-    tk.Label(top, text="轴号（0~7）").grid(row=0, column=0, sticky="w", padx=14, pady=8)
-    tk.Spinbox(top, from_=0, to=7, textvariable=axis_var, width=8).grid(
-        row=0, column=1, sticky="w", padx=14, pady=8)
-    tk.Label(top, text="速度 rad/s").grid(row=1, column=0, sticky="w", padx=14, pady=8)
-    tk.Entry(top, textvariable=speed_var, width=10).grid(
-        row=1, column=1, sticky="w", padx=14, pady=8)
+    tk.Label(top, text="轴号（0~7）", font=font).grid(
+        row=0, column=0, sticky="w", padx=18, pady=12)
+    tk.Spinbox(top, from_=0, to=7, textvariable=axis_var, width=10,
+               font=font).grid(row=0, column=1, sticky="w", padx=18, pady=12)
+    tk.Label(top, text="速度 rad/s", font=font).grid(
+        row=1, column=0, sticky="w", padx=18, pady=12)
+    tk.Entry(top, textvariable=speed_var, width=12, font=font).grid(
+        row=1, column=1, sticky="w", padx=18, pady=12)
     tk.Label(top, text=f"范围 {ONE_TURN_MIN_SPEED:.2f}~{ONE_TURN_MAX_SPEED:.2f}",
-             fg="#666666").grid(row=1, column=2, sticky="w", padx=4)
-    tk.Label(top, text="方向").grid(row=2, column=0, sticky="w", padx=14, pady=8)
-    tk.Radiobutton(top, text="正方向（+）", variable=dir_var, value="+").grid(
-        row=2, column=1, sticky="w", padx=14)
-    tk.Radiobutton(top, text="反方向（-）", variable=dir_var, value="-").grid(
-        row=3, column=1, sticky="w", padx=14)
+             fg="#666666", font=font).grid(row=1, column=2, sticky="w", padx=4)
+    tk.Label(top, text="方向", font=font).grid(
+        row=2, column=0, sticky="w", padx=18, pady=12)
+    tk.Radiobutton(top, text="正方向（+）", variable=dir_var, value="+",
+                   font=font).grid(row=2, column=1, sticky="w", padx=18)
+    tk.Radiobutton(top, text="反方向（-）", variable=dir_var, value="-",
+                   font=font).grid(row=3, column=1, sticky="w", padx=18)
     tk.Label(top, text="测试会自动发送 turns 1 +/-速度，结束时自动失能。",
-             fg="#555555").grid(row=4, column=0, columnspan=3, sticky="w",
-                                padx=14, pady=(12, 2))
-    tk.Label(top, textvariable=error_var, fg="#b00020").grid(
-        row=5, column=0, columnspan=3, sticky="w", padx=14)
+             fg="#555555", font=font, wraplength=600,
+             justify="left").grid(row=4, column=0, columnspan=3, sticky="w",
+                                  padx=18, pady=(18, 4))
+    tk.Label(top, textvariable=error_var, fg="#b00020", font=font,
+             wraplength=600, justify="left").grid(
+        row=5, column=0, columnspan=3, sticky="w", padx=18)
 
     def on_ok(_event=None):
         try:
@@ -345,8 +353,10 @@ def ask_one_turn_params(parent, default_axis=0):
 
     btns = tk.Frame(top)
     btns.grid(row=6, column=0, columnspan=3, sticky="e", padx=14, pady=(4, 10))
-    tk.Button(btns, text="取消", width=9, command=on_cancel).pack(side="right")
-    tk.Button(btns, text="开始", width=9, command=on_ok).pack(side="right", padx=6)
+    tk.Button(btns, text="取消", width=10, command=on_cancel,
+              font=font).pack(side="right")
+    tk.Button(btns, text="开始", width=10, command=on_ok,
+              font=font).pack(side="right", padx=8)
     top.protocol("WM_DELETE_WINDOW", on_cancel)
     top.bind("<Return>", on_ok)
     top.bind("<Escape>", lambda _e: on_cancel())
