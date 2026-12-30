@@ -14,6 +14,15 @@ import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
+_VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if os.path.isdir(_VENDOR) and _VENDOR not in sys.path:
+    sys.path.insert(0, _VENDOR)
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except Exception:  # noqa: BLE001
+    TkinterDnD = None
+    DND_FILES = None
+
 
 def _settings_path():
     return os.path.join(os.getcwd(), "app_settings.json")
@@ -65,6 +74,53 @@ class ToolsWindow:
         self.top.option_add("*Font", "{Microsoft YaHei UI} 12")
         self.top.resizable(True, True)
         self._build()
+        self._setup_dnd()
+        self.top.after(600, self.refresh_logs)
+
+    def refresh_logs(self):
+        try:
+            if not self.top.winfo_exists():
+                return
+        except Exception:
+            return
+        query = self.log_filter_var.get().strip().lower()
+        lines = self.reader.get_recent_lines()
+        if query:
+            lines = [x for x in lines if query in x.lower()]
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", tk.END)
+        self.log_text.insert("1.0", "\n".join(lines[-300:]))
+        self.log_text.configure(state="disabled")
+        try:
+            self.top.after(700, self.refresh_logs)
+        except Exception:
+            pass
+
+    def _setup_dnd(self):
+        if TkinterDnD is None:
+            return
+        try:
+            TkinterDnD.require(self.top)
+            self.history_list.drop_target_register(DND_FILES)
+            self.history_list.dnd_bind("<<Drop>>", self.on_history_drop)
+        except Exception:
+            pass
+
+    def on_history_drop(self, event):
+        try:
+            paths = list(self.top.tk.splitlist(event.data))
+        except Exception:
+            return None
+        for path in paths:
+            if not path.lower().endswith(".csv"):
+                continue
+            if path not in self._cwd_history_paths():
+                self.history_list.insert(tk.END, path)
+        return "COPY"
+
+    @staticmethod
+    def _cwd_history_paths():
+        return set(glob.glob("*.csv"))
 
     def _build(self):
         nb = ttk.Notebook(self.top)
@@ -91,6 +147,8 @@ class ToolsWindow:
                   command=self.export_range).pack(anchor="w", padx=10, pady=6)
         tk.Button(tab, text="保存当前截图", font=self.font,
                   command=self.save_screenshot).pack(anchor="w", padx=10, pady=6)
+        tk.Button(tab, text="3D骨架示意", font=self.font,
+                  command=self.open_skeleton).pack(anchor="w", padx=10, pady=6)
 
         # 历史
         tab2 = ttk.Frame(nb)
@@ -148,12 +206,28 @@ class ToolsWindow:
         row3 = tk.Frame(tab3)
         row3.pack(fill="x", padx=8, pady=8)
         self.cmd_var = tk.StringVar()
-        tk.Entry(row3, textvariable=self.cmd_var, font=("Consolas", 12)).pack(
-            side="left", fill="x", expand=True)
+        self.cmd_combo = ttk.Combobox(
+            row3, textvariable=self.cmd_var, font=("Consolas", 12),
+            values=["log on", "log off", "status", "arm status", "job",
+                    "all enable", "all disable", "all stop", "estop",
+                    "turns 1 0.2", "turns 1 -0.2", "arm pose show 0"])
+        self.cmd_combo.pack(side="left", fill="x", expand=True)
         tk.Button(row3, text="发送", font=self.font,
                   command=self.send_cmd).pack(side="left", padx=4)
         tk.Button(row3, text="发送选中", font=self.font,
                   command=self.send_selected_cmd).pack(side="left", padx=4)
+
+        filter_row = tk.Frame(tab3)
+        filter_row.pack(fill="x", padx=8, pady=(8, 2))
+        tk.Label(filter_row, text="日志过滤:", font=self.font).pack(side="left")
+        self.log_filter_var = tk.StringVar()
+        tk.Entry(filter_row, textvariable=self.log_filter_var, font=self.font).pack(
+            side="left", fill="x", expand=True, padx=6)
+        tk.Button(filter_row, text="刷新日志", font=self.font,
+                  command=self.refresh_logs).pack(side="left")
+        self.log_text = tk.Text(tab3, height=9, font=("Consolas", 11),
+                                state="disabled")
+        self.log_text.pack(fill="both", expand=True, padx=8, pady=4)
 
         # 设置
         tab4 = ttk.Frame(nb)
@@ -243,6 +317,13 @@ class ToolsWindow:
             return
         self.plot.fig.savefig(path, dpi=150)
         messagebox.showinfo("截图", f"已保存:\n{path}", parent=self.top)
+
+    def open_skeleton(self):
+        try:
+            from skeleton_window import SkeletonWindow
+            self.skeleton = SkeletonWindow(self.top, self.plot)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("3D骨架", str(exc), parent=self.top)
 
     # 历史
     def refresh_history(self):
