@@ -1937,6 +1937,8 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
             if gui_mode:
                 root_window = plot.fig.canvas.get_tk_widget().winfo_toplevel()
 
+                paused_by_input = [False]
+
                 def watch_input():
                     if user_closed:
                         return
@@ -1947,9 +1949,15 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                         active_typing = (capturing and
                                          time.monotonic() - last_cmd_key[0] < 0.6)
                         if active_typing:
-                            ani.event_source.stop()
+                            if not paused_by_input[0]:
+                                ani.event_source.stop()
+                                paused_by_input[0] = True
                         else:
-                            ani.event_source.start()
+                            # 只在确实由本watcher暂停过时启动一次；反复start会重置
+                            # TimerBase定时器，严重时导致曲线永远不刷新。
+                            if paused_by_input[0]:
+                                ani.event_source.start()
+                                paused_by_input[0] = False
                     except Exception:  # noqa: BLE001
                         pass
                     try:
