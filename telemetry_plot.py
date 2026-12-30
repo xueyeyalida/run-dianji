@@ -226,7 +226,7 @@ def choose_serial_port_gui():
 
     root = tk.Tk()
     root.title("选择电机监测串口")
-    root.geometry("560x380")
+    root.geometry("640x420")
     root.resizable(False, False)
     tk.Label(root, text="请选择当前开发板的串口：", anchor="w").pack(
         fill="x", padx=12, pady=(12, 6))
@@ -268,12 +268,18 @@ def choose_serial_port_gui():
     def on_cancel(_event=None):
         root.destroy()
 
+    def on_demo():
+        result["port"] = "__demo__"
+        root.destroy()
+
     def on_refresh():
         refresh()
 
     buttons = tk.Frame(root)
     buttons.pack(fill="x", padx=12, pady=(4, 12))
     tk.Button(buttons, text="刷新", width=10, command=on_refresh).pack(side="left")
+    tk.Button(buttons, text="预览模式（无主控）", command=on_demo).pack(
+        side="left", padx=(8, 0))
     tk.Button(buttons, text="取消", width=10, command=on_cancel).pack(side="right")
     tk.Button(buttons, text="确定", width=10, command=on_ok).pack(side="right", padx=6)
     listbox.bind("<Double-Button-1>", on_ok)
@@ -942,6 +948,174 @@ class SerialReader(threading.Thread):
             print("[串口] 已关闭；没有收到遥测数据，未生成 CSV")
 
 
+class DemoReader(threading.Thread):
+    """无主控预览：生成4轴模拟遥测和arm status，不打开任何串口。"""
+
+    def __init__(self, csv_path=None):
+        super().__init__(daemon=True)
+        self.port_name = "DEMO"
+        self.baud = 115200
+        self.csv_path = csv_path or "demo_preview.csv"
+        self.auto_log_on = True
+        self.data_queue = deque()
+        self.log_queue = deque(maxlen=200)
+        self.recent_lines = deque(maxlen=400)
+        self.lock = threading.Lock()
+        self.capture_lock = threading.Lock()
+        self.capture_axis = None
+        self.capture_rows = []
+        self.job_running = False
+        self.job_result = ""
+        self.one_turn_active = False
+        self.connected = True
+        self.error_msg = None
+        self._stop_event = threading.Event()
+        self.stop_flag = self._stop_event
+        self._job_end = 0.0
+        self._job_kind = ""
+        self._t0 = 0.0
+        self.csv_file = None
+
+    def stop(self):
+        self._stop_event.set()
+
+    def run(self):
+        try:
+            self.csv_file = open(self.csv_path, "w", newline="", encoding="utf-8")
+            self.csv_file.write(",".join(MULTI_FIELDS) + "\n")
+        except Exception:
+            self.csv_file = None
+        self._t0 = time.monotonic()
+        next_t = time.monotonic()
+        w = 2.0 * math.pi * 0.05
+        try:
+            while not self._stop_event.is_set():
+                now = time.monotonic()
+                if self.job_running and now >= self._job_end:
+                    self.job_running = False
+                    if not self.job_result:
+                        self.job_result = ("多圈测试完成（预览模拟）"
+                                           if self._job_kind == "turns"
+                                           else "机械臂轨迹完成（预览模拟）")
+                t = now - self._t0
+                for axis in range(4):
+                    phase = axis * 0.7
+                    pos = 0.08 * math.sin(w * t + phase)
+                    vel = 0.08 * w * math.cos(w * t + phase)
+                    acc = -0.08 * w * w * math.sin(w * t + phase)
+                    # 让J·α回归有可辨识的斜率，同时速度保持在静态采样阈值内。
+                    torque = 0.1 * acc + 0.03 * math.sin(pos * 2.0 + phase)
+                    row = [
+                        float(axis), float(int(t * 1e6)), pos, vel, torque,
+                        40.0 + axis, 45.0 + axis, 1.0, 1.0, 1.0,
+                        pos, vel, 0.0, 0.5, 0.0,
+                    ]
+                    with self.lock:
+                        self.data_queue.append(row)
+                    if self.capture_axis is not None and int(row[0]) == self.capture_axis:
+                        with self.capture_lock:
+                            self.capture_rows.append(row)
+                    if self.csv_file:
+                        self.csv_file.write(",".join(str(x) for x in row) + "\n")
+                if self.csv_file:
+                    self.csv_file.flush()
+                next_t += 0.005
+                delay = next_t - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_t = time.monotonic()
+        finally:
+            if self.csv_file:
+                try:
+                    self.csv_file.close()
+                except Exception:
+                    pass
+
+    def send_cmd(self, text):
+        cmd = (text or "").strip()
+        if not cmd:
+            return True
+        self.push_log(f"[预览] 模拟命令: {cmd}")
+        low = cmd.lower()
+        if low == "arm status":
+            lines = [
+                "机械臂: 需要4轴，当前4轴；组状态=IDLE；motion=ON；home_valid=yes",
+                "  电机映射: M0/M1=主臂闭链双输入，M2=腕部，M3=夹爪（预览）",
+                "  注意: 当前4轴是电机空间目标；双电机闭链IK尚未实现",
+            ]
+            for a in range(4):
+                pos = 0.08 * math.sin(2.0 * math.pi * 0.05 *
+                                        (time.monotonic() - self._t0) + a * 0.7)
+                lines.append(
+                    f"  J{a}: soft=[-2.00,2.00] home=0.00 kp=0.00 kd=0.50 "
+                    f"tff=0.000 vmax=0.20 amax=0.40 p_m={pos:.3f} pos={pos:.3f} "
+                    f"online=yes enabled=yes zero=yes pmax=12.50 timeout=400 "
+                    f"ranges=yes fb_err=1 esc=0x{2+a:02X} mst=0x{4+a:02X}")
+            with self.lock:
+                self.recent_lines.extend(lines)
+            return True
+        if low == "job":
+            with self.lock:
+                self.recent_lines.append(
+                    "运动任务: " + ("运行中 (demo)" if self.job_running else "空闲"))
+                if not self.job_running and self.job_result:
+                    self.recent_lines.append("最近结果: " + self.job_result)
+            return True
+        if low.startswith("turns"):
+            self.job_result = ""
+            self._job_kind = "turns"
+            self.job_running = True
+            self._job_end = time.monotonic() + 1.2
+            self.push_log("预览: turns任务已模拟启动，1.2秒后完成")
+            return True
+        if low.startswith("arm move") or low.startswith("arm pose move") or low.startswith("arm home"):
+            self.job_result = ""
+            self._job_kind = "arm"
+            self.job_running = True
+            self._job_end = time.monotonic() + 1.0
+            return True
+        if low == "all enable":
+            return True
+        if low == "all disable":
+            return True
+        return True
+
+    def push_log(self, text):
+        with self.lock:
+            self.log_queue.append(str(text))
+
+    def pop_logs(self):
+        with self.lock:
+            logs = list(self.log_queue)
+            self.log_queue.clear()
+        return logs
+
+    def pop_all(self):
+        with self.lock:
+            rows = list(self.data_queue)
+            self.data_queue.clear()
+        return rows
+
+    def get_recent_lines(self):
+        with self.lock:
+            return list(self.recent_lines)
+
+    def begin_capture(self, axis):
+        with self.capture_lock:
+            self.capture_axis = int(axis)
+            self.capture_rows = []
+
+    def end_capture(self):
+        with self.capture_lock:
+            rows = list(self.capture_rows)
+            self.capture_axis = None
+            return rows
+
+    def clear_job_result(self):
+        self.job_result = ""
+
+
 class LivePlot:
     def __init__(self, title, max_points=MAX_POINTS, window_title=None):
         self.fig, self.ax = plt.subplots(figsize=(12.8, 7.8))
@@ -1514,8 +1688,12 @@ def _stdin_cmd_loop(reader):
         reader.send_cmd(line)
 
 
-def run_live(port, baud, csv_path, gui_mode=False):
-    reader = SerialReader(port, baud, csv_path, auto_log_on=gui_mode)
+def run_live(port, baud, csv_path, gui_mode=False, demo=False):
+    if demo:
+        reader = DemoReader(csv_path)
+        print("预览模式: 不连接主控，使用4轴模拟遥测；命令只做模拟。")
+    else:
+        reader = SerialReader(port, baud, csv_path, auto_log_on=gui_mode)
     reader.start()
 
     if gui_mode:
@@ -1537,6 +1715,10 @@ def run_live(port, baud, csv_path, gui_mode=False):
     try:
         while not user_closed:
             plot = LivePlot(f"T-0008 调试监测 (CSV: {csv_path})")
+            if demo:
+                plot.fig.suptitle(
+                    f"T-0008 预览模式（模拟数据，CSV: {csv_path}）",
+                    fontsize=12, y=0.995)
 
             if gui_mode:
                 # 给底部命令区和日志区留出空间。
@@ -1753,6 +1935,8 @@ def main():
                     help="弹出历史 CSV 选择框并回放，不连接串口")
     ap.add_argument("--gui", action="store_true",
                     help="无终端 GUI 模式：命令输入和日志显示在曲线窗口内")
+    ap.add_argument("--demo", action="store_true",
+                    help="无主控预览：使用4轴模拟遥测，不打开串口")
     args = ap.parse_args()
 
     if args.history:
@@ -1769,13 +1953,17 @@ def main():
         run_csv_replay(args.csv)
         return
 
+    demo = args.demo
     port = args.port or find_serial_port()
-    if not port and args.gui and args.port is None:
+    if not demo and not port and args.gui and args.port is None:
         port = choose_serial_port_gui()
-    if not port:
+    if port == "__demo__":
+        demo = True
+        port = "DEMO"
+    if not port and not demo:
         msg = ("未能确定串口。请连接控制板后重启监测；"
                "如果仍有多个串口，请在启动脚本里把 PORT 改成设备管理器中的 COM 号，"
-               "或用命令行 --port COMx 指定。")
+               "或用命令行 --port COMx 指定；想无主控预览可运行 --demo。")
         if args.gui and tk is not None and messagebox is not None:
             try:
                 root = tk.Tk()
@@ -1789,12 +1977,15 @@ def main():
         sys.exit(1)
 
     csv_path = args.out or datetime.datetime.now().strftime("telemetry_%Y%m%d_%H%M%S.csv")
-    print(f"串口: {port} @ {args.baud}，CSV: {csv_path}")
-    print("提示: 默认不开启遥测；调试时先在终端输入 log on，记录会写入 CSV。")
-    print("提示: 阶跃测试做法 -> 曲线窗口打开期间直接在本终端输入固件命令，"
-          "依次执行 log on、enable，然后 pos <目标弧度> (或 spin <目标速度>) 作为阶跃输入；"
-          "p_des/v_des 曲线的跳变时刻即阶跃起点，对比 pos/vel 曲线即为阶跃响应。")
-    run_live(port, args.baud, csv_path, gui_mode=args.gui)
+    print(f"{'预览模式' if demo else '串口'}: {port} @ {args.baud}，CSV: {csv_path}")
+    if demo:
+        print("提示: 预览模式不连接主控；曲线/预检/按钮用于查看功能，不会驱动真实电机。")
+    else:
+        print("提示: 默认不开启遥测；调试时先在终端输入 log on，记录会写入 CSV。")
+        print("提示: 阶跃测试做法 -> 曲线窗口打开期间直接在本终端输入固件命令，"
+              "依次执行 log on、enable，然后 pos <目标弧度> (或 spin <目标速度>) 作为阶跃输入；"
+              "p_des/v_des 曲线的跳变时刻即阶跃起点，对比 pos/vel 曲线即为阶跃响应。")
+    run_live(port, args.baud, csv_path, gui_mode=args.gui, demo=demo)
 
 
 if __name__ == "__main__":

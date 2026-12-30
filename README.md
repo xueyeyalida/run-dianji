@@ -453,7 +453,15 @@ python telemetry_plot.py                # 自动识别ESP32串口
 python telemetry_plot.py --port COM13   # 也可手动指定
 ```
 
-桌面快捷方式默认启动无终端的 **GUI 模式**（`telemetry_gui_launch.bat` → `telemetry_plot.py --gui`）：启动时优先自动识别唯一一个 ESP32 USB Serial/JTAG 串口；检测到多个或找不到时，会弹出串口选择窗口（可点“刷新”后再选）。可以直接在曲线窗口底部命令框输入固件命令并回车，例如 `log on`、`status`、`turns 2`、`enable`，不需要另开终端。关闭窗口才会退出；命令日志显示在命令框上方。终端模式仍可用：
+桌面快捷方式默认启动无终端的 **GUI 模式**（`telemetry_gui_launch.bat` → `telemetry_plot.py --gui`）：启动时优先自动识别唯一一个 ESP32 USB Serial/JTAG 串口；检测到多个或找不到时，会弹出串口选择窗口（可点“刷新”后再选；无主控时点“预览模式（无主控）”）。可以直接在曲线窗口底部命令框输入固件命令并回车，例如 `log on`、`status`、`turns 2`、`enable`，不需要另开终端。关闭窗口才会退出；命令日志显示在命令框上方。终端模式仍可用：
+
+无主控预览：
+
+```powershell
+python telemetry_plot.py --demo --gui
+```
+
+预览模式会生成4轴模拟遥测、模拟 `arm status`、模拟任务完成；窗口标题显示“预览模式（模拟数据）”。它不会打开串口、不会驱动真实电机；机械臂窗口也会显示 `[预览/模拟]` 预检 PASS，点动/示教等命令只做模拟。预览会生成模拟 CSV，但不代表真实测试数据。
 
 ```powershell
 python telemetry_plot.py                # 自动识别

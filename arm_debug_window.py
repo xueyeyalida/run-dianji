@@ -111,6 +111,7 @@ class ArmDebugWindow:
         self.playback_running = False
         self.playback_stop = False
         self._thread_note = None
+        self.preview = getattr(reader, "port_name", "") == "DEMO"
         self.step = tk.DoubleVar(value=0.02)
         self.est_j = tk.DoubleVar(value=0.0)
 
@@ -273,9 +274,10 @@ class ArmDebugWindow:
             return
         lines = self.reader.get_recent_lines()
         st = parse_arm_status(lines)
+        prefix = "[预览/模拟] " if self.preview else ""
         if st is None:
             self.preflight_label.configure(
-                text="等待 arm status（需要新版固件，且4轴在线）", fg="#b00020")
+                text=prefix + "等待 arm status（需要新版固件，且4轴在线）", fg="#b00020")
             return
         self.arm_status = st
         reasons = []
@@ -306,12 +308,12 @@ class ArmDebugWindow:
         self.ready = not reasons
         if self.ready:
             self.preflight_label.configure(
-                text=f"预检 PASS | 4轴在线/使能/量程/零位/ID使能 | "
+                text=prefix + f"预检 PASS | 4轴在线/使能/量程/零位/ID使能 | "
                      f"motion=ON | home_valid={'yes' if st['home_valid'] else 'no'}",
                 fg="#1b5e20")
         else:
             self.preflight_label.configure(
-                text="预检 FAIL | " + "；".join(reasons[:6]) +
+                text=prefix + "预检 FAIL | " + "；".join(reasons[:6]) +
                      (" ..." if len(reasons) > 6 else ""),
                 fg="#b00020")
 
