@@ -1760,6 +1760,15 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                 except Exception:
                     pass
                 plot.cmd_box = cmd_box
+                last_cmd_key = [0.0]
+
+                def on_cmd_text_change(_text):
+                    last_cmd_key[0] = time.monotonic()
+
+                try:
+                    cmd_box.on_text_change(on_cmd_text_change)
+                except Exception:  # noqa: BLE001
+                    pass
                 plot.log_text = plot.fig.text(
                     0.31, 0.135, "", fontsize=12, va="bottom", ha="left")
 
@@ -1914,7 +1923,7 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                 return []
 
             ani = animation.FuncAnimation(
-                plot.fig, update, interval=100, cache_frame_data=False)
+                plot.fig, update, interval=200, cache_frame_data=False)
             # 保存引用，避免 FuncAnimation 被提前回收。
             plot.ani = ani
 
@@ -1924,6 +1933,31 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                 reader.stop()
 
             plot.fig.canvas.mpl_connect("close_event", on_close)
+
+            if gui_mode:
+                root_window = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+
+                def watch_input():
+                    if user_closed:
+                        return
+                    try:
+                        capturing = bool(getattr(cmd_box, "capturekeystrokes", False))
+                        # TextBox 在 Enter 后仍可能保持capturekeystrokes=True；
+                        # 只在“正在打字”的短窗口内暂停，空闲后恢复曲线刷新。
+                        active_typing = (capturing and
+                                         time.monotonic() - last_cmd_key[0] < 0.6)
+                        if active_typing:
+                            ani.event_source.stop()
+                        else:
+                            ani.event_source.start()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        root_window.after(100, watch_input)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                root_window.after(100, watch_input)
 
             try:
                 plt.show(block=True)
