@@ -64,6 +64,16 @@ try:
     import matplotlib.pyplot as plt
     from matplotlib.widgets import RadioButtons, Button, TextBox
     import matplotlib.animation as animation
+
+    matplotlib.rcParams.update({
+        "font.size": 14,
+        "axes.labelsize": 14,
+        "axes.titlesize": 14,
+        "xtick.labelsize": 14,
+        "ytick.labelsize": 14,
+        "legend.fontsize": 13,
+        "figure.titlesize": 16,
+    })
 except ImportError:
     print("缺少依赖 matplotlib，请先运行: pip install matplotlib")
     sys.exit(1)
@@ -226,14 +236,15 @@ def choose_serial_port_gui():
 
     root = tk.Tk()
     root.title("选择电机监测串口")
-    root.geometry("640x420")
+    root.geometry("760x500")
     root.resizable(False, False)
-    tk.Label(root, text="请选择当前开发板的串口：", anchor="w").pack(
-        fill="x", padx=12, pady=(12, 6))
-    listbox = tk.Listbox(root, font=("Consolas", 11), activestyle="dotbox")
+    root.option_add("*Font", "{Microsoft YaHei UI} 13")
+    tk.Label(root, text="请选择当前开发板的串口：", anchor="w", font=("Microsoft YaHei UI", 13)).pack(
+        fill="x", padx=14, pady=(14, 8))
+    listbox = tk.Listbox(root, font=("Consolas", 13), activestyle="dotbox")
     listbox.pack(fill="both", expand=True, padx=12, pady=6)
-    info = tk.Label(root, text="", anchor="w", fg="#555555")
-    info.pack(fill="x", padx=12)
+    info = tk.Label(root, text="", anchor="w", fg="#555555", font=("Microsoft YaHei UI", 12))
+    info.pack(fill="x", padx=14)
 
     result = {"port": None}
 
@@ -277,11 +288,14 @@ def choose_serial_port_gui():
 
     buttons = tk.Frame(root)
     buttons.pack(fill="x", padx=12, pady=(4, 12))
-    tk.Button(buttons, text="刷新", width=10, command=on_refresh).pack(side="left")
-    tk.Button(buttons, text="预览模式（无主控）", command=on_demo).pack(
-        side="left", padx=(8, 0))
-    tk.Button(buttons, text="取消", width=10, command=on_cancel).pack(side="right")
-    tk.Button(buttons, text="确定", width=10, command=on_ok).pack(side="right", padx=6)
+    tk.Button(buttons, text="刷新", width=10, command=on_refresh,
+              font=("Microsoft YaHei UI", 13)).pack(side="left")
+    tk.Button(buttons, text="预览模式（无主控）", command=on_demo,
+              font=("Microsoft YaHei UI", 13)).pack(side="left", padx=(8, 0))
+    tk.Button(buttons, text="取消", width=10, command=on_cancel,
+              font=("Microsoft YaHei UI", 13)).pack(side="right")
+    tk.Button(buttons, text="确定", width=10, command=on_ok,
+              font=("Microsoft YaHei UI", 13)).pack(side="right", padx=6)
     listbox.bind("<Double-Button-1>", on_ok)
     root.protocol("WM_DELETE_WINDOW", on_cancel)
     refresh()
@@ -329,17 +343,18 @@ def ask_inertia_values(parent, values, default_axis=0):
         return None
     top = tk.Toplevel(parent)
     top.title("惯量设置 J")
-    top.geometry("620x600")
-    top.minsize(580, 560)
+    top.geometry("840x740")
+    top.minsize(780, 680)
     top.resizable(True, True)
     top.transient(parent)
     top.grab_set()
-    font = ("Microsoft YaHei UI", 11)
+    top.option_add("*Font", "{Microsoft YaHei UI} 13")
+    font = ("Microsoft YaHei UI", 13)
 
     tk.Label(top, text="每轴等效惯量 J（kg·m²）", font=font).pack(
         anchor="w", padx=18, pady=(14, 4))
     tk.Label(top, text="运动惯量力矩 = J·α；α 由速度差分并低通滤波得到。",
-             fg="#555555", font=font, wraplength=570,
+             fg="#555555", font=font, wraplength=780,
              justify="left").pack(anchor="w", padx=18, pady=(0, 10))
 
     row_frame = tk.Frame(top)
@@ -397,13 +412,14 @@ def ask_one_turn_params(parent, default_axis=0):
     result = {"ok": False, "axis": default_axis, "speed": 0.2, "direction": "+"}
     top = tk.Toplevel(parent)
     top.title("单圈测试")
-    top.geometry("680x450")
-    top.minsize(620, 420)
+    top.geometry("840x540")
+    top.minsize(780, 500)
     top.resizable(True, True)
     top.transient(parent)
     top.grab_set()
+    top.option_add("*Font", "{Microsoft YaHei UI} 13")
     top.columnconfigure(1, weight=1)
-    font = ("Microsoft YaHei UI", 11)
+    font = ("Microsoft YaHei UI", 13)
 
     axis_var = tk.StringVar(value=str(default_axis))
     speed_var = tk.StringVar(value="0.200")
@@ -427,11 +443,11 @@ def ask_one_turn_params(parent, default_axis=0):
     tk.Radiobutton(top, text="反方向（-）", variable=dir_var, value="-",
                    font=font).grid(row=3, column=1, sticky="w", padx=18)
     tk.Label(top, text="测试会自动发送 turns 1 +/-速度，结束时自动失能。",
-             fg="#555555", font=font, wraplength=600,
+             fg="#555555", font=font, wraplength=760,
              justify="left").grid(row=4, column=0, columnspan=3, sticky="w",
                                   padx=18, pady=(18, 4))
     tk.Label(top, textvariable=error_var, fg="#b00020", font=font,
-             wraplength=600, justify="left").grid(
+             wraplength=760, justify="left").grid(
         row=5, column=0, columnspan=3, sticky="w", padx=18)
 
     def on_ok(_event=None):
@@ -602,7 +618,7 @@ def open_arm_debug(plot, reader):
                 pass
 
 
-def fit_matplotlib_window(fig, width=1380, height=930):
+def fit_matplotlib_window(fig, width=1500, height=930):
     """把 Tk 窗口放进屏幕内，避免底部命令框被屏幕边缘裁掉。
 
     Windows 高 DPI 下 Tk 自己的 geometry 位置可能和实际物理窗口不一致，
@@ -642,6 +658,9 @@ def fit_matplotlib_window(fig, width=1380, height=930):
             user32.MoveWindow(hwnd, px, py, pw, ph, True)
         except Exception:  # noqa: BLE001
             pass
+        # 当前机器 Tk 的逻辑屏幕宽度小于物理屏幕，固定 geometry 会被压小；
+        # 默认最大化以保证大字号/多轴状态栏完整显示，用户仍可手动还原窗口。
+
     except Exception:  # noqa: BLE001
         pass
 
@@ -1118,13 +1137,13 @@ class DemoReader(threading.Thread):
 
 class LivePlot:
     def __init__(self, title, max_points=MAX_POINTS, window_title=None):
-        self.fig, self.ax = plt.subplots(figsize=(12.8, 7.8))
+        self.fig, self.ax = plt.subplots(figsize=(15.0, 9.3))
         try:
             self.fig.canvas.manager.set_window_title(
                 window_title or "T-0008 达妙电机曲线")
         except Exception:
             pass
-        self.fig.suptitle(title, fontsize=12, y=0.995)
+        self.fig.suptitle(title, fontsize=15, y=0.995)
 
         self.max_points = max_points
         self.selected_axis = 0
@@ -1169,13 +1188,13 @@ class LivePlot:
 
         self.ax.set_xlabel("time (s)")
         self.ax.grid(True, alpha=0.35)
-        self.ax.tick_params(labelsize=10.5)
+        self.ax.tick_params(labelsize=13)
 
         self.status_text = self.fig.text(0.30, 0.955,
                                          "遥测未开启：在终端输入 log on 开始调试监测（关闭窗口时自动保存）",
-                                         fontsize=11, va="top", ha="left")
+                                         fontsize=13, va="top", ha="left")
         self.txt_cur = self.ax.text(0.01, 0.96, "", transform=self.ax.transAxes,
-                                    fontsize=10.5, va="top", ha="left",
+                                    fontsize=13, va="top", ha="left",
                                     bbox=dict(boxstyle="round", facecolor="white",
                                               alpha=0.85, edgecolor="none", pad=2))
 
@@ -1236,21 +1255,29 @@ class LivePlot:
         }
         self.selected = "位置"
 
-        self.fig.subplots_adjust(left=0.31, right=0.98, top=0.80, bottom=0.12)
-        self.fig.text(0.03, 0.80, "选择曲线", fontsize=11)
+        self.fig.subplots_adjust(left=0.31, right=0.98, top=0.74, bottom=0.12)
+        self.fig.text(0.03, 0.80, "选择曲线", fontsize=13)
         radio_ax = self.fig.add_axes([0.03, 0.45, 0.18, 0.31])
         self.radio = RadioButtons(radio_ax, list(self.channels.keys()))
         for label in self.radio.labels:
-            label.set_fontsize(9.5)
+            label.set_fontsize(12)
         self.radio.on_clicked(self._on_select)
 
-        self.fig.text(0.03, 0.915, "显示轴（点击切换）", fontsize=9.5)
+        self.fig.text(0.03, 0.915, "显示轴（点击切换）", fontsize=12)
         axis_ax = self.fig.add_axes([0.03, 0.84, 0.18, 0.05])
         self.axis_btn = Button(axis_ax, "轴0")
+        try:
+            self.axis_btn.label.set_fontsize(12.5)
+        except Exception:
+            pass
         self.axis_btn.on_clicked(self._cycle_axis)
 
         history_ax = self.fig.add_axes([0.03, 0.38, 0.18, 0.065])
         self.history_btn = Button(history_ax, "历史数据")
+        try:
+            self.history_btn.label.set_fontsize(12.5)
+        except Exception:
+            pass
         self.history_btn.on_clicked(self._pick_history)
 
         # 类钟表位置表盘：12 点方向为 0°，顺时针为正。
@@ -1265,13 +1292,13 @@ class LivePlot:
         self.dial_ax.set_xticklabels(
             ["0°" if d == 0 else "90°" if d == 90 else "180°" if d == 180
              else "270°" if d == 270 else "" for d in range(0, 360, 30)])
-        self.dial_ax.tick_params(labelsize=9)
+        self.dial_ax.tick_params(labelsize=11)
         self.dial_ax.grid(True, alpha=0.35)
         self.dial_ax.set_facecolor("white")
         (self.dial_needle,) = self.dial_ax.plot(
             [], [], color="#e53935", linewidth=2.8, solid_capstyle="round", zorder=4)
         self.dial_ax.plot([0], [0], "o", color="black", markersize=4, zorder=5)
-        self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）", fontsize=10)
+        self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）", fontsize=12)
 
         # 历史回放转盘动画状态：只在历史窗口里启用，不影响实时监测。
         self._history_rows = []
@@ -1378,7 +1405,7 @@ class LivePlot:
         else:
             self.dial_needle.set_data([], [])
             self.dial_ax.set_title("位置表盘（12 点 = 0°，顺时针为正）\n等待数据...",
-                                   fontsize=10)
+                                   fontsize=12)
             return
         deg = math.degrees(pos)
         theta = math.radians(deg % 360.0)
@@ -1391,7 +1418,7 @@ class LivePlot:
         if self._history_rows and self._history_started:
             title += (f"\n回放 {self._history_t_s:.1f} / "
                       f"{self._history_total_s:.1f} s")
-        self.dial_ax.set_title(title, fontsize=10)
+        self.dial_ax.set_title(title, fontsize=12)
 
     def set_history_rows(self, rows):
         """保存历史回放的时间轴和位置，按轴分组，供表盘动画使用。"""
@@ -1463,7 +1490,7 @@ class LivePlot:
             for line, _label in cfg["lines"]:
                 line.set_visible(line in chosen)
         self.ax.set_ylabel(ch["ylabel"])
-        legend_size = 9 if ch.get("multi") else 10.5
+        legend_size = 11 if ch.get("multi") else 13
         self.ax.legend([line for line, _label in ch["lines"]],
                        [label for _line, label in ch["lines"]],
                        loc="upper right", fontsize=legend_size, ncol=2 if ch.get("multi") else 1)
@@ -1633,9 +1660,9 @@ class LivePlot:
             if not data["t"]:
                 continue
             axis_parts.append(
-                f"轴{axis}:{'在线' if data['online'][-1] else '离线'}/"
-                f"{'使能' if data['enabled'][-1] else '失能'}/"
-                f"err{int(data['fb_err'][-1])}"
+                f"轴{axis}:{'在' if data['online'][-1] else '离'}/"
+                f"{'使' if data['enabled'][-1] else '失'}/"
+                f"e{int(data['fb_err'][-1])}"
             )
         axis_summary = "多轴: " + (" | ".join(axis_parts) if axis_parts else "等待数据")
         force_parts = []
@@ -1655,13 +1682,13 @@ class LivePlot:
             force_summary = "四轴受力/补偿: 等待数据"
         self.status_text.set_text(
             f"{axis_summary}\n"
-            f"{force_summary}\n\n"
-            f"当前轴{self.selected_axis} 在线 {'YES' if online else 'NO'} | "
-            f"使能 {'YES' if enabled else 'NO'} | "
-            f"fb_err {err:.0f} | 温度 {tmos:.0f}/{trotor:.0f}°C | "
-            f"目标 kp {self.kp[-1]:.2f} kd {self.kd[-1]:.2f} tff {self.t_ff[-1]:.2f}\n"
-            f"位置 {pos:+.4f} (目标 {pdes:+.4f}, 误差 {pdes-pos:+.4f}) | "
-            f"速度 {vel:+.4f} (目标 {vdes:+.4f}) | 力矩 {torque:+.4f} N·m"
+            f"{force_summary}\n"
+            f"当前轴{self.selected_axis} | 在线 {'YES' if online else 'NO'} | "
+            f"使能 {'YES' if enabled else 'NO'} | fb_err {err:.0f} | "
+            f"温度 {tmos:.0f}/{trotor:.0f}°C | "
+            f"kp {self.kp[-1]:.2f} kd {self.kd[-1]:.2f} tff {self.t_ff[-1]:.2f}\n"
+            f"位置 {pos:+.4f} | 目标 {pdes:+.4f} | 误差 {pdes-pos:+.4f}\n"
+            f"速度 {vel:+.4f} | 目标 {vdes:+.4f} | 力矩 {torque:+.4f} N·m"
         )
         self._update_current_text()
         self._update_dial()
@@ -1716,30 +1743,33 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
         while not user_closed:
             plot = LivePlot(f"T-0008 调试监测 (CSV: {csv_path})")
             if demo:
-                plot.fig.suptitle(
-                    f"T-0008 预览模式（模拟数据，CSV: {csv_path}）",
-                    fontsize=12, y=0.995)
+                plot.fig.suptitle("T-0008 预览模式（模拟数据）",
+                                  fontsize=15, y=0.995)
 
             if gui_mode:
                 # 给底部命令区和日志区留出空间。
                 plot.status_text.set_text(
                     "正在自动开启遥测，等待数据...（关闭窗口时自动保存）")
                 # GUI 模式保留命令框所需的下方空间。
-                plot.fig.set_size_inches(13.2, 8.2, forward=True)
+                plot.fig.set_size_inches(15.0, 9.3, forward=True)
                 plot.fig.subplots_adjust(bottom=0.36)
                 cmd_ax = plot.fig.add_axes([0.31, 0.06, 0.55, 0.05])
                 cmd_box = TextBox(cmd_ax, "输入", initial="")
+                try:
+                    cmd_box.text_disp.set_fontsize(13)
+                except Exception:
+                    pass
                 plot.cmd_box = cmd_box
                 plot.log_text = plot.fig.text(
-                    0.31, 0.135, "", fontsize=9.5, va="bottom", ha="left")
+                    0.31, 0.135, "", fontsize=12, va="bottom", ha="left")
 
                 # 发送目标：串口 / OpenAI 兼容 API 中转站 / 本机 DSH。
-                plot.fig.text(0.03, 0.292, "发送到", fontsize=10)
+                plot.fig.text(0.03, 0.292, "发送到", fontsize=12)
                 mode_ax = plot.fig.add_axes([0.03, 0.095, 0.18, 0.17])
                 plot.send_mode = "串口"
                 mode_radio = RadioButtons(mode_ax, ["串口", "API 中转站", "本机 DSH"])
                 for label in mode_radio.labels:
-                    label.set_fontsize(9.5)
+                    label.set_fontsize(12)
                 plot.mode_radio = mode_radio
 
                 def on_mode(label, plot=plot, reader=reader):
@@ -1750,6 +1780,10 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
 
                 ai_btn_ax = plot.fig.add_axes([0.03, 0.31, 0.18, 0.055])
                 ai_btn = Button(ai_btn_ax, "API 设置")
+                try:
+                    ai_btn.label.set_fontsize(12.5)
+                except Exception:
+                    pass
                 plot.ai_settings_btn = ai_btn
 
                 def on_ai_settings(_event, plot=plot, reader=reader):
@@ -1824,7 +1858,7 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                     btn_ax = plot.fig.add_axes([0.31 + idx * 0.095, 0.012, 0.09, 0.038])
                     btn = Button(btn_ax, label)
                     try:
-                        btn.label.set_fontsize(9.0)
+                        btn.label.set_fontsize(11.5)
                     except Exception:  # noqa: BLE001
                         pass
                     if command == "__one_turn__":

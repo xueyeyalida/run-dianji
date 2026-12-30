@@ -65,11 +65,12 @@ def ask_params(default_axis=0, default_speed=DEFAULT_SPEED, direction="+",
         raise RuntimeError("没有 tkinter，请用命令行参数 --port/--axis/--speed/--direction")
     root = tk.Tk()
     root.title("达妙电机 单圈测试")
-    root.geometry("760x500")
-    root.minsize(680, 460)
+    root.geometry("920x620")
+    root.minsize(840, 560)
     root.resizable(True, True)
+    root.option_add("*Font", "{Microsoft YaHei UI} 13")
     style = ttk.Style(root)
-    font = ("Microsoft YaHei UI", 11)
+    font = ("Microsoft YaHei UI", 13)
     style.configure("TLabel", font=font)
     style.configure("TButton", font=font)
     style.configure("TRadiobutton", font=font)
@@ -113,7 +114,7 @@ def ask_params(default_axis=0, default_speed=DEFAULT_SPEED, direction="+",
 
     note = ttk.Label(frame, text="测试开始后自动发送 turns 1 +/-速度，结束时失能。\n"
                                   "请先关闭已经占用该串口的监测软件。",
-                     foreground="#555555", justify="left", wraplength=660)
+                     foreground="#555555", justify="left", wraplength=800)
     note.grid(row=4, column=0, columnspan=3, sticky="w", pady=(18, 8))
     status = ttk.Label(frame, text="", foreground="#b00020")
     status.grid(row=5, column=0, columnspan=3, sticky="w")

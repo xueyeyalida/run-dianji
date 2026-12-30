@@ -117,11 +117,17 @@ class ArmDebugWindow:
 
         self.top = tk.Toplevel(parent)
         self.top.title("机械臂调试 - T-0008")
-        self.top.geometry("940x880")
-        self.top.minsize(860, 800)
+        self.top.geometry("1100x1000")
+        self.top.minsize(1000, 920)
         self.top.resizable(True, True)
-        self.font = ("Microsoft YaHei UI", 10)
-        self.mono = ("Consolas", 9)
+        self.top.option_add("*Font", "{Microsoft YaHei UI} 13")
+        self.font = ("Microsoft YaHei UI", 13)
+        self.mono = ("Consolas", 11)
+        try:
+            ttk.Style(self.top).configure("TNotebook.Tab",
+                                          font=("Microsoft YaHei UI", 12))
+        except Exception:
+            pass
         self._build()
         self.top.protocol("WM_DELETE_WINDOW", self.close)
         self.top.after(100, self.refresh_status)
@@ -131,7 +137,7 @@ class ArmDebugWindow:
     def _build(self):
         top = self.top
         self.preflight_label = tk.Label(
-            top, text="等待 arm status ...", font=("Microsoft YaHei UI", 11),
+            top, text="等待 arm status ...", font=("Microsoft YaHei UI", 14),
             justify="left", anchor="w", fg="#333333")
         self.preflight_label.pack(fill="x", padx=12, pady=(10, 4))
 
@@ -202,7 +208,7 @@ class ArmDebugWindow:
         tab3 = ttk.Frame(nb)
         nb.add(tab3, text="姿态示教 / J估计")
         tk.Label(tab3, text="姿态示教：使用固件 arm pose 槽0~7；这是离散点示教，不是连续轨迹。",
-                 font=self.font, wraplength=850, justify="left").pack(
+                 font=self.font, wraplength=1000, justify="left").pack(
             anchor="w", padx=8, pady=(10, 4))
         row3 = tk.Frame(tab3)
         row3.pack(anchor="w", padx=8, pady=6)
@@ -230,7 +236,7 @@ class ArmDebugWindow:
                   command=self.stop_playback).pack(side="left", padx=4)
 
         tk.Label(tab3, text="单轴表观J估计（仅空载/水平轴/低摩擦时参考；不是R1整臂J(q)）",
-                 font=self.font, wraplength=850, justify="left").pack(
+                 font=self.font, wraplength=1000, justify="left").pack(
             anchor="w", padx=8, pady=(18, 4))
         row4 = tk.Frame(tab3)
         row4.pack(anchor="w", padx=8, pady=6)
