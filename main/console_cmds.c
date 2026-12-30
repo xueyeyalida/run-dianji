@@ -1130,9 +1130,12 @@ static void arm_print_status(void)
             if (dm_link_reg_read_raw_axis(i, DM_RID_TIMEOUT, timeout_raw)) {
                 memcpy(&timeout_ms, timeout_raw, sizeof(timeout_ms));
             }
-            printf(" zero=%s pmax=%.2f timeout=%u",
+            printf(" zero=%s pmax=%.2f timeout=%u ranges=%s fb_err=%u "
+                   "esc=0x%02X mst=0x%02X",
                    dm_link_get_position_verified(i) ? "yes" : "no",
-                   (double)m.p_max, (unsigned)timeout_ms);
+                   (double)m.p_max, (unsigned)timeout_ms,
+                   m.ranges_ok ? "yes" : "no", (unsigned)m.fb_err,
+                   (unsigned)m.esc_id, (unsigned)m.mst_id);
         } else {
             printf(" 未配置");
         }

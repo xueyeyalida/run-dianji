@@ -570,6 +570,32 @@ def start_builtin_one_turn(reader, plot):
     threading.Thread(target=worker, daemon=True, name="one-turn-test").start()
 
 
+def open_arm_debug(plot, reader):
+    """打开机械臂台架调试窗口（只创建一个窗口）。"""
+    existing = getattr(plot, "arm_debug_window", None)
+    if existing is not None and not getattr(existing, "closed", True):
+        try:
+            existing.top.lift()
+            existing.top.focus_force()
+        except Exception:
+            pass
+        return
+    try:
+        parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+    except Exception:
+        parent = None
+    try:
+        from arm_debug_window import ArmDebugWindow
+        plot.arm_debug_window = ArmDebugWindow(parent, plot, reader)
+    except Exception as exc:  # noqa: BLE001
+        reader.push_log(f"[机械臂窗口] 打开失败: {exc}")
+        if messagebox is not None:
+            try:
+                messagebox.showerror("机械臂窗口", str(exc))
+            except Exception:
+                pass
+
+
 def fit_matplotlib_window(fig, width=1380, height=930):
     """把 Tk 窗口放进屏幕内，避免底部命令框被屏幕边缘裁掉。
 
@@ -707,6 +733,7 @@ class SerialReader(threading.Thread):
         self.auto_log_on = auto_log_on
         self.data_queue = deque()
         self.log_queue = deque(maxlen=200)
+        self.recent_lines = deque(maxlen=400)
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
         self.stop_flag = threading.Event()
@@ -857,6 +884,7 @@ class SerialReader(threading.Thread):
             elif "最近结果:" in line:
                 self.job_result = line.split("最近结果:", 1)[-1].strip()
             with self.lock:
+                self.recent_lines.append(line)
                 self.log_queue.append(f"[fw] {line}")
             print(f"[fw] {line}")
             return
@@ -884,6 +912,10 @@ class SerialReader(threading.Thread):
             logs = list(self.log_queue)
             self.log_queue.clear()
         return logs
+
+    def get_recent_lines(self):
+        with self.lock:
+            return list(self.recent_lines)
 
     def push_log(self, text):
         with self.lock:
@@ -923,6 +955,8 @@ class LivePlot:
         self.max_points = max_points
         self.selected_axis = 0
         self.axis_ids = [0]
+        self.fault_events = []
+        self._last_fb_err = [0.0] * MAX_AXES
         self.inertia_j = load_inertia_values()
         self.axis_data = {}
         for axis in range(MAX_AXES):
@@ -1375,6 +1409,15 @@ class LivePlot:
             data["jtorque"].append(self.inertia_j[axis] * alpha)
             if d["fb_err"] >= 5:
                 print(f"[警告] 轴{axis} 反馈故障码 fb_err={d['fb_err']:.0f} @ t={tsec:.2f}s")
+            code = d["fb_err"]
+            if code >= 8.0 and code != self._last_fb_err[axis]:
+                self.fault_events.append((tsec, axis, code))
+                try:
+                    self.ax.axvline(tsec, color="#d62728", linestyle=":",
+                                    linewidth=0.9, alpha=0.4)
+                except Exception:
+                    pass
+            self._last_fb_err[axis] = code
 
     def redraw(self):
         if not self.t:
@@ -1592,13 +1635,14 @@ def run_live(port, baud, csv_path, gui_mode=False):
                     ("急停", "estop"),
                     ("惯量设置", "__inertia__"),
                     ("单圈测试", "__one_turn__"),
+                    ("机械臂", "__arm__"),
                 ]
                 plot.group_buttons = []
                 for idx, (label, command) in enumerate(group_buttons):
-                    btn_ax = plot.fig.add_axes([0.31 + idx * 0.105, 0.012, 0.095, 0.038])
+                    btn_ax = plot.fig.add_axes([0.31 + idx * 0.095, 0.012, 0.09, 0.038])
                     btn = Button(btn_ax, label)
                     try:
-                        btn.label.set_fontsize(9.5)
+                        btn.label.set_fontsize(9.0)
                     except Exception:  # noqa: BLE001
                         pass
                     if command == "__one_turn__":
@@ -1607,6 +1651,10 @@ def run_live(port, baud, csv_path, gui_mode=False):
                             start_builtin_one_turn(reader, plot))
                     elif command == "__inertia__":
                         btn.on_clicked(on_inertia_settings)
+                    elif command == "__arm__":
+                        btn.on_clicked(
+                            lambda _event, reader=reader, plot=plot:
+                            open_arm_debug(plot, reader))
                     else:
                         btn.on_clicked(
                             lambda _event, reader=reader, command=command:
