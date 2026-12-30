@@ -12,7 +12,7 @@ import threading
 import time
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 
 ARM_AXES = 4
 FAULT_NAMES = {
@@ -177,8 +177,7 @@ class ArmDebugWindow:
         tk.Button(action_row, text="回Home", font=self.font,
                   command=self.go_home).pack(side="left", padx=4)
         tk.Button(action_row, text="全部使能", font=self.font,
-                  command=lambda: self.reader.send_cmd("all enable")).pack(
-            side="left", padx=4)
+                  command=self.enable_all).pack(side="left", padx=4)
         tk.Button(action_row, text="全部失能", font=self.font,
                   command=lambda: self.reader.send_cmd("all disable")).pack(
             side="left", padx=4)
@@ -422,6 +421,18 @@ class ArmDebugWindow:
         self.reader.send_cmd("arm hold " + " ".join(f"{v:.5f}" for v in cur))
         self.note.set("已发送保持当前位置")
 
+    def enable_all(self):
+        if not self.preview:
+            try:
+                if not messagebox.askyesno(
+                        "全部使能",
+                        "确认全部电机使能？\n请确认机械臂周围安全、急停可用。",
+                        parent=self.top):
+                    return
+            except Exception:
+                pass
+        self.reader.send_cmd("all enable")
+
     def go_home(self):
         if not self.ready:
             self.note.set("预检未通过，拒绝回Home")
@@ -429,6 +440,11 @@ class ArmDebugWindow:
         if not self.arm_status or not self.arm_status["home_valid"]:
             self.note.set("home_valid=no，先执行 arm sethome")
             return
+        try:
+            if not messagebox.askyesno("回Home", "确认执行回Home？", parent=self.top):
+                return
+        except Exception:
+            pass
         self.reader.send_cmd("arm home 2000")
         self.note.set("已发送回Home")
 
@@ -507,6 +523,15 @@ class ArmDebugWindow:
         if self.playback_running:
             self.note.set("回放已在进行")
             return
+        if not self.preview:
+            try:
+                if not messagebox.askyesno(
+                        "姿态回放",
+                        "确认按顺序回放姿态槽？\n请确认机械臂周围安全。",
+                        parent=self.top):
+                    return
+            except Exception:
+                pass
         a = self._pose_id(self.pose_from, "起始姿态")
         b = self._pose_id(self.pose_to, "结束姿态")
         if a is None or b is None or b < a:

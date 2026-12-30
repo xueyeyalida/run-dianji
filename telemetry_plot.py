@@ -36,6 +36,7 @@ T-0008 达妙电机 200Hz 遥测曲线显示工具。
 """
 
 import argparse
+import bisect
 import csv
 import ctypes
 import datetime
@@ -616,6 +617,26 @@ def open_arm_debug(plot, reader):
                 messagebox.showerror("机械臂窗口", str(exc))
             except Exception:
                 pass
+
+
+def open_tools(plot, reader, cmd_history, csv_path):
+    existing = getattr(plot, "tools_window", None)
+    if existing is not None:
+        try:
+            existing.top.lift()
+            existing.top.focus_force()
+        except Exception:
+            pass
+        return
+    try:
+        parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+    except Exception:
+        parent = None
+    try:
+        from app_tools import ToolsWindow
+        plot.tools_window = ToolsWindow(parent, plot, reader, cmd_history, csv_path)
+    except Exception as exc:  # noqa: BLE001
+        reader.push_log(f"[工具窗口] 打开失败: {exc}")
 
 
 def fit_matplotlib_window(fig, width=1500, height=930):
@@ -1254,6 +1275,10 @@ class LivePlot:
             },
         }
         self.selected = "位置"
+        self.auto_y = True
+        self.user_frozen = False
+        self.cursor_enabled = True
+        self.events = []
 
         self.fig.subplots_adjust(left=0.31, right=0.98, top=0.74, bottom=0.12)
         self.fig.text(0.03, 0.80, "选择曲线", fontsize=13)
@@ -1312,6 +1337,16 @@ class LivePlot:
         self._history_start_monotonic = 0.0
 
         self._apply_selection()
+        self.cursor_v = self.ax.axvline(0.0, color="#444444", linewidth=0.8,
+                                        linestyle=":", visible=False)
+        self.cursor_h = self.ax.axhline(0.0, color="#444444", linewidth=0.8,
+                                        linestyle=":", visible=False)
+        self.cursor_text = self.ax.text(
+            0.015, 0.88, "", transform=self.ax.transAxes, fontsize=11,
+            va="top", ha="left", visible=False,
+            bbox=dict(boxstyle="round", facecolor="white", alpha=0.82,
+                      edgecolor="none", pad=2))
+        self.fig.canvas.mpl_connect("motion_notify_event", self._on_cursor_move)
         self.t0 = None
         fit_matplotlib_window(self.fig)
 
@@ -1320,6 +1355,63 @@ class LivePlot:
         self.selected_axis = axis
         for key, dq in self.axis_data[axis].items():
             setattr(self, key, dq)
+
+    def _on_cursor_move(self, event):
+        if (not self.cursor_enabled or not self.t or
+                event.inaxes is not self.ax or self.selected == "表盘"):
+            for artist in (self.cursor_v, self.cursor_h, self.cursor_text):
+                artist.set_visible(False)
+            return
+        x = event.xdata
+        if x is None:
+            return
+        t = list(self.t)
+        idx = bisect.bisect_left(t, x)
+        if idx >= len(t):
+            idx = len(t) - 1
+        if idx > 0 and abs(t[idx - 1] - x) < abs(t[idx] - x):
+            idx -= 1
+        tx = t[idx]
+        self.cursor_v.set_xdata([tx, tx])
+        self.cursor_v.set_visible(True)
+        self.cursor_h.set_ydata([event.ydata, event.ydata])
+        self.cursor_h.set_visible(True)
+        self.cursor_text.set_text(
+            f"t={tx:.3f}s  pos={self.pos[idx]:+.4f}  "
+            f"vel={self.vel[idx]:+.4f}  torque={self.torque[idx]:+.4f}")
+        self.cursor_text.set_visible(True)
+        self.fig.canvas.draw_idle()
+
+    def set_frozen(self, frozen):
+        self.user_frozen = bool(frozen)
+        ani = getattr(self, "ani", None)
+        if ani is not None:
+            if self.user_frozen:
+                ani.event_source.stop()
+            else:
+                ani.event_source.start()
+
+    def set_cursor_enabled(self, enabled):
+        self.cursor_enabled = bool(enabled)
+        if not self.cursor_enabled:
+            for artist in (self.cursor_v, self.cursor_h, self.cursor_text):
+                artist.set_visible(False)
+            self.fig.canvas.draw_idle()
+
+    def set_auto_y(self, enabled):
+        self.auto_y = bool(enabled)
+        if self.auto_y and self.t:
+            self._update_ylim()
+
+    def add_event(self, text):
+        t = self.t[-1] if self.t else 0.0
+        self.events.append((t, str(text)))
+        try:
+            self.ax.axvline(t, color="#7b1fa2", linestyle=":", linewidth=0.8,
+                            alpha=0.5)
+            self.fig.canvas.draw_idle()
+        except Exception:
+            pass
 
     def set_inertia_values(self, values):
         """更新每轴J，并重算已采样的J·α。"""
@@ -1550,6 +1642,8 @@ class LivePlot:
             )
 
     def _update_ylim(self):
+        if not self.auto_y:
+            return
         if self.selected == "四轴重力/受力":
             vals = []
             for axis in range(MULTI_AXIS_COUNT):
@@ -1715,7 +1809,7 @@ def _stdin_cmd_loop(reader):
         reader.send_cmd(line)
 
 
-def run_live(port, baud, csv_path, gui_mode=False, demo=False):
+def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0):
     if demo:
         reader = DemoReader(csv_path)
         print("预览模式: 不连接主控，使用4轴模拟遥测；命令只做模拟。")
@@ -1738,10 +1832,17 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
         cmd_thread.start()
 
     user_closed = False
+    cmd_history = []
     ai_results = queue.Queue()
     try:
         while not user_closed:
             plot = LivePlot(f"T-0008 调试监测 (CSV: {csv_path})")
+            try:
+                if 0 <= int(default_axis) < MAX_AXES:
+                    plot._bind_axis(int(default_axis))
+                    plot.axis_btn.label.set_text(f"轴{int(default_axis)}")
+            except Exception:
+                pass
             if demo:
                 plot.fig.suptitle("T-0008 预览模式（模拟数据）",
                                   fontsize=15, y=0.995)
@@ -1830,6 +1931,8 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                     mode = getattr(plot, "send_mode", "串口")
                     if mode == "串口":
                         reader.send_cmd(text)
+                        cmd_history.append(text)
+                        plot.add_event(text)
                     elif mode == "API 中转站":
                         reader.push_log("正在请求 API 中转站...")
 
@@ -1861,10 +1964,11 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                     ("惯量设置", "__inertia__"),
                     ("单圈测试", "__one_turn__"),
                     ("机械臂", "__arm__"),
+                    ("工具", "__tools__"),
                 ]
                 plot.group_buttons = []
                 for idx, (label, command) in enumerate(group_buttons):
-                    btn_ax = plot.fig.add_axes([0.31 + idx * 0.095, 0.012, 0.09, 0.038])
+                    btn_ax = plot.fig.add_axes([0.31 + idx * 0.083, 0.012, 0.075, 0.038])
                     btn = Button(btn_ax, label)
                     try:
                         btn.label.set_fontsize(11.5)
@@ -1880,10 +1984,26 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                         btn.on_clicked(
                             lambda _event, reader=reader, plot=plot:
                             open_arm_debug(plot, reader))
-                    else:
+                    elif command == "__tools__":
                         btn.on_clicked(
-                            lambda _event, reader=reader, command=command:
-                            reader.send_cmd(command))
+                            lambda _event, reader=reader, plot=plot,
+                            cmd_history=cmd_history, csv_path=csv_path:
+                            open_tools(plot, reader, cmd_history, csv_path))
+                    else:
+                        def on_group(_event, command=command, reader=reader):
+                            if command == "all enable":
+                                if messagebox is not None:
+                                    try:
+                                        if not messagebox.askyesno(
+                                                "全部使能",
+                                                "确认全部电机使能？\n"
+                                                "请确认机械臂周围安全、急停可用。",
+                                                parent=plot.fig.canvas.get_tk_widget().winfo_toplevel()):
+                                            return
+                                    except Exception:
+                                        pass
+                            reader.send_cmd(command)
+                        btn.on_clicked(on_group)
                     plot.group_buttons.append(btn)
 
                 fit_matplotlib_window(plot.fig)
@@ -1948,7 +2068,7 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False):
                         # 只在“正在打字”的短窗口内暂停，空闲后恢复曲线刷新。
                         active_typing = (capturing and
                                          time.monotonic() - last_cmd_key[0] < 0.6)
-                        if active_typing:
+                        if active_typing or plot.user_frozen:
                             if not paused_by_input[0]:
                                 ani.event_source.stop()
                                 paused_by_input[0] = True
@@ -2029,8 +2149,24 @@ def main():
         run_csv_replay(args.csv)
         return
 
+    settings = {}
+    try:
+        from app_tools import load_app_settings
+        settings = load_app_settings()
+    except Exception:
+        pass
+
     demo = args.demo
-    port = args.port or find_serial_port()
+    configured_port = str(settings.get("port", "")).strip()
+    port = args.port or None
+    if not port and not demo and configured_port:
+        try:
+            if any(p.device == configured_port
+                   for p in serial.tools.list_ports.comports()):
+                port = configured_port
+        except Exception:
+            pass
+    port = port or find_serial_port()
     if not demo and not port and args.gui and args.port is None:
         port = choose_serial_port_gui()
     if port == "__demo__":
@@ -2053,6 +2189,17 @@ def main():
         sys.exit(1)
 
     csv_path = args.out or datetime.datetime.now().strftime("telemetry_%Y%m%d_%H%M%S.csv")
+    out_dir = str(settings.get("out_dir", "")).strip()
+    if not args.out and out_dir:
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            csv_path = os.path.join(out_dir, csv_path)
+        except Exception:
+            pass
+    try:
+        default_axis = int(settings.get("default_axis", 0))
+    except Exception:
+        default_axis = 0
     print(f"{'预览模式' if demo else '串口'}: {port} @ {args.baud}，CSV: {csv_path}")
     if demo:
         print("提示: 预览模式不连接主控；曲线/预检/按钮用于查看功能，不会驱动真实电机。")
@@ -2061,7 +2208,8 @@ def main():
         print("提示: 阶跃测试做法 -> 曲线窗口打开期间直接在本终端输入固件命令，"
               "依次执行 log on、enable，然后 pos <目标弧度> (或 spin <目标速度>) 作为阶跃输入；"
               "p_des/v_des 曲线的跳变时刻即阶跃起点，对比 pos/vel 曲线即为阶跃响应。")
-    run_live(port, args.baud, csv_path, gui_mode=args.gui, demo=demo)
+    run_live(port, args.baud, csv_path, gui_mode=args.gui, demo=demo,
+             default_axis=default_axis)
 
 
 if __name__ == "__main__":
