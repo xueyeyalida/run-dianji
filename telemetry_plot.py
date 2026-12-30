@@ -644,6 +644,12 @@ def open_tools(plot, reader, cmd_history, csv_path):
         plot.tools_window = ToolsWindow(parent, plot, reader, cmd_history, csv_path)
     except Exception as exc:  # noqa: BLE001
         reader.push_log(f"[工具窗口] 打开失败: {exc}")
+        if messagebox is not None:
+            try:
+                messagebox.showerror("工具窗口", str(exc),
+                                     parent=parent if isinstance(parent, tk.Misc) else None)
+            except Exception:
+                pass
 
 
 def fit_matplotlib_window(fig, width=1500, height=930):

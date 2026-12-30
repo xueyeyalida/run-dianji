@@ -66,6 +66,8 @@ class ToolsWindow:
         self.reader = reader
         self.cmd_history = cmd_history
         self.csv_path = csv_path
+        self._extra_history_paths = []
+        self._last_cmd_count = -1
         self.font = ("Microsoft YaHei UI", 12)
         self.top = tk.Toplevel(parent)
         self.top.title("T-0008 工具")
@@ -98,6 +100,9 @@ class ToolsWindow:
         lines = self.reader.get_recent_lines()
         if query:
             lines = [x for x in lines if query in x.lower()]
+        if len(self.cmd_history) != self._last_cmd_count:
+            self._last_cmd_count = len(self.cmd_history)
+            self.refresh_commands()
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", tk.END)
         self.log_text.insert("1.0", "\n".join(lines[-300:]))
@@ -122,16 +127,18 @@ class ToolsWindow:
             paths = list(self.top.tk.splitlist(event.data))
         except Exception:
             return None
+        existing = {os.path.abspath(p) for p in glob.glob("*.csv")}
+        existing.update(os.path.abspath(p) for p in self._extra_history_paths)
         for path in paths:
             if not path.lower().endswith(".csv"):
                 continue
-            if path not in self._cwd_history_paths():
-                self.history_list.insert(tk.END, path)
+            ap = os.path.abspath(path)
+            if ap in existing:
+                continue
+            self._extra_history_paths.append(path)
+            existing.add(ap)
+            self.history_list.insert(tk.END, path)
         return "COPY"
-
-    @staticmethod
-    def _cwd_history_paths():
-        return set(glob.glob("*.csv"))
 
     def _build(self):
         nb = ttk.Notebook(self.top)
@@ -306,7 +313,7 @@ class ToolsWindow:
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(MULTI_FIELDS)
-            for axis in range(4):
+            for axis in sorted(self.plot.axis_data):
                 d = self.plot.axis_data[axis]
                 for i, tsec in enumerate(d["t"]):
                     if not (x0 <= tsec <= x1):
@@ -330,6 +337,14 @@ class ToolsWindow:
         messagebox.showinfo("截图", f"已保存:\n{path}", parent=self.top)
 
     def open_skeleton(self):
+        existing = getattr(self, "skeleton", None)
+        if existing is not None and not getattr(existing, "closed", True):
+            try:
+                existing.top.lift()
+                existing.top.focus_force()
+            except Exception:
+                pass
+            return
         try:
             from skeleton_window import SkeletonWindow
             self.skeleton = SkeletonWindow(self.top, self.plot)
@@ -339,8 +354,12 @@ class ToolsWindow:
     # 历史
     def refresh_history(self):
         query = self.search_var.get().strip().lower()
+        self._extra_history_paths = [p for p in self._extra_history_paths
+                                     if os.path.exists(p)]
+        paths = list(dict.fromkeys(glob.glob("*.csv") +
+                                   self._extra_history_paths))
         self._history_files = []
-        for p in glob.glob("*.csv"):
+        for p in paths:
             if query:
                 hay = (p + " " + str(self.history_meta.get(p, ""))).lower()
                 if query not in hay:
@@ -431,6 +450,9 @@ class ToolsWindow:
                 if old in self.history_meta:
                     self.history_meta[new] = self.history_meta.pop(old)
                     save_history_meta(self.history_meta)
+                if old in self._extra_history_paths:
+                    self._extra_history_paths = [
+                        new if p == old else p for p in self._extra_history_paths]
             except OSError as exc:
                 messagebox.showerror("重命名失败", str(exc), parent=self.top)
             self.refresh_history()
@@ -472,7 +494,7 @@ class ToolsWindow:
     def make_report(self):
         try:
             with open(self.csv_path, "r", encoding="utf-8", errors="replace") as f:
-                rows = sum(1 for _ in f) - 1
+                rows = max(0, sum(1 for _ in f) - 1)
         except OSError as exc:
             messagebox.showerror("报告", str(exc), parent=self.top)
             return
