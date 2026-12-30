@@ -2121,6 +2121,45 @@ def run_csv_replay(csv_path):
     plt.show()
 
 
+def run_compare(path1, path2, axis=0):
+    """两个CSV同图对比：位置和力矩两个子图。"""
+    try:
+        rows1 = load_csv_rows(path1, max_points=MAX_HISTORY_POINTS)
+        rows2 = load_csv_rows(path2, max_points=MAX_HISTORY_POINTS)
+    except Exception as exc:  # noqa: BLE001
+        print(f"读取CSV失败: {exc}")
+        return
+
+    def extract(rows):
+        out = [r for r in rows if int(r[0]) == int(axis)]
+        if not out:
+            return [], []
+        t0 = out[0][1]
+        return [(r[1] - t0) / 1e6 for r in out], out
+
+    t1, r1 = extract(rows1)
+    t2, r2 = extract(rows2)
+    if not t1 and not t2:
+        print(f"两个CSV都没有轴{axis}的数据")
+        return
+    fig, axes = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
+    if t1:
+        axes[0].plot(t1, [r[2] for r in r1], label=os.path.basename(path1))
+        axes[1].plot(t1, [r[4] for r in r1], label=os.path.basename(path1))
+    if t2:
+        axes[0].plot(t2, [r[2] for r in r2], label=os.path.basename(path2))
+        axes[1].plot(t2, [r[4] for r in r2], label=os.path.basename(path2))
+    axes[0].set_ylabel("位置 (rad)")
+    axes[1].set_ylabel("力矩 (N·m)")
+    axes[1].set_xlabel("time (s)")
+    axes[0].grid(True, alpha=0.35)
+    axes[1].grid(True, alpha=0.35)
+    axes[0].legend()
+    fig.suptitle(f"CSV对比 - 轴{axis}", fontsize=14)
+    fig.tight_layout()
+    plt.show(block=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="T-0008 达妙电机 200Hz 遥测曲线显示工具")
     ap.add_argument("--port", default=None, help="串口名，如 COM5；不指定则自动搜索")
@@ -2133,7 +2172,15 @@ def main():
                     help="无终端 GUI 模式：命令输入和日志显示在曲线窗口内")
     ap.add_argument("--demo", action="store_true",
                     help="无主控预览：使用4轴模拟遥测，不打开串口")
+    ap.add_argument("--compare", nargs=2, default=None,
+                    help="两个CSV同图对比")
+    ap.add_argument("--compare-axis", type=int, default=0,
+                    help="对比哪个轴，默认0")
     args = ap.parse_args()
+
+    if args.compare:
+        run_compare(args.compare[0], args.compare[1], args.compare_axis)
+        return
 
     if args.history:
         csv_path = choose_history_csv(None)

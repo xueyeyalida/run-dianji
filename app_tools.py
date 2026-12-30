@@ -33,6 +33,24 @@ def save_app_settings(data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
+def _history_meta_path():
+    return os.path.join(os.getcwd(), "history_meta.json")
+
+
+def load_history_meta():
+    try:
+        with open(_history_meta_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_history_meta(data):
+    with open(_history_meta_path(), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
 class ToolsWindow:
     def __init__(self, parent, plot, reader, cmd_history, csv_path):
         self.plot = plot
@@ -102,6 +120,15 @@ class ToolsWindow:
                   command=self.delete_history).pack(side="left", padx=2)
         tk.Button(buttons, text="重命名", font=self.font,
                   command=self.rename_history).pack(side="left", padx=2)
+        tagrow = tk.Frame(tab2)
+        tagrow.pack(fill="x", padx=8, pady=(0, 6))
+        tk.Label(tagrow, text="标签/备注:", font=self.font).pack(side="left")
+        self.tag_var = tk.StringVar()
+        tk.Entry(tagrow, textvariable=self.tag_var, font=self.font).pack(
+            side="left", fill="x", expand=True, padx=6)
+        tk.Button(tagrow, text="保存标签", font=self.font,
+                  command=self.save_tag).pack(side="left")
+        self.history_meta = load_history_meta()
         self.history_list.bind("<<ListboxSelect>>", self._on_history_select)
 
         # 命令
@@ -222,8 +249,10 @@ class ToolsWindow:
         query = self.search_var.get().strip().lower()
         self._history_files = []
         for p in glob.glob("*.csv"):
-            if query and query not in p.lower():
-                continue
+            if query:
+                hay = (p + " " + str(self.history_meta.get(p, ""))).lower()
+                if query not in hay:
+                    continue
             try:
                 self._history_files.append((os.path.getmtime(p), p))
             except OSError:
@@ -240,11 +269,24 @@ class ToolsWindow:
         p = self.history_list.get(sel[0])
         try:
             st = os.stat(p)
+            tags = str(self.history_meta.get(p, ""))
+            self.tag_var.set(tags)
             self.history_info.configure(
                 text=f"{p} | {st.st_size/1024:.0f}KB | "
-                     f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st.st_mtime))}")
+                     f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st.st_mtime))}"
+                     + (f" | 标签: {tags}" if tags else ""))
         except OSError:
             pass
+
+    def save_tag(self):
+        sel = self.history_list.curselection()
+        if not sel:
+            return
+        p = self.history_list.get(sel[0])
+        self.history_meta[p] = self.tag_var.get().strip()
+        save_history_meta(self.history_meta)
+        self.refresh_history()
+        self.history_info.configure(text=f"{p} | 标签已保存: {self.history_meta[p]}")
 
     def open_history(self):
         for p in self.history_list.curselection():
@@ -255,8 +297,12 @@ class ToolsWindow:
         if len(sel) != 2:
             messagebox.showinfo("对比", "请选择恰好两个CSV", parent=self.top)
             return
-        for i in sel:
-            self._open_csv(self.history_list.get(i))
+        p1 = self.history_list.get(sel[0])
+        p2 = self.history_list.get(sel[1])
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "telemetry_plot.py")
+        subprocess.Popen([sys.executable, script, "--compare", p1, p2,
+                          "--compare-axis", str(self.plot.selected_axis)])
 
     def _open_csv(self, path):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -270,12 +316,14 @@ class ToolsWindow:
         if not messagebox.askyesno("删除", f"删除选中的 {len(sel)} 个CSV？",
                                    parent=self.top):
             return
-        for i in sel:
-            p = self.history_list.get(i)
+        paths = [self.history_list.get(i) for i in sel]
+        for p in paths:
             try:
                 os.remove(p)
+                self.history_meta.pop(p, None)
             except OSError as exc:
                 messagebox.showerror("删除失败", str(exc), parent=self.top)
+        save_history_meta(self.history_meta)
         self.refresh_history()
 
     def rename_history(self):
@@ -288,6 +336,9 @@ class ToolsWindow:
         if new and new != old:
             try:
                 os.rename(old, new)
+                if old in self.history_meta:
+                    self.history_meta[new] = self.history_meta.pop(old)
+                    save_history_meta(self.history_meta)
             except OSError as exc:
                 messagebox.showerror("重命名失败", str(exc), parent=self.top)
             self.refresh_history()
