@@ -73,9 +73,20 @@ class ToolsWindow:
         self.top.minsize(900, 700)
         self.top.option_add("*Font", "{Microsoft YaHei UI} 12")
         self.top.resizable(True, True)
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
         self._build()
         self._setup_dnd()
         self.top.after(600, self.refresh_logs)
+
+    def close(self):
+        try:
+            self.plot.tools_window = None
+        except Exception:
+            pass
+        try:
+            self.top.destroy()
+        except Exception:
+            pass
 
     def refresh_logs(self):
         try:

@@ -623,11 +623,18 @@ def open_tools(plot, reader, cmd_history, csv_path):
     existing = getattr(plot, "tools_window", None)
     if existing is not None:
         try:
-            existing.top.lift()
-            existing.top.focus_force()
+            alive = bool(existing.top.winfo_exists())
         except Exception:
-            pass
-        return
+            alive = False
+        if alive:
+            try:
+                existing.top.lift()
+                existing.top.focus_force()
+            except Exception:
+                pass
+            return
+        # 用户已经关掉旧工具窗口；必须清掉引用，否则永远点不开。
+        plot.tools_window = None
     try:
         parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
     except Exception:
