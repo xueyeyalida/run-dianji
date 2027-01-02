@@ -982,6 +982,10 @@ class SerialReader(threading.Thread):
         self.stat_rows = 0
         self.stat_drops = 0
         self.rate_hz = 0.0
+        # 最近一次真正解析到遥测/状态行的时间(monotonic); 底盘窗口用它判状态新鲜,
+        # 不依赖 LivePlot 是否在消费数据(曲线冻结时也不会误判固件断线).
+        self.last_tel_rx_t = 0.0
+        self.last_chs_rx_t = 0.0
         self._stat_win = 0
         self._stat_t0 = time.monotonic()
         self._last_t_us = {}
@@ -1116,6 +1120,8 @@ class SerialReader(threading.Thread):
     def _handle_line(self, line):
         if not line:
             return
+        if line.startswith("CHS,") or line.startswith("底盘:"):
+            self.last_chs_rx_t = time.monotonic()
         row = None
         if line.startswith("TEL2,"):
             parts = line.split(",")[1:]
@@ -1126,6 +1132,7 @@ class SerialReader(threading.Thread):
                 row[0] = float(int(row[0]))
             except ValueError:
                 return
+            self.last_tel_rx_t = time.monotonic()
         elif line.startswith("TEL,"):
             # 兼容旧单轴固件：补 axis=0。
             parts = line.split(",")[1:]
@@ -1135,6 +1142,7 @@ class SerialReader(threading.Thread):
                 row = [0.0] + [float(x) for x in parts]
             except ValueError:
                 return
+            self.last_tel_rx_t = time.monotonic()
         elif line.startswith("TELHDR2,") or line.startswith("TELHDR,"):
             pass  # 表头仅供人工核对列顺序，列顺序已固定对应
             return
@@ -2034,7 +2042,25 @@ class LivePlot:
         """
         if not self._is_chassis_mode:
             return list(range(MULTI_AXIS_COUNT))
-        if any(self.axis_data[a]["t"] for a in range(8, 12)):
+        # 只认最近 0.5s 内的新鲜数据: 混合布局 4~11 有新鲜数据 → 4~11; 否则 0~7.
+        # 避免上次连接残留的 8~11 轴旧数据把纯底盘/混合布局标签认错.
+        tmax = 0.0
+        for d in self.axis_data.values():
+            try:
+                tq = d.get("t")
+                if tq:
+                    tmax = max(tmax, float(tq[-1]))
+            except Exception:
+                continue
+
+        def fresh(a):
+            try:
+                tq = self.axis_data[a].get("t")
+                return bool(tq and tmax > 0.0 and float(tq[-1]) >= tmax - 0.5)
+            except Exception:
+                return False
+
+        if any(fresh(a) for a in range(8, 12)):
             return list(range(4, 12))
         return list(range(8))
 

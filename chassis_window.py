@@ -392,6 +392,7 @@ class ChassisWindow:
         self.fw_selftest = ""
         self.fw_cfg_values = {}
         self._expect_fw_cfg_until = 0.0
+        self._cfg_push_pending = False
         self.stair_down = False
         self._homing_preview = 0
         # 实测状态保护: 记录最后一条新状态内容/时间, 断线或状态过期时停止保活与动作
@@ -399,6 +400,7 @@ class ChassisWindow:
         self._last_status_rx_t = 0.0
         self._fw_status_rx_t = time.monotonic()
         self._last_tel_t = 0.0
+        self._last_reader_rx_t = 0.0
         self._fw_stale = False
         self._fw_stale_logged = False
         self._fw_fault = False
@@ -1335,11 +1337,26 @@ class ChassisWindow:
         except Exception:
             connected = False
         now = time.monotonic()
-        # 遥测新鲜度: TEL2 的 t 在增长说明固件还活着; 断线或长时间没有新 TEL2 判 stale
-        tel_t = self._telemetry_latest_t()
-        if tel_t > getattr(self, "_last_tel_t", 0.0) + 1e-6:
-            self._last_tel_t = tel_t
-            self._fw_status_rx_t = now
+        # 遥测新鲜度优先用 SerialReader 实际收到 TEL/CHS 的时间戳(即使曲线被冻结也能判活);
+        # 没有该字段的旧 reader/测试桩才退回看 plot.axis_data 的 t 是否在增长.
+        rx_ts = 0.0
+        has_reader_ts = False
+        for attr in ("last_chs_rx_t", "last_tel_rx_t"):
+            if hasattr(self.reader, attr):
+                has_reader_ts = True
+                try:
+                    rx_ts = max(rx_ts, float(getattr(self.reader, attr) or 0.0))
+                except Exception:
+                    pass
+        if has_reader_ts:
+            if rx_ts > getattr(self, "_last_reader_rx_t", 0.0):
+                self._last_reader_rx_t = rx_ts
+                self._fw_status_rx_t = now
+        else:
+            tel_t = self._telemetry_latest_t()
+            if tel_t > getattr(self, "_last_tel_t", 0.0) + 1e-6:
+                self._last_tel_t = tel_t
+                self._fw_status_rx_t = now
         if not connected:
             self._mark_fw_stale("串口断开")
             return
@@ -1666,12 +1683,22 @@ class ChassisWindow:
         self._log_event(
             "全向轮方向符号已保存(左前/右前/左后/右后)=" + ",".join(str(s) for s in signs))
         if not self.preview:
-            self._send("chassis cfg set omni.dir " + ",".join(str(s) for s in signs))
-            self._send("chassis cfg save")
-            self._log_event("方向符号已下发固件并保存 NVS（需底盘停止/轴未使能时生效）")
+            why = self._cfg_busy_reason()
+            if why:
+                self._log_event(f"方向符号已存APP，但未下发固件：{why}")
+                self.lbl_calib_note.configure(
+                    text="已保存方向符号：" + " / ".join(str(s) for s in signs)
+                         + f"（仅APP；未下发固件：{why}）")
+                return
+            self._send("chassis cfg set omni.dir " + ",".join(str(s) for s in signs), log=False)
+            self._send("chassis cfg save", log=False)
+            self._send("chassis cfg", log=False)
+            self._expect_fw_cfg_until = time.monotonic() + 2.0
+            self._cfg_push_pending = True
+            self._log_event("方向符号已发送固件，等待 CFG 回读确认…")
         self.lbl_calib_note.configure(
             text="已保存方向符号：" + " / ".join(str(s) for s in signs)
-                 + ("（预览模拟生效）" if self.preview else "（已下发固件 omni.dir + save）"))
+                 + ("（预览模拟生效）" if self.preview else "（已发送固件 omni.dir + save，等待回读）"))
 
     def _calib_straight_test(self):
         if self.estop:
@@ -1706,9 +1733,9 @@ class ChassisWindow:
         trim = vy_norm / 0.30，固件直行时自动加 vy += trim*vx。
         """
         val = simpledialog.askfloat(
-            "直线标定", "直线测试 2 秒(vx=0.30)后，实测横向偏移 cm（左负右正；不偏填 0）：",
+            "直线标定", f"直线测试 {float(getattr(self, '_straight_test_t', 2.0)):.1f} 秒(vx={float(getattr(self, '_straight_test_vx', 0.30)):.2f})后，实测横向偏移 cm（左负右正；不偏填 0）：",
             parent=self.top)
-        if val is None:
+        if val is None or not math.isfinite(float(val)):
             return
         max_vy = float(self.cfg.get("omni", {}).get("max_vy", 0.6)) or 0.6
         lat_m = float(val) / 100.0
@@ -1727,11 +1754,19 @@ class ChassisWindow:
         self._log_event("直线标定闭环：" + note +
                         "（之后直行会自动反向补偿；可重新测试并记录多次迭代修正）")
         if not self.preview:
-            self._send(f"chassis cfg set omni.straight_trim {trim:.4f}")
-            self._send("chassis cfg save")
-            self._log_event("已下发固件 omni.straight_trim 并保存 NVS")
+            why = self._cfg_busy_reason()
+            if why:
+                self._log_event(f"直线修正已存APP，但未下发固件：{why}")
+                self.lbl_calib_note.configure(text=note + f"（仅APP；未下发固件：{why}）")
+                return
+            self._send(f"chassis cfg set omni.straight_trim {trim:.4f}", log=False)
+            self._send("chassis cfg save", log=False)
+            self._send("chassis cfg", log=False)
+            self._expect_fw_cfg_until = time.monotonic() + 2.0
+            self._cfg_push_pending = True
+            self._log_event("直线修正已发送固件，等待 CFG 回读确认…")
         self.lbl_calib_note.configure(
-            text=note + ("（预览生效）" if self.preview else "（已下发固件 + 保存）"))
+            text=note + ("（预览生效）" if self.preview else "（已发送固件 + 保存，等待回读）"))
 
     def _bench_single_start(self, idx, rad_s):
         if self.estop:
@@ -1949,12 +1984,40 @@ class ChassisWindow:
             self.small_target = [base + self.small_trim[0], base + self.small_trim[1]]
         self._sync_param_vars()
 
+    def _cfg_busy_reason(self):
+        """返回当前不能下发 cfg 的原因; 空串表示可以下发。
+        对应固件 chassis cfg set/save 的 busy 规则: 台阶流程/驱动/台架/回零/jog/悬空保持都拒绝;
+        抬升停在 H0 保持时固件允许改参数."""
+        if self.preview:
+            return ""
+        if self._fw_stale:
+            return "固件状态过期/断线"
+        if self._lift_active_sequence() or self.paused:
+            return "台阶流程进行中"
+        if self._bench_override is not None or self._bench_current is not None:
+            return "台架单轴点动/自测进行中"
+        if self.jog_dir != 0 or self.single_jog is not None:
+            return "手动抬升 jog 进行中"
+        if any(abs(v) > 1e-6 for v in self.omni_cmd):
+            return "全向轮行驶中（先点底盘停止）"
+        if abs(self.lift_turns[0]) > 0.2 or abs(self.lift_turns[1]) > 0.2:
+            return "抬升悬空保持（先回 H0）"
+        if self._fw_fault:
+            return "固件故障锁存中"
+        return ""
+
     def _push_params_to_firmware(self, log=True):
-        """把参数页配置逐条下发到固件(chassis cfg set ... + save)，固件有范围钳位会回显。"""
+        """把参数页配置逐条下发到固件(chassis cfg set ... + save)，并读回 CFG 校验。"""
         if self.preview:
             return 0
-        if self._fw_stale:
-            self._log_event("参数未下发：固件状态过期/断线，未发送 cfg 命令")
+        why = self._cfg_busy_reason()
+        if why:
+            if log:
+                self._log_event(f"参数未下发固件：{why}（APP 配置已保存，可停止后重新点保存）")
+                try:
+                    messagebox.showinfo("参数", f"APP 配置已保存，但未下发固件：\n{why}\n请先停止/回 H0，再点保存参数。", parent=self.top)
+                except Exception:
+                    pass
             return 0
         sent = 0
         for section, key, _label in PARAM_SPECS:
@@ -1976,10 +2039,13 @@ class ChassisWindow:
             signs = [1, 1, 1, 1]
         self._send("chassis cfg set omni.dir " + ",".join(str(s) for s in signs), log=False)
         self._send("chassis cfg save", log=False)
+        # 读回固件实际生效值, 由 _sync_from_firmware 解析 CFG 行后对比确认(固件会钳位/可能拒绝)
+        self._send("chassis cfg", log=False)
+        self._expect_fw_cfg_until = time.monotonic() + 2.0
+        self._cfg_push_pending = True
         if log:
             self._log_event(
-                f"已下发 {sent + 2} 条参数命令到固件(参数页数值 + omni.dir + save)；"
-                "需底盘停止/抬升未伺服时才会生效，固件串口会回显 CFG 结果")
+                f"已发送 {sent + 2} 条参数命令(含 omni.dir + save)，正在等待固件 CFG 回读确认…")
         return sent + 2
 
     def _preset_items(self):
@@ -2516,6 +2582,12 @@ class ChassisWindow:
     def _lift_trim(self, idx, delta):
         if self.estop:
             return
+        if not self.preview and self._fw_stale:
+            self._log_event("固件状态过期/断线，不能发送抬升微调")
+            return
+        if not self.preview and (self.jog_dir != 0 or self.single_jog is not None):
+            self._log_event("手动 jog 进行中，先松开/停止再微调")
+            return
         if self.preview:
             self.lift_turns[idx] = max(0.0, min(
                 float(self.cfg["lift"]["max_turns"]), self.lift_turns[idx] + delta))
@@ -2729,12 +2801,19 @@ class ChassisWindow:
                     same += 1
             except (TypeError, ValueError):
                 pass
+        pending = bool(getattr(self, "_cfg_push_pending", False))
+        self._cfg_push_pending = False
         if diffs:
-            msg = (f"固件参数对比：{same} 项一致，{len(diffs)} 项不一致；"
-                   + "；".join(diffs[:6]) + (" …" if len(diffs) > 6 else "")
-                   + "。点“保存参数”可把 APP 值全部下发给固件。")
+            if pending:
+                msg = (f"参数下发回读：{same} 项一致，但 {len(diffs)} 项不一致(可能被固件拒绝/钳位)；"
+                       + "；".join(diffs[:6]) + (" …" if len(diffs) > 6 else ""))
+            else:
+                msg = (f"固件参数对比：{same} 项一致，{len(diffs)} 项不一致；"
+                       + "；".join(diffs[:6]) + (" …" if len(diffs) > 6 else "")
+                       + "。点“保存参数”可把 APP 值全部下发给固件。")
         else:
-            msg = f"固件参数对比：{same} 项全部一致（omni.dir 也一致）"
+            msg = (f"参数下发成功：固件回读 {same} 项全部一致" if pending
+                   else f"固件参数对比：{same} 项全部一致（omni.dir 也一致）")
         self._log_event(msg)
         try:
             self.top_status.configure(text=msg[:60])
@@ -2786,10 +2865,21 @@ class ChassisWindow:
                 got = data if isinstance(data, dict) else None
             if not isinstance(got, dict):
                 raise ValueError("不是有效的底盘配置 JSON")
-            for section in ("h_up", "lift", "omni", "small", "stair", "alarms"):
+            for section in ("h_up", "lift", "omni", "small", "stair", "bench", "alarms"):
                 src = got.get(section)
-                if isinstance(src, dict):
-                    self.cfg.setdefault(section, {}).update(src)
+                if not isinstance(src, dict):
+                    continue
+                # 导入前过滤: 数值字段必须是有限数字(防止 NaN/Inf/字符串污染配置)
+                clean = {}
+                for k, v in src.items():
+                    if isinstance(v, bool) or v is None or isinstance(v, str):
+                        clean[k] = v
+                    elif isinstance(v, (int, float)):
+                        if math.isfinite(float(v)):
+                            clean[k] = v
+                    elif isinstance(v, list):
+                        clean[k] = v
+                self.cfg.setdefault(section, {}).update(clean)
             if isinstance(got.get("h_presets"), list):
                 self.cfg["h_presets"] = [dict(p) for p in got["h_presets"] if isinstance(p, dict)]
             if isinstance(got.get("profiles"), list):
@@ -2820,6 +2910,9 @@ class ChassisWindow:
 
     # -------------------------------------------------------------- stair
     def _trim_small(self, idx, delta):
+        if not self.preview and self._fw_stale:
+            self._log_event("固件状态过期/断线，不能发送小轮微调")
+            return
         self.small_trim[idx] = max(-0.5, min(0.5, self.small_trim[idx] + delta))
         self._log_event(f"小轮{'左' if idx == 0 else '右'}微调 {self.small_trim[idx]:+.2f} m/s")
         if not self.preview:
@@ -3907,7 +4000,9 @@ class ChassisWindow:
                 if not self.estop and self._bench_override is not None:
                     idx, rad = self._bench_override
                     if idx < 4:
-                        v = rad * 0.076
+                        # 用配置里的有效半径换算预览速度/角度, 与实测口径一致
+                        radius = float(self.cfg.get("omni", {}).get("radius", 0.076))
+                        v = rad * radius
                         self.omni_actual[idx] = v
                         self.omni_target[idx] = v
                         self.omni_angle[idx] += rad * dt
@@ -3920,7 +4015,8 @@ class ChassisWindow:
                         self.lift_current[i] = 1.5
                     else:
                         i = idx - 6
-                        self.small_actual[i] = rad * 0.03
+                        radius = float(self.cfg.get("small", {}).get("radius", 0.030))
+                        self.small_actual[i] = rad * radius
                         self.small_angle[i] += rad * dt
                         self.small_current[i] = 1.0
             else:

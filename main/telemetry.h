@@ -13,6 +13,7 @@
  * 热路径，不会影响 200Hz 控制任务、safespin、enable/disable、TWAI。
  */
 #include <stdbool.h>
+#include <stdint.h>
 
 // 创建遥测任务（默认禁用状态）。只应调用一次，建议在 dm_link_start() 之后调用。
 void telemetry_init(void);
@@ -22,3 +23,9 @@ void telemetry_set_enabled(bool on);
 
 // 查询当前是否已开启。
 bool telemetry_is_enabled(void);
+
+// 设置遥测输出频率(Hz, 1~200). 机械臂默认 200Hz; 底盘默认用 main.c 降到 30Hz:
+// 8 轴 × 200Hz = 1600 行/s, 会超过 USB Serial/JTAG/串口缓冲和主机处理能力, 造成积压.
+// 本函数线程安全, 可从初始化阶段或命令中调用.
+void telemetry_set_rate_hz(uint32_t hz);
+uint32_t telemetry_get_rate_hz(void);

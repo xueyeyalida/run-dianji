@@ -680,6 +680,20 @@ static void chassis_load_cfg(void)
         buf.version != CH_CFG_VERSION || buf.size != (uint16_t)sizeof(buf)) {
         return;
     }
+    // 逐字段检查有限性: 损坏的 NaN/Inf 不能被 clamp 静默变成边界值(如轮半径变成 0.005),
+    // 整块拒绝并回退默认参数, 避免用错误标定值跑电机.
+    {
+        const float *fp = &buf.omni_radius;
+        size_t nfloats = (sizeof(buf) - (size_t)((const char *)fp - (const char *)&buf)) /
+                         sizeof(float);
+        for (size_t k = 0; k < nfloats; k++) {
+            if (!isfinite(fp[k])) {
+                ESP_LOGW(TAG, "NVS 参数含非法值(NaN/Inf) 第%u项, 已忽略并回退默认参数",
+                         (unsigned)k);
+                return;
+            }
+        }
+    }
     s_cfg = buf;
     chassis_cfg_sanitize();
     chassis_apply_cfg_defaults();
@@ -1133,6 +1147,7 @@ static void chassis_abort_stair_fault(const char *why)
     s_stair_down = false;
     s_paused = false;
     s_fault_latched = true;
+    s_lift_coord_valid = false;   // 故障中止后抬升可能已失去保持/下滑, 坐标需重新回零/设零
     s_lift_servo_active = false;
     s_lift_jog_active = false;
     s_lift_target_valid[0] = s_lift_target_valid[1] = false;
@@ -1201,6 +1216,8 @@ static void bench_clear(void)
 static void lift_home_cancel_hold(void)
 {
     if (s_home_state == CH_HOME_IDLE) return;
+    // 中途取消回零: 已经离开原零点/尚未建立新零点, 旧坐标不再可信, 需重新 home 或设零
+    s_lift_coord_valid = false;
     s_home_state = CH_HOME_IDLE;
     s_home_t = 0.0f;
     s_home_bottom[0] = s_home_bottom[1] = false;
@@ -2332,18 +2349,18 @@ static int chassis_stair_start(bool down, float creep_time, float creep_vx, floa
         printf("拒绝: 手动 jog 进行中, 先 chassis lift jog 0 0\n");
         return 1;
     }
-    lift_home_cancel_hold();
+    if (s_home_state != CH_HOME_IDLE) {
+        printf("拒绝: 抬升自动回零进行中, 先等待完成或 chassis lift home abort\n");
+        return 1;
+    }
     bench_clear();
     // 阶段1/2 需要全向轮, 因此这里使能全部底盘轴: 全向轮先在 FRONT_STEP 停住,
     // CREEP 才给速度; 小轮目标 0 无力矩自由随动, 到 ADVANCING 才给速度。
+    // 统一整组使能: ensure_mask_enabled 会先对全组做健康预检、只使能未使能轴、失败回滚本次新使能轴.
+    // 不再逐组回退(之前逐组失败时前面已使能的组没有回滚, 会留下半启动状态).
     if (!ensure_mask_enabled(CHASSIS_ALL_MASK, msg, sizeof(msg))) {
-        // 允许逐组使能(例如之前只使能了部分轴)
-        if (!ensure_mask_enabled(CHASSIS_OMNI_MASK, msg, sizeof(msg)) ||
-            !ensure_mask_enabled(CHASSIS_LIFT_MASK, msg, sizeof(msg)) ||
-            !ensure_mask_enabled(CHASSIS_SMALL_MASK, msg, sizeof(msg))) {
-            printf("底盘轴使能失败: %s\n", msg);
-            return 1;
-        }
+        printf("底盘轴使能失败: %s\n", msg);
+        return 1;
     }
     if (!small_enable_and_stop()) {
         // 启动失败回滚: 把本次使能的底盘轴统一失能, 不留半启动状态
@@ -2662,8 +2679,12 @@ void chassis_console(int argc, char **argv)
     // 机械臂组目标活动时拒绝底盘运动命令, 避免互相打架(只认正在活动的组目标)
     bool arm_busy = dm_link_get_group_mask() != 0 ||
                     dm_link_get_group_state() == DM_GROUP_RUNNING;
+    // 只读命令不受机械臂组目标占用限制; lift 只有查看状态(无参数/status)算只读,
+    // lift jog/goto/trim/zero/teach/teachfront 是运动/配置类, 必须参与 arm_busy 互斥.
+    bool lift_only_status = (strcmp(sub, "lift") == 0) &&
+                            (argc < 3 || strcmp(argv[2], "status") == 0);
     bool is_status = (strcmp(sub, "status") == 0 || strcmp(sub, "help") == 0 ||
-                      strcmp(sub, "lift") == 0 || strcmp(sub, "cfg") == 0 ||
+                      lift_only_status || strcmp(sub, "cfg") == 0 ||
                       strcmp(sub, "selftest") == 0);
 
     // cfg list 只读本地配置, 不依赖底盘轴数/在线, 必须放在轴数检查之前
@@ -2727,8 +2748,17 @@ void chassis_console(int argc, char **argv)
             return;
         }
         const char *op = argv[2];
-        bool busy = (s_mode == CH_MODE_STAIR) || s_drive_enabled || s_lift_servo_active ||
-                    s_bench_active;
+        // 参数修改忙碌判定: 台阶流程/驱动/台架/回零/手动jog/抬升确实在运动或悬空保持时拒绝;
+        // 抬升伺服只是停在 H0(圈数≈0、目标≈当前)保持时允许改参数(否则示教/回H0后永远无法保存参数).
+        bool lift_moving_or_lifted = s_lift_jog_active || (s_home_state != CH_HOME_IDLE) ||
+            (s_lift_servo_active && (
+                fabsf(s_lift_turns[0]) > 0.2f || fabsf(s_lift_turns[1]) > 0.2f ||
+                (s_lift_target_valid[0] &&
+                 fabsf(s_lift_target[0] - s_lift_turns[0]) > 0.05f) ||
+                (s_lift_target_valid[1] &&
+                 fabsf(s_lift_target[1] - s_lift_turns[1]) > 0.05f)));
+        bool busy = (s_mode == CH_MODE_STAIR) || s_paused || s_drive_enabled ||
+                    s_bench_active || lift_moving_or_lifted;
         if (strcmp(op, "set") == 0) {
             if (argc != 5) {
                 printf("用法: chassis cfg set <key> <value>（omni.dir 用 1,1,-1,1；list 查看 key）\n");
@@ -2840,6 +2870,11 @@ void chassis_console(int argc, char **argv)
             s_stair_state = CH_STAIR_IDLE;
             s_paused = false;
         }
+        // disable 是所有底盘输出的总复位: 同时清掉故障锁存/下台阶标志/暂停原因, 让后续 enable 从干净状态开始
+        s_stair_down = false;
+        s_fault_latched = false;
+        s_pause_reason[0] = '\0';
+        s_home_state = CH_HOME_IDLE;
         for (int i = 0; i < 3; i++) s_drive_cmd[i] = 0.0f;
         for (int i = 0; i < 4; i++) s_wheel_cmd_mps[i] = 0.0f;
         bool ok = dm_link_disable_mask(CHASSIS_ALL_MASK, msg, sizeof(msg));
@@ -2915,6 +2950,13 @@ void chassis_console(int argc, char **argv)
         }
         if (fabsf(rad) > 12.0f) {
             printf("拒绝: 单轴点动 |rad_s| 不能超过 12.0\n");
+            return;
+        }
+        // 同轴保活/调速度: APP 每 0.3s 会重发 bench 同一轴; 这里只刷新速度和时间戳,
+        // 绝不能走下面的 bench_clear() → 否则每 0.3s 给当前轴发一次零目标造成顿挫.
+        if (s_bench_active && s_bench_idx == (int)idx) {
+            s_bench_rad_s = rad;
+            s_bench_last_cmd_us = esp_timer_get_time();
             return;
         }
         // 抬升悬空时禁止切台架测试(切到 bench 会把抬升伺服输出清 0, 负载会掉下来)
@@ -3256,6 +3298,10 @@ void chassis_console(int argc, char **argv)
                 printf("拒绝: 台阶流程进行中\n");
                 return;
             }
+            if (s_home_state != CH_HOME_IDLE) {
+                printf("拒绝: 抬升自动回零进行中, 先等待完成或 chassis lift home abort\n");
+                return;
+            }
             if (!s_lift_coord_valid) {
                 printf("拒绝: 抬升坐标无效(尚未回零), 先 chassis lift home 或确认H0后 lift zero\n");
                 return;
@@ -3304,6 +3350,10 @@ void chassis_console(int argc, char **argv)
             }
             if (s_lift_jog_active) {
                 printf("拒绝: 手动 jog 进行中, 先 chassis lift jog 0 0 再微调\n");
+                return;
+            }
+            if (s_home_state != CH_HOME_IDLE) {
+                printf("拒绝: 抬升自动回零进行中, 先等待完成或 chassis lift home abort\n");
                 return;
             }
             if (!s_lift_coord_valid) {

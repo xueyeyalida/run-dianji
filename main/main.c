@@ -121,8 +121,12 @@ void app_main(void)
     // 轴数不足时任务仍在但不输出，chassis 命令会提示需要配满 8 轴。
     chassis_init();
 
-    // 200Hz 反馈遥测任务：默认禁用，不自动开始记录，不影响控制/安全逻辑；
+    // 反馈遥测任务：默认禁用，不自动开始记录，不影响控制/安全逻辑；
     // 通过串口 "log on" / "log off" 控制。
+    // 底盘 8 轴用 30Hz(8×30=240 行/秒)避免 USB/串口遥测积压; 机械臂保持 200Hz。
+#if CHASSIS_ONLY
+    telemetry_set_rate_hz(30);
+#endif
     telemetry_init();
 
 #if AUTO_SPIN_TEST
