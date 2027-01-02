@@ -47,6 +47,62 @@ except Exception as _exc:  # noqa: BLE001
 else:
     _IMPORT_ERROR = None
 
+_SHADER = None
+
+
+def _get_shader():
+    """自定义着色器：两盏方向光 + 环境光 + 高光（顶点色 alpha = 材质高光系数）。"""
+    global _SHADER
+    if _SHADER is not None:
+        return _SHADER
+    if gl is None:
+        return None
+    try:
+        from pyqtgraph.opengl.shaders import (ShaderProgram, VertexShader,
+                                              FragmentShader)
+        vs = """
+            uniform mat4 u_mvp;
+            uniform mat3 u_normal;
+            attribute vec4 a_position;
+            attribute vec3 a_normal;
+            attribute vec4 a_color;
+            varying vec4 v_color;
+            varying vec3 v_normal;
+            void main() {
+                v_normal = normalize(u_normal * a_normal);
+                v_color = a_color;
+                gl_Position = u_mvp * a_position;
+            }
+        """
+        fs = """
+            #ifdef GL_ES
+            precision mediump float;
+            #endif
+            varying vec4 v_color;
+            varying vec3 v_normal;
+            void main() {
+                vec3 n = normalize(v_normal);
+                if (!gl_FrontFacing) n = -n;
+                vec3 l1 = normalize(vec3(0.35, 0.55, 0.75));
+                vec3 l2 = normalize(vec3(-0.55, -0.25, 0.55));
+                float d1 = max(dot(n, l1), 0.0);
+                float d2 = max(dot(n, l2), 0.0);
+                float diff = 0.28 + 0.62 * d1 + 0.22 * d2;
+                // 高光：视线方向近似 (0,0,1)，alpha 通道当材质高光强度
+                vec3 viewDir = vec3(0.0, 0.0, 1.0);
+                vec3 h1 = normalize(l1 + viewDir);
+                vec3 h2 = normalize(l2 + viewDir);
+                float spec = (pow(max(dot(n, h1), 0.0), 46.0)
+                            + 0.4 * pow(max(dot(n, h2), 0.0), 24.0)) * v_color.a;
+                vec3 rgb = v_color.rgb * diff + vec3(1.0, 0.98, 0.94) * spec;
+                gl_FragColor = vec4(min(rgb, vec3(1.0)), 1.0);
+            }
+        """
+        _SHADER = ShaderProgram("arm_metal2", [VertexShader(vs), FragmentShader(fs)])
+    except Exception:  # noqa: BLE001
+        _SHADER = "shaded"   # 退回 pyqtgraph 内置光照
+    return _SHADER
+
 
 def here(name):
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
@@ -75,8 +131,78 @@ def _fatal(msg):
         pass
 
 
+def _is_curved_part(name):
+    """曲面件用平滑法线；平板/打印板/夹爪等保持硬边平面着色。"""
+    if name in ("4310",):
+        return True
+    keys = ("轴承", "axk", "AXK", "61805", "MF148", "海绵吸盘", "达妙",
+            "6248", "电机输出轴")
+    return any(k in name for k in keys)
+
+
+def _part_spec(name):
+    """高光强度（写入顶点色 alpha，供自定义着色器当材质高光系数）。"""
+    if any(k in name for k in ("轴承", "axk", "AXK", "61805", "MF148")):
+        return 0.85
+    if name == "4310" or any(k in name for k in ("达妙", "6248", "电机")):
+        return 0.60
+    if "吸盘" in name:
+        return 0.15
+    if any(k in name for k in ("铝方", "铝管", "铝方梁", "长杆")):
+        return 0.50
+    if "齿轮" in name:
+        return 0.55
+    if any(k in name for k in ("打印", "垫块", "大臂", "小臂", "夹爪", "法兰")):
+        return 0.25
+    return 0.35
+
+
+def _feature_edges(V, F, gv_mask, angle_deg=38.0):
+    """提取组内特征边（相邻面夹角大于阈值或边界边），返回 (M,2,3) 局部坐标。"""
+    if len(F) == 0:
+        return np.zeros((0, 2, 3), float)
+    tri = V[F]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    ln = np.linalg.norm(n, axis=1)
+    ln[ln < 1e-12] = 1.0
+    n = n / ln[:, None]
+    edge_map = {}
+    for fi in range(len(F)):
+        a, b, c = int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            if u > v:
+                u, v = v, u
+            key = u * 1000003 + v
+            rec = edge_map.get(key)
+            if rec is None:
+                edge_map[key] = [u, v, n[fi], True]
+            else:
+                cosang = float(np.dot(rec[2], n[fi]))
+                rec[3] = (rec[3] and cosang > math.cos(math.radians(angle_deg)))
+    cos_thr = math.cos(math.radians(angle_deg))
+    out = []
+    for u, v, nf, smooth in edge_map.values():
+        if not smooth:
+            if u in gv_mask and v in gv_mask:
+                out.append((V[u], V[v]))
+    # 边界边（只被一个面引用）也画出来：用计数补一遍更简单
+    count = {}
+    for fi in range(len(F)):
+        a, b, c = int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            if u > v:
+                u, v = v, u
+            count[(u, v)] = count.get((u, v), 0) + 1
+    for (u, v), cnt in count.items():
+        if cnt == 1 and u in gv_mask and v in gv_mask:
+            out.append((V[u], V[v]))
+    if not out:
+        return np.zeros((0, 2, 3), float)
+    return np.asarray(out, float)
+
+
 def load_mesh():
-    """读 npz 网格 + 补建腕部齿轮，返回分组渲染数据；没有网格文件返回 None。"""
+    """读 npz 网格 + 补建腕部齿轮，返回分组渲染数据（平面/曲面分开 + 材质 + 特征边）。"""
     npz, meta = here(MESH_NPZ), here(MESH_JSON)
     if not (os.path.exists(npz) and os.path.exists(meta)):
         return None
@@ -107,36 +233,50 @@ def load_mesh():
         V = np.vstack([V] + vs)
         F = np.vstack([F] + fs)
 
-    # 分件配色 + 固定光照（与 arm_model_window.face_colors 一致的亮度公式）
-    vcol = np.zeros((len(V), 3))
-    gv = np.zeros(len(V), np.int64)
+    # 顶点基础色 + alpha=材质高光系数；不再把固定光照烘进颜色（交给着色器实时算）
+    rgba = np.zeros((len(V), 4), np.uint8)
+    gv = np.zeros(len(V), np.int64)       # 关节组
+    sv = np.zeros(len(V), bool)           # 是否曲面平滑
     for p in parts:
-        vcol[p["v0"]:p["v1"]] = rgb(part_color(p["name"], GROUP_COLORS[p["g"]]))
-        gv[p["v0"]:p["v1"]] = p["g"]
-    tri = V[F]
-    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    ln = np.linalg.norm(n, axis=1)
-    ln[ln == 0] = 1.0
-    kshade = 0.45 + 0.55 * np.abs((n / ln[:, None]) @ LIGHT)
-    acc = np.zeros(len(V))
-    cnt = np.zeros(len(V))
-    for j in range(3):
-        np.add.at(acc, F[:, j], kshade)
-        np.add.at(cnt, F[:, j], 1.0)
-    cnt[cnt == 0] = 1.0
-    vcol = np.clip(vcol * (acc / cnt)[:, None], 0, 1)
-
-    rgba = np.empty((len(V), 4), np.uint8)
-    rgba[:, :3] = (vcol * 255).astype(np.uint8)
-    rgba[:, 3] = 255
+        c = rgb(part_color(p["name"], GROUP_COLORS[p["g"]]))
+        spec = _part_spec(p["name"])
+        a, b = p["v0"], p["v1"]
+        rgba[a:b, 0] = int(c[0] * 255)
+        rgba[a:b, 1] = int(c[1] * 255)
+        rgba[a:b, 2] = int(c[2] * 255)
+        rgba[a:b, 3] = max(8, min(255, int(spec * 255)))
+        gv[a:b] = p["g"]
+        sv[a:b] = _is_curved_part(p["name"])
 
     grp = []
     for g in range(len(groups)):
+        # 组内拆成 平面(硬边)/曲面(平滑) 两个子网格，各自用自己的法线
+        for smooth_flag in (False, True):
+            mask = (gv == g) & (sv == smooth_flag)
+            vi = np.where(mask)[0]
+            if len(vi) == 0:
+                continue
+            remap = -np.ones(len(V), np.int64)
+            remap[vi] = np.arange(len(vi))
+            fi = np.where(mask[F[:, 0]])[0] if len(F) else np.zeros(0, int)
+            if len(fi) == 0:
+                continue
+            grp.append({"g": g, "smooth": smooth_flag,
+                        "verts": V[vi], "faces": remap[F[fi]], "colors": rgba[vi]})
+    # 特征边（只给平面/薄板件画深色轮廓，让孔和板厚更清楚）
+    feats = []
+    for g in range(len(groups)):
         vi = np.where(gv == g)[0]
+        if len(vi) == 0:
+            feats.append(np.zeros((0, 2, 3), float))
+            continue
         remap = -np.ones(len(V), np.int64)
         remap[vi] = np.arange(len(vi))
         fi = np.where(gv[F[:, 0]] == g)[0]
-        grp.append({"verts": V[vi], "faces": remap[F[fi]], "colors": rgba[vi]})
+        # 平面件顶点集合（mask 用局部索引）
+        flat_mask = {i for i in range(len(vi)) if not sv[vi[i]]}
+        feats.append(_feature_edges(V[vi], remap[F[fi]], flat_mask, 38.0))
+
     piv_rel = [pivots[0]]
     for i in range(1, 4):
         piv_rel.append(pivots[i] - pivots[i - 1])
@@ -145,7 +285,8 @@ def load_mesh():
     for g in range(len(groups)):
         world0[gv == g] = V[gv == g] + np.asarray(gpiv0[g], float)
     return {"groups": grp, "pivots": pivots, "piv_rel": piv_rel,
-            "names": groups, "n_faces": len(F), "n_parts": len(parts),
+            "names": groups, "feature_edges": feats,
+            "n_faces": len(F), "n_parts": len(parts),
             "bb_min": world0.min(axis=0), "bb_max": world0.max(axis=0)}
 
 
@@ -234,21 +375,57 @@ def viewer_class():
 
         def _build_scene(self):
             self.meshes = []
-            for g, grp in enumerate(self.model["groups"]):
+            shader = _get_shader()
+            for grp in self.model["groups"]:
                 md = gl.MeshData(vertexes=grp["verts"], faces=grp["faces"],
                                  vertexColors=grp["colors"])
-                item = gl.GLMeshItem(meshdata=md, smooth=False, drawEdges=False,
-                                     computeNormals=False, glOptions="opaque")
+                item = gl.GLMeshItem(meshdata=md, smooth=bool(grp.get("smooth")),
+                                     drawEdges=False, computeNormals=True,
+                                     glOptions="opaque", shader=shader)
                 self.view.addItem(item)
                 self.meshes.append(item)
-            self.marker = gl.GLScatterPlotItem(
-                pos=np.zeros((4, 3)), color=(0.08, 0.4, 0.9, 1.0),
-                size=9, pxMode=True)
-            self.view.addItem(self.marker)
+            # 特征边：薄板/孔的轮廓线（让结构和镂空更清楚）
+            self.edge_items = []
+            for g, edges in enumerate(self.model.get("feature_edges", [])):
+                if edges is None or len(edges) == 0:
+                    continue
+                item = gl.GLLinePlotItem(pos=edges.reshape(-1, 3),
+                                         color=(0.06, 0.06, 0.07, 0.55),
+                                         width=1.0, mode="lines", antialias=True,
+                                         glOptions="translucent")
+                self.view.addItem(item)
+                self.edge_items.append((g, item, edges))
+            # 地面网格 + 参考阴影平面
             lo = self.model["bb_min"]
             hi = self.model["bb_max"]
             self.center = (lo + hi) / 2.0
             self.distance = float(np.linalg.norm(hi - lo)) * 1.35
+            try:
+                grid = gl.GLGridItem()
+                grid.setSize(x=1400, y=1400)
+                grid.setSpacing(x=100, y=100)
+                grid.setColor((115, 122, 130, 70))
+                grid.translate(float(self.center[0]), float(self.center[1]),
+                               float(lo[2]) - 12.0)
+                self.view.addItem(grid)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                floor = gl.GLMeshItem(meshdata=gl.MeshData(vertexes=np.array([
+                    [lo[0] - 250, lo[1] - 250, lo[2] - 14],
+                    [hi[0] + 250, lo[1] - 250, lo[2] - 14],
+                    [hi[0] + 250, hi[1] + 250, lo[2] - 14],
+                    [lo[0] - 250, hi[1] + 250, lo[2] - 14]], float),
+                    faces=np.array([[0, 1, 2], [0, 2, 3]], int)),
+                    color=(10, 12, 15, 110), smooth=False, drawEdges=False,
+                    glOptions="translucent")
+                self.view.addItem(floor)
+            except Exception:  # noqa: BLE001
+                pass
+            self.marker = gl.GLScatterPlotItem(
+                pos=np.zeros((4, 3)), color=(0.08, 0.4, 0.9, 1.0),
+                size=10, pxMode=True)
+            self.view.addItem(self.marker)
 
         def apply_view(self, elev, azim, reset=True):
             self.last_view = (elev, azim)
@@ -333,14 +510,19 @@ def viewer_class():
             cum = [0.0, rel[0], rel[0] + rel[1], rel[0] + rel[1] + rel[2],
                    rel[0] + rel[1] + rel[2] + rel[3]]
             piv = pivot_positions(self.model, cum)
-            for g, grp in enumerate(self.model["groups"]):
+            for item, grp in zip(self.meshes, self.model["groups"]):
                 if grp["verts"].size == 0:
                     continue
+                g = grp["g"]
                 world = rot_y(grp["verts"], cum[g]) + piv[GPIV_IDX[g]]
                 md = gl.MeshData(vertexes=world, faces=grp["faces"],
                                  vertexColors=grp["colors"])
-                self.meshes[g].setMeshData(meshdata=md)
-            self.marker.setData(pos=piv, color=(0.08, 0.4, 0.9, 1.0), size=9,
+                item.setMeshData(meshdata=md)
+            for g, item, edges in getattr(self, "edge_items", []):
+                w = rot_y(edges.reshape(-1, 3), cum[g]).reshape(-1, 2, 3) \
+                    + piv[GPIV_IDX[g]]
+                item.setData(pos=w.reshape(-1, 3))
+            self.marker.setData(pos=piv, color=(0.08, 0.4, 0.9, 1.0), size=10,
                                 pxMode=True)
             if self.follow:
                 for i, v in enumerate(self.vals):
@@ -390,6 +572,13 @@ def main(argv=None):
         return 2
 
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_UseDesktopOpenGL, True)
+    try:
+        # 4x MSAA 抗锯齿
+        fmt = QtGui.QSurfaceFormat()
+        fmt.setSamples(4)
+        QtGui.QSurfaceFormat.setDefaultFormat(fmt)
+    except Exception:  # noqa: BLE001
+        pass
     app = QtWidgets.QApplication(sys.argv[:1])
     try:
         win = viewer_class()(model, args.feed)
