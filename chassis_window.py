@@ -64,6 +64,26 @@ _axis_latest() 返回的 vel：全向轮/小轮已乘半径变成 m/s，抬升�
 固件告警位（CHS alarm=）与 _chassis_alerts() 中 bits 表对应：
     0x01 过温 0x02 保持超时 0x04 负载差 0x08 进度差
     0x10 卡住 0x20 阶段超时 0x40 小轮 0x80 单轴力矩饱和
+
+============================== 小白阅读路线 ============================
+第一次读这个文件，建议这样看（不用从头硬啃到尾）：
+  1. 先看 CHASSIS_AXES / MOTOR_POS_NAMES：8 台电机的“位置名”和内部逻辑轴号；
+  2. 再看 DEFAULT_CHASSIS_CFG + PARAM_SPECS + FIRMWARE_CFG_MAP：
+     左边是 APP 参数默认值，右边是它们和固件 chassis cfg key 的对应关系；
+  3. 看 _sim_* 三个函数：预览模式怎么用简单的一阶惯性模拟电机（只是为了无硬件走流程）；
+  4. 看 _tick()：整个窗口每 100ms 的“总循环”——
+       预览：模拟 → 推进上台阶/循环测试 → 记曲线 → 刷界面；
+       实测：_sync_from_firmware()（每 0.5s 问固件 status，读回 CHS 行）→
+             _update_real_measurements()（读主曲线 TEL2 遥测换算电流/温度/速度）→
+             行驶指令保活 → 记曲线 → 刷界面；
+  5. 看 _parse_chs_line()/_parse_chassis_status()：CHS 是固件用逗号分隔的 key=value 状态行，
+     旧固件没有 CHS 时回退解析中文文本；
+  6. 看 _refresh_ui()：只用位置名显示，且只刷新当前可见页签（避免卡顿）；
+  7. 看按钮回调：_stair_start()、_lift_jog_start()、_bench_ui_start()、_save_params() 等，
+     它们最终都是改状态或调用 _send("chassis ...") 把命令发给固件；
+  8. 看 _chassis_alerts()：吧 APP 自己算的告警和固件 CHS 告警位/暂停原因合并成顶部红字。
+一句话记住分工：**固件负责 100Hz 实时控制和安全保护；APP 负责显示、示教、发命令、
+记录和报告；预览模式只是 APP 里的模拟器，不代表实车动力学。**
 """
 from __future__ import annotations
 
