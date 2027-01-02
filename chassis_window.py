@@ -1,0 +1,2072 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""底盘调试窗口（T-0008 小车底盘）。
+
+四个页面：
+  1. 底盘总览：8 台电机状态、预检、停止/失能/急停
+  2. 全向轮：车体矢量控制、四轮目标/实际、俯视示意、里程计（预览模拟）
+  3. 抬升示教：前后抬升圈数、按住收放绳、微调、记 H_UP / 前往 H_UP / 回 H0
+  4. 爬台阶：一键上台阶 + 到位确认 + 暂停/继续/停止/急停 + 事件日志
+
+预览模式（reader.port_name == "DEMO"）下全部数据由本窗口模拟，不连主控也能
+把界面和流程点一遍。真实串口模式下，控件会发送下面这套“约定指令”（固件尚未
+实现，仅写入日志/串口；等固件补上对应命令即可对接）：
+
+    chassis drive <vx> <vy> <w>         归一化 -1..1
+    chassis stop
+    chassis disable all
+    chassis lift jog <front> <rear>     圈/秒，带符号
+    chassis lift trim <front|rear> <d>  圈
+    chassis lift goto <front> <rear>    目标累计圈数
+    chassis lift teachfront <turns>     示教 H_FSTEP（前杆上台阶圈数）
+    chassis lift zero                   设当前为零点
+    chassis trim <left> <right>         小轮微调（m/s）
+    chassis stair start <creep_time> <creep_vx> <advance_time>
+                                        全自动上台阶：前杆上台阶→全向轮前移→
+                                        前后同时抬底盘→小轮前进→前后同时收杆落地
+    chassis stair confirm|pause|resume|stop
+    estop                               全局急停
+
+轴号约定（与讨论一致）：
+    0-3 机械臂；4 左前全向轮 5 右前全向轮 6 左后全向轮 7 右后全向轮
+    8 前抬升；9 后抬升；10 左后小轮；11 右后小轮
+"""
+from __future__ import annotations
+
+import csv
+import datetime
+import math
+import os
+import time
+from collections import deque
+import tkinter as tk
+from tkinter import ttk, messagebox, simpledialog
+
+try:
+    import matplotlib
+    matplotlib.use("TkAgg", force=True)
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    _HAS_MPL = True
+except Exception:  # noqa: BLE001
+    Figure = None
+    FigureCanvasTkAgg = None
+    _HAS_MPL = False
+
+CHASSIS_AXES = [
+    (4, "全向轮·左前"),
+    (5, "全向轮·右前"),
+    (6, "全向轮·左后"),
+    (7, "全向轮·右后"),
+    (8, "前抬升"),
+    (9, "后抬升"),
+    (10, "左后小轮"),
+    (11, "右后小轮"),
+]
+AXIS_NAMES = {a: n for a, n in CHASSIS_AXES}
+OMNI_AXES = (4, 5, 6, 7)
+LIFT_AXES = (8, 9)
+SMALL_AXES = (10, 11)
+FAULT_NAMES = {
+    0: "失能", 1: "使能", 8: "过压", 9: "欠压", 10: "过流",
+    11: "MOS过温", 12: "线圈过温", 13: "通讯丢失", 14: "过载",
+}
+
+DEFAULT_CHASSIS_CFG = {
+    "h_up": {"front": None, "rear": None, "source": ""},
+    "h_fstep": None,      # 阶段1：前杆上台阶（只示教前抬升圈数）
+    "h_presets": [],
+    "lift": {"speed": 0.6, "jog_speed": 0.4, "max_turns": 8.0, "sync_warn": 0.15},
+    "omni": {"max_vx": 0.6, "max_vy": 0.6, "max_w": 1.2, "max_wheel": 1.0},
+    "stair": {"speed": 0.15, "advance_time": 2.0,
+              "creep_time": 1.0, "creep_vx": 0.35},
+    "alarms": {"lift_temp": 80.0, "hold_timeout": 120.0,
+               "small_diff": 0.05, "small_current": 8.0},
+}
+
+PARAM_SPECS = [
+    ("lift", "speed", "抬升回放速度 (圈/s)"),
+    ("lift", "jog_speed", "手动收放速度 (圈/s)"),
+    ("lift", "max_turns", "抬升最大圈数"),
+    ("lift", "sync_warn", "前后圈数差告警 (圈)"),
+    ("omni", "max_vx", "全向轮最大 vx (m/s)"),
+    ("omni", "max_vy", "全向轮最大 vy (m/s)"),
+    ("omni", "max_w", "全向轮最大自转 (rad/s)"),
+    ("omni", "max_wheel", "单轮最大线速度 (m/s)"),
+    ("stair", "speed", "小轮前进速度 (m/s)"),
+    ("stair", "advance_time", "小轮自动前进时长 (s)"),
+    ("stair", "creep_time", "前杆上台后全向轮前移时长 (s)"),
+    ("stair", "creep_vx", "全向轮前移 vx（归一化）"),
+    ("alarms", "lift_temp", "抬升温度告警 (°C)"),
+    ("alarms", "hold_timeout", "悬空保持超时 (s)"),
+    ("alarms", "small_diff", "小轮左右速度差告警 (m/s)"),
+    ("alarms", "small_current", "小轮电流告警 (A)"),
+]
+
+
+def _load_chassis_cfg():
+    try:
+        from app_tools import load_app_settings
+        data = load_app_settings()
+    except Exception:
+        data = {}
+    cfg = {
+        "h_up": dict(DEFAULT_CHASSIS_CFG["h_up"]),
+        "h_presets": [],
+        "lift": dict(DEFAULT_CHASSIS_CFG["lift"]),
+        "omni": dict(DEFAULT_CHASSIS_CFG["omni"]),
+        "stair": dict(DEFAULT_CHASSIS_CFG["stair"]),
+        "alarms": dict(DEFAULT_CHASSIS_CFG["alarms"]),
+    }
+    got = data.get("chassis") if isinstance(data, dict) else None
+    if isinstance(got, dict):
+        for section in ("h_up", "lift", "omni", "stair", "alarms"):
+            val = got.get(section)
+            if isinstance(val, dict):
+                cfg[section].update(val)
+        if isinstance(got.get("h_presets"), list):
+            cfg["h_presets"] = [dict(p) for p in got["h_presets"] if isinstance(p, dict)]
+        if got.get("h_fstep") is not None:
+            try:
+                cfg["h_fstep"] = float(got["h_fstep"])
+            except (TypeError, ValueError):
+                pass
+    return cfg
+
+
+def _save_chassis_cfg(cfg):
+    try:
+        from app_tools import load_app_settings, save_app_settings
+        data = load_app_settings()
+        data["chassis"] = cfg
+        save_app_settings(data)
+        return True
+    except Exception:
+        return False
+
+
+def _fmt_turn(v):
+    return "—" if v is None else f"{float(v):+.2f} 圈"
+
+
+class ChassisWindow:
+    def __init__(self, parent, plot, reader):
+        self.parent = parent
+        self.plot = plot
+        self.reader = reader
+        self.closed = False
+        self.preview = getattr(reader, "port_name", "") == "DEMO"
+        self.cfg = _load_chassis_cfg()
+        self._last_cmd_t = 0.0
+        # 实测模式下底盘轴的起始编号：4 = 机械臂4轴+底盘8轴(4~11)；
+        # 0 = 纯底盘固件 CHASSIS_ONLY=1（8 轴 0~7）。由收到的 TEL2 自动判断。
+        self.axis_base = 4
+        self._axis_base_checked = False
+
+        # ---- 预览模拟状态 ----
+        self.omni_cmd = [0.0, 0.0, 0.0]          # vx, vy, w（归一化）
+        self.omni_actual = [0.0, 0.0, 0.0, 0.0]  # 四轮实际 m/s
+        self.omni_target = [0.0, 0.0, 0.0, 0.0]  # 四轮目标 m/s
+        self.omni_angle = [0.0, 0.0, 0.0, 0.0]
+        self.odom = [0.0, 0.0, 0.0]              # x, y, yaw
+        self.lift_turns = [0.0, 0.0]             # 前、后（圈）
+        self.lift_target = [None, None]
+        self.lift_vel = [0.0, 0.0]
+        self.lift_current = [0.0, 0.0]
+        self.lift_temp = [35.0, 35.0]
+        self.jog_dir = 0
+        self.small_enabled = False
+        self.small_target = [0.0, 0.0]
+        self.small_actual = [0.0, 0.0]
+        self.small_angle = [0.0, 0.0]
+        self.small_current = [0.0, 0.0]
+        self.small_trim = [0.0, 0.0]
+        self.estop = False
+        self.mode_text = "行驶待机"
+
+        # ---- 爬台阶流程 ----
+        self.seq_state = "IDLE"
+        self.paused = False
+        self._seq_wait = 0.0
+        self._advance_t = 0.0
+        self._creep_t = 0.0
+        self.single_jog = None     # (idx, direction) 单组示教点动
+        self._lift_hold = 0.0
+        self._hover_t = 0.0
+        self._tick_t = time.monotonic()
+        self._last_ui_t = 0.0
+        self._last_plot_t = 0.0
+        self._last_alarm_sig = ""
+        self._event_lines = []
+        # 测试状态（预览循环测试）
+        self._test_state = "IDLE"      # IDLE / UP / DOWN / DONE
+        self._test_cycles = 0
+        self._test_target = 3
+        self._test_t0 = 0.0
+        # 底盘曲线历史（最近约 60 秒 @10Hz）
+        self.hist = {
+            "t": deque(maxlen=900),
+            "front": deque(maxlen=900), "rear": deque(maxlen=900),
+            "lift_cur_f": deque(maxlen=900), "lift_cur_r": deque(maxlen=900),
+            "lift_temp_f": deque(maxlen=900),
+            "w0": deque(maxlen=900), "w1": deque(maxlen=900),
+            "w2": deque(maxlen=900), "w3": deque(maxlen=900),
+            "small_l": deque(maxlen=900), "small_r": deque(maxlen=900),
+            "small_cur_l": deque(maxlen=900), "small_cur_r": deque(maxlen=900),
+            "stair_speed": deque(maxlen=900),
+        }
+        self._chart_t = 0.0
+        self._stair_odom = 0.0
+        # 参数页变量
+        self.param_vars = {}
+        self.preset_list = None
+        self.lbl_active_hup = None
+
+        self._build_ui()
+        self._update_sequence_buttons()
+        self._refresh_ui(force=True)
+        self._schedule()
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        self.top = tk.Toplevel(self.parent)
+        self.top.title("底盘调试 - T-0008")
+        self.top.geometry("1120x980")
+        self.top.minsize(1000, 880)
+        self.top.option_add("*Font", "{Microsoft YaHei UI} 12")
+        self.font = ("Microsoft YaHei UI", 12)
+        self.font_b = ("Microsoft YaHei UI", 12, "bold")
+        self.font_big = ("Microsoft YaHei UI", 18, "bold")
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+
+        title_row = tk.Frame(self.top)
+        title_row.pack(fill="x", padx=12, pady=(10, 2))
+        tk.Label(title_row, text="T-0008 小车底盘", font=("Microsoft YaHei UI", 16, "bold")
+                 ).pack(side="left")
+        mode_txt = "预览模拟（不连主控）" if self.preview else "串口实测（底盘指令为约定协议）"
+        self.mode_badge = tk.Label(title_row, text=mode_txt, font=self.font_b,
+                                   fg="#1b5e20" if self.preview else "#8a4b00")
+        self.mode_badge.pack(side="left", padx=12)
+        self.top_status = tk.Label(title_row, text="", font=self.font, anchor="w")
+        self.top_status.pack(side="right")
+
+        self.nb = ttk.Notebook(self.top)
+        self.nb.pack(fill="both", expand=True, padx=10, pady=(4, 6))
+        self.alarm_var = tk.StringVar(value="")
+        self.alarm_banner = tk.Label(self.top, textvariable=self.alarm_var,
+                                     font=("Microsoft YaHei UI", 12, "bold"),
+                                     fg="#b00020", anchor="w")
+        self.alarm_banner.pack(fill="x", padx=12)
+
+        self.tab_overview = tk.Frame(self.nb)
+        self.tab_omni = tk.Frame(self.nb)
+        self.tab_lift = tk.Frame(self.nb)
+        self.tab_stair = tk.Frame(self.nb)
+        self.tab_chart = tk.Frame(self.nb)
+        self.tab_params = tk.Frame(self.nb)
+        self.nb.add(self.tab_overview, text=" 底盘总览 ")
+        self.nb.add(self.tab_omni, text=" 全向轮 ")
+        self.nb.add(self.tab_lift, text=" 抬升示教 ")
+        self.nb.add(self.tab_stair, text=" 爬台阶 ")
+        self.nb.add(self.tab_chart, text=" 底盘曲线 ")
+        self.nb.add(self.tab_params, text=" 参数 / 高度点 / 报告 ")
+
+        self._build_overview()
+        self._build_omni()
+        self._build_lift()
+        self._build_stair()
+        self._build_chart()
+        self._build_params()
+
+    def _build_overview(self):
+        f = self.tab_overview
+        top = tk.Frame(f)
+        top.pack(fill="x", padx=10, pady=8)
+        tk.Label(top, text="当前模式：", font=self.font_b).pack(side="left")
+        self.lbl_mode = tk.Label(top, text="—", font=self.font_b)
+        self.lbl_mode.pack(side="left")
+        tk.Label(top, text="   里程计：", font=self.font_b).pack(side="left")
+        self.lbl_odom = tk.Label(top, text="x 0.00  y 0.00  yaw 0.0°", font=self.font)
+        self.lbl_odom.pack(side="left")
+
+        grid = tk.Frame(f)
+        grid.pack(fill="x", padx=10, pady=4)
+        self.cards = {}
+        self.card_boxes = {}
+        for idx, (axis, name) in enumerate(CHASSIS_AXES):
+            box = tk.LabelFrame(grid, text=f"轴{axis} · {name}", font=self.font_b)
+            box.grid(row=idx // 4, column=idx % 4, sticky="nsew", padx=5, pady=5)
+            self.card_boxes[axis] = box
+            grid.columnconfigure(idx % 4, weight=1)
+            v_state = tk.StringVar(value="—")
+            v_line1 = tk.StringVar(value="—")
+            v_line2 = tk.StringVar(value="—")
+            tk.Label(box, textvariable=v_state, font=self.font_b, anchor="w").pack(
+                fill="x", padx=6, pady=(4, 0))
+            tk.Label(box, textvariable=v_line1, font=self.font, anchor="w").pack(
+                fill="x", padx=6)
+            tk.Label(box, textvariable=v_line2, font=self.font, anchor="w").pack(
+                fill="x", padx=6, pady=(0, 4))
+            self.cards[axis] = {"state": v_state, "line1": v_line1, "line2": v_line2}
+
+        info = tk.Frame(f)
+        info.pack(fill="x", padx=10, pady=6)
+        self.lbl_overview_lift = tk.Label(info, text="", font=self.font, anchor="w",
+                                          justify="left")
+        self.lbl_overview_lift.pack(fill="x")
+
+        chk = tk.LabelFrame(f, text="开窗自检 / 互锁", font=self.font_b)
+        chk.pack(fill="x", padx=10, pady=6)
+        self.lbl_precheck = tk.Label(chk, text="", font=self.font, anchor="w", justify="left")
+        self.lbl_precheck.pack(fill="x", padx=8, pady=6)
+
+        btns = tk.Frame(f)
+        btns.pack(fill="x", padx=10, pady=(8, 10))
+        tk.Button(btns, text="底盘停止\n(chassis stop)", font=self.font_b, height=2,
+                  command=self._chassis_stop).pack(side="left", padx=4)
+        tk.Button(btns, text="底盘全部失能\n(chassis disable all)", font=self.font_b, height=2,
+                  command=self._chassis_disable_all).pack(side="left", padx=4)
+        tk.Button(btns, text="重新自检", font=self.font_b, height=2,
+                  command=lambda: self._refresh_ui(force=True)).pack(side="left", padx=4)
+        tk.Button(btns, text="急停（全局）\nestop", font=("Microsoft YaHei UI", 14, "bold"),
+                  fg="white", bg="#b71c1c", activebackground="#d32f2f", height=2,
+                  command=self._estop).pack(side="right", padx=4)
+
+        self.lbl_summary = tk.Label(f, text="", font=self.font, anchor="w", justify="left")
+        self.lbl_summary.pack(fill="x", padx=10, pady=4)
+
+    def _build_omni(self):
+        f = self.tab_omni
+        note = ("预览模式下为运动学示意（占位参数：最大 vx/vy/w 见设置）；"
+                "真实运动学参数（轮半径、轮心位置、滚子方向）待实车标定后替换。")
+        tk.Label(f, text=note, font=self.font, fg="#555555", anchor="w",
+                 justify="left", wraplength=1000).pack(fill="x", padx=10, pady=(8, 2))
+
+        body = tk.Frame(f)
+        body.pack(fill="both", expand=True, padx=10, pady=4)
+        left = tk.Frame(body)
+        left.pack(side="left", fill="y")
+        right = tk.Frame(body)
+        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
+
+        # 俯视示意
+        tk.Label(left, text="俯视示意（上方为车头）", font=self.font_b).pack(anchor="w")
+        self.canvas_omni = tk.Canvas(left, width=440, height=330, bg="#f7f7f7",
+                                     highlightthickness=1, highlightbackground="#cccccc")
+        self.canvas_omni.pack(pady=4)
+
+        # 方向按住按钮
+        pad = tk.Frame(left)
+        pad.pack(pady=4)
+        mk = self._hold_btn
+        mk(pad, "↑ 前", 1, 0, 0, 0, 1).grid(row=0, column=1, padx=3, pady=3)
+        mk(pad, "← 左", 0, 1, 0, 1, 0).grid(row=1, column=0, padx=3, pady=3)
+        tk.Button(pad, text="■ 停", font=self.font_b, width=8,
+                  command=self._omni_stop).grid(row=1, column=1, padx=3, pady=3)
+        mk(pad, "右 →", 0, -1, 0, 1, 2).grid(row=1, column=2, padx=3, pady=3)
+        mk(pad, "↓ 后", -1, 0, 0, 2, 1).grid(row=2, column=1, padx=3, pady=3)
+        mk(pad, "⟲ 左转", 0, 0, 1, 3, 0).grid(row=1, column=3, padx=3, pady=3)
+        mk(pad, "⟳ 右转", 0, 0, -1, 3, 1).grid(row=1, column=4, padx=3, pady=3)
+        tk.Label(pad, text="按住移动，松手停", font=self.font, fg="#666666"
+                 ).grid(row=2, column=0, columnspan=2, pady=2)
+
+        # 矢量滑条
+        ctl = tk.LabelFrame(right, text="车体矢量（归一化，-1..1）", font=self.font_b)
+        ctl.pack(fill="x", pady=4)
+        self.vx_var = tk.DoubleVar(value=0.0)
+        self.vy_var = tk.DoubleVar(value=0.0)
+        self.w_var = tk.DoubleVar(value=0.0)
+        self.lbl_vx = tk.Label(ctl, text="vx 前后 +0.00", font=self.font)
+        self.lbl_vy = tk.Label(ctl, text="vy 左右 +0.00", font=self.font)
+        self.lbl_w = tk.Label(ctl, text="w 自转 +0.00", font=self.font)
+        for row, (text, var, lbl) in enumerate([
+                ("vx 前后", self.vx_var, self.lbl_vx),
+                ("vy 左右", self.vy_var, self.lbl_vy),
+                ("w  自转", self.w_var, self.lbl_w)]):
+            tk.Label(ctl, text=text, font=self.font, width=8, anchor="w").grid(
+                row=row, column=0, padx=6, pady=2)
+            sc = tk.Scale(ctl, variable=var, from_=-1.0, to=1.0, resolution=0.01,
+                          orient="horizontal", length=360, showvalue=False,
+                          font=self.font)
+            sc.grid(row=row, column=1, padx=6, pady=2)
+            lbl.grid(row=row, column=2, padx=6, sticky="w")
+        row = tk.Frame(ctl)
+        row.grid(row=3, column=0, columnspan=3, pady=4)
+        tk.Button(row, text="应用矢量", font=self.font_b,
+                  command=self._omni_from_sliders).pack(side="left", padx=4)
+        tk.Button(row, text="停止", font=self.font_b,
+                  command=self._omni_stop).pack(side="left", padx=4)
+        tk.Button(row, text="里程计清零", font=self.font_b,
+                  command=self._odom_reset).pack(side="left", padx=4)
+
+        wheels = tk.LabelFrame(right, text="四轮目标 / 实际（示意 m/s）", font=self.font_b)
+        wheels.pack(fill="x", pady=4)
+        self.wheel_vars = []
+        own = ["左前", "右前", "左后", "右后"]
+        for i, nm in enumerate(own):
+            v = tk.StringVar(value=f"{nm}: —")
+            tk.Label(wheels, textvariable=v, font=self.font, anchor="w").pack(
+                fill="x", padx=8, pady=2)
+            self.wheel_vars.append(v)
+
+        tips = tk.Label(right, text=("说明：全向轮在“抬升未回 H0 / 小轮主动”时会被互锁禁止；"
+                                     "当前预览仅演示界面与数据流，真实轮速/里程计由固件上报后接入。"),
+                        font=self.font, fg="#555555", anchor="w", justify="left",
+                        wraplength=520)
+        tips.pack(fill="x", pady=6)
+
+    def _hold_btn(self, parent, text, vx, vy, w, r, c):
+        b = tk.Button(parent, text=text, font=self.font_b, width=8)
+        b.bind("<ButtonPress-1>", lambda _e, vx=vx, vy=vy, w=w: self._omni_apply(vx, vy, w))
+        b.bind("<ButtonRelease-1>", lambda _e: self._omni_stop())
+        b.bind("<Leave>", lambda _e: None)
+        return b
+
+    def _build_lift(self):
+        f = self.tab_lift
+        note = ("抬升位置依靠“电机圈数示教 → 复现”：手动抬到目标高度记下 H_UP（前/后两个累计圈数），"
+                "之后前往 H_UP 即回到同一高度。悬空时靠电机出力保持，注意温度与保持时长。")
+        tk.Label(f, text=note, font=self.font, fg="#555555", anchor="w", justify="left",
+                 wraplength=1040).pack(fill="x", padx=10, pady=(8, 4))
+
+        disp = tk.Frame(f)
+        disp.pack(fill="x", padx=10, pady=4)
+        self.lift_big_vars = []
+        for i, nm in enumerate(("前抬升", "后抬升")):
+            box = tk.LabelFrame(disp, text=nm, font=self.font_b)
+            box.grid(row=0, column=i, sticky="nsew", padx=6)
+            disp.columnconfigure(i, weight=1)
+            v = tk.StringVar(value="+0.00 圈")
+            tk.Label(box, textvariable=v, font=("Microsoft YaHei UI", 28, "bold")
+                     ).pack(padx=10, pady=6)
+            sub = tk.StringVar(value="速度 0.00 圈/s  电流 0.0 A  温度 35°C")
+            tk.Label(box, textvariable=sub, font=self.font).pack(padx=8, pady=(0, 8))
+            self.lift_big_vars.append((v, sub))
+        self.lbl_lift_diff = tk.Label(f, text="前后圈数差：+0.00 圈   |   状态：空闲   |   悬空保持：0.0 s",
+                                      font=self.font_b, anchor="w")
+        self.lbl_lift_diff.pack(fill="x", padx=12, pady=4)
+
+        # 手动收放（按住才动）
+        manual = tk.LabelFrame(f, text="手动收放 / 示教（按住才动，松手即停）", font=self.font_b)
+        manual.pack(fill="x", padx=10, pady=4)
+        row = tk.Frame(manual)
+        row.pack(pady=6)
+        for text, direction in (("▲ 收绳 / 抬升（按住）", 1), ("▼ 放绳 / 下降（按住）", -1)):
+            b = tk.Button(row, text=text, font=("Microsoft YaHei UI", 13, "bold"),
+                          width=20, height=2)
+            b.bind("<ButtonPress-1>", lambda _e, d=direction: self._lift_jog_start(d))
+            b.bind("<ButtonRelease-1>", lambda _e: self._lift_jog_stop())
+            b.pack(side="left", padx=6)
+        tk.Button(row, text="记下当前为 H_UP", font=self.font_b, height=2,
+                  command=self._lift_teach).pack(side="left", padx=6)
+        tk.Button(row, text="记下前杆为 H_FSTEP", font=self.font_b, height=2,
+                  command=self._lift_teach_fstep).pack(side="left", padx=6)
+        tk.Button(row, text="前往 H_UP", font=self.font_b, height=2,
+                  command=self._lift_goto_hup).pack(side="left", padx=6)
+        tk.Button(row, text="回 H0", font=self.font_b, height=2,
+                  command=self._lift_goto_h0).pack(side="left", padx=6)
+
+        row2 = tk.Frame(manual)
+        row2.pack(pady=(0, 8))
+        tk.Label(row2, text="单侧微调（±0.05 圈）：", font=self.font).pack(side="left", padx=4)
+        for text, idx, delta in (("前 -", 0, -0.05), ("前 +", 0, 0.05),
+                                 ("后 -", 1, -0.05), ("后 +", 1, 0.05)):
+            tk.Button(row2, text=text, font=self.font, width=6,
+                      command=lambda i=idx, d=delta: self._lift_trim(i, d)).pack(side="left", padx=3)
+        tk.Button(row2, text="设当前为零点", font=self.font,
+                  command=self._lift_set_zero).pack(side="left", padx=(16, 3))
+
+        row3 = tk.Frame(manual)
+        row3.pack(pady=(0, 8))
+        tk.Label(row3, text="单组示教点动（只动前组或后组，按住才动；用于示教 H_FSTEP）：",
+                 font=self.font).pack(side="left", padx=4)
+        for text, idx, d in (("前组收 ▲", 0, 1), ("前组放 ▼", 0, -1),
+                             ("后组收 ▲", 1, 1), ("后组放 ▼", 1, -1)):
+            b = tk.Button(row3, text=text, font=self.font, width=9)
+            b.bind("<ButtonPress-1>", lambda _e, i=idx, dd=d: self._single_jog_start(i, dd))
+            b.bind("<ButtonRelease-1>", lambda _e: self._single_jog_stop())
+            b.pack(side="left", padx=3)
+
+        presets = tk.LabelFrame(f, text="高度预设（圈数）", font=self.font_b)
+        presets.pack(fill="x", padx=10, pady=4)
+        self.lbl_hup = tk.Label(presets, text="", font=self.font, anchor="w", justify="left")
+        self.lbl_hup.pack(fill="x", padx=8, pady=6)
+        tk.Label(presets, text=("提示：H_UP 记的是“抬起并承受车重后”的实际位置；绳缠绕层数/杆弯曲会变，"
+                                "不要用毫米公式去算，直接示教圈数复现；改高度重新示教覆盖即可。"),
+                 font=self.font, fg="#555555", anchor="w", justify="left", wraplength=1000
+                 ).pack(fill="x", padx=8, pady=(0, 6))
+
+    def _build_stair(self):
+        f = self.tab_stair
+        tk.Label(f, text="一键上台阶（新流程）：前杆先上台 → 全向轮微前移 → 前后同时抬底盘 → 小轮前进 → 前后同时收杆落地",
+                 font=("Microsoft YaHei UI", 14, "bold"), anchor="w").pack(
+            fill="x", padx=10, pady=(10, 4))
+        tk.Label(f, text=("说明：人工把车开到台阶前、前杆碰到台阶后按一次“一键上台阶”，其余全自动："
+                          "①前电机单独收线把前杆抬上台阶（车体仍在地面）→ ②全向轮缓慢前移一小段 → "
+                          "③前后电机同时收线把底盘顶起 → ④后置小轮前进 → ⑤前、后电机同时收杆落地。"
+                          "流程中随时可暂停/停止/急停，也可点“立即落地”提前结束前进。"),
+                 font=self.font, fg="#555555", anchor="w", justify="left", wraplength=1020
+                 ).pack(fill="x", padx=12, pady=(0, 2))
+
+        steps_row = tk.Frame(f)
+        steps_row.pack(fill="x", padx=10, pady=4)
+        step_names = ["1 预备", "2 前杆上台", "3 全向轮前移", "4 抬升底盘",
+                      "5 小轮前进", "6 收杆落地", "7 完成"]
+        self.step_labels = []
+        for i, nm in enumerate(step_names):
+            lb = tk.Label(steps_row, text=nm, font=self.font_b, relief="groove",
+                          width=11, pady=6)
+            lb.pack(side="left", padx=1)
+            self.step_labels.append(lb)
+
+        self.lbl_stair_state = tk.Label(f, text="当前状态：IDLE", font=self.font_b, anchor="w")
+        self.lbl_stair_state.pack(fill="x", padx=12, pady=4)
+        self.lbl_stair_pre = tk.Label(f, text="", font=self.font, anchor="w", justify="left",
+                                      fg="#444444")
+        self.lbl_stair_pre.pack(fill="x", padx=12, pady=2)
+
+        btns = tk.Frame(f)
+        btns.pack(fill="x", padx=10, pady=6)
+        self.btn_stair_start = tk.Button(
+            btns, text="一键上台阶", font=("Microsoft YaHei UI", 14, "bold"),
+            fg="white", bg="#1565c0", activebackground="#1e88e5", width=13, height=2,
+            command=self._stair_start)
+        self.btn_stair_start.pack(side="left", padx=4)
+        self.btn_stair_land = tk.Button(
+            btns, text="立即落地", font=("Microsoft YaHei UI", 13, "bold"),
+            width=11, height=2, command=self._stair_confirm)
+        self.btn_stair_land.pack(side="left", padx=4)
+        self.btn_stair_pause = tk.Button(
+            btns, text="暂停", font=self.font_b, width=9, height=2,
+            command=self._stair_pause)
+        self.btn_stair_pause.pack(side="left", padx=4)
+        self.btn_stair_hold = tk.Button(
+            btns, text="停止并保持", font=self.font_b, width=11, height=2,
+            command=self._stair_hold)
+        self.btn_stair_hold.pack(side="left", padx=4)
+        self.btn_stair_estop = tk.Button(
+            btns, text="急停", font=("Microsoft YaHei UI", 13, "bold"), fg="white",
+            bg="#b71c1c", activebackground="#d32f2f", width=8, height=2,
+            command=self._estop)
+        self.btn_stair_estop.pack(side="left", padx=4)
+
+        trim_row = tk.Frame(f)
+        trim_row.pack(fill="x", padx=10, pady=2)
+        tk.Label(trim_row, text="小轮左右微调（m/s）：", font=self.font).pack(side="left")
+        for text, idx, delta in (("左 -", 0, -0.01), ("左 +", 0, 0.01),
+                                 ("右 -", 1, -0.01), ("右 +", 1, 0.01)):
+            tk.Button(trim_row, text=text, font=self.font, width=5,
+                      command=lambda i=idx, d=delta: self._trim_small(i, d)).pack(side="left", padx=2)
+        self.lbl_trim = tk.Label(trim_row, text="左 +0.00 / 右 +0.00", font=self.font)
+        self.lbl_trim.pack(side="left", padx=10)
+        tk.Button(trim_row, text="微调归零", font=self.font,
+                  command=self._trim_small_reset).pack(side="left", padx=4)
+
+        self.lbl_small = tk.Label(f, text="", font=self.font, anchor="w", justify="left")
+        self.lbl_small.pack(fill="x", padx=12, pady=2)
+
+        logf = tk.LabelFrame(f, text="流程事件（同时写入主界面事件标记）", font=self.font_b)
+        logf.pack(fill="both", expand=True, padx=10, pady=6)
+        self.stair_log = tk.Text(logf, height=9, font=self.font, wrap="word")
+        scroll = tk.Scrollbar(logf, command=self.stair_log.yview)
+        self.stair_log.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.stair_log.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        self.stair_log.insert("end", "说明：人工到位后点“一键上台阶”：前杆上台→全向轮前移→前后同时抬底盘→小轮前进→前后同时收杆落地，全自动；随时可暂停/停止，急停为全局失能。\n")
+        self.stair_log.configure(state="disabled")
+
+    def _build_chart(self):
+        f = self.tab_chart
+        row = tk.Frame(f)
+        row.pack(fill="x", padx=10, pady=(8, 2))
+        tk.Label(row, text="底盘实时曲线（最近约 30 秒；预览为模拟数据，实测读 4~11 轴反馈）",
+                 font=self.font_b).pack(side="left")
+        tk.Button(row, text="导出底盘曲线CSV", font=self.font,
+                  command=self._export_chart_csv).pack(side="right", padx=4)
+        tk.Button(row, text="清空曲线", font=self.font,
+                  command=self._clear_chart_hist).pack(side="right", padx=4)
+        if not _HAS_MPL:
+            tk.Label(f, text="缺少 matplotlib，无法显示曲线（不影响其他页面）。",
+                     font=self.font, fg="#b00020").pack(pady=20)
+            self.chart_fig = None
+            self.chart_canvas = None
+            return
+        try:
+            matplotlib.rcParams["font.sans-serif"] = [
+                "Microsoft YaHei", "SimHei", "DejaVu Sans"]
+            matplotlib.rcParams["axes.unicode_minus"] = False
+        except Exception:
+            pass
+        self.chart_fig = Figure(figsize=(9.6, 6.6), dpi=100)
+        axes = self.chart_fig.subplots(4, 1, sharex=True)
+        self.chart_axes = axes
+        self.chart_lines = {}
+        spec = [
+            (0, "抬升圈数 (圈)", [("front", "前抬升", "#1565c0"), ("rear", "后抬升", "#ef6c00")]),
+            (1, "抬升电流 (A)", [("lift_cur_f", "前电流", "#1565c0"), ("lift_cur_r", "后电流", "#ef6c00")]),
+            (2, "全向轮速度 (m/s)", [("w0", "左前", "#1f77b4"), ("w1", "右前", "#ff7f0e"),
+                                     ("w2", "左后", "#2ca02c"), ("w3", "右后", "#d62728")]),
+            (3, "小轮速度 (m/s)", [("small_l", "左后小轮", "#6a1b9a"), ("small_r", "右后小轮", "#00838f")]),
+        ]
+        for idx, ylabel, lines in spec:
+            ax = axes[idx]
+            ax.set_ylabel(ylabel, fontsize=9)
+            ax.grid(True, alpha=0.3)
+            ax.tick_params(labelsize=8)
+            for key, lab, color in lines:
+                (ln,) = ax.plot([], [], label=lab, color=color, linewidth=1.5)
+                self.chart_lines[key] = ln
+            ax.legend(loc="upper right", fontsize=8, ncol=2)
+        axes[-1].set_xlabel("时间 (s)", fontsize=9)
+        self.chart_fig.tight_layout(pad=1.0)
+        self.chart_canvas = FigureCanvasTkAgg(self.chart_fig, master=f)
+        self.chart_canvas.get_tk_widget().pack(fill="both", expand=True, padx=8, pady=4)
+
+    def _build_params(self):
+        f = self.tab_params
+        left = tk.LabelFrame(f, text="参数（保存后立即生效，并写入 app_settings.json）",
+                             font=self.font_b)
+        left.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=8)
+        self.param_vars = {}
+        for r, (section, key, label) in enumerate(PARAM_SPECS):
+            tk.Label(left, text=label, font=self.font, anchor="w").grid(
+                row=r, column=0, sticky="w", padx=8, pady=3)
+            try:
+                val = self.cfg.get(section, {}).get(key, DEFAULT_CHASSIS_CFG[section][key])
+            except Exception:
+                val = 0.0
+            var = tk.StringVar(value=f"{float(val):g}")
+            self.param_vars[(section, key)] = var
+            tk.Entry(left, textvariable=var, width=10, font=self.font).grid(
+                row=r, column=1, sticky="w", padx=8, pady=3)
+        tk.Button(left, text="保存参数", font=self.font_b,
+                  command=self._save_params).grid(row=len(PARAM_SPECS), column=0,
+                                                  columnspan=2, pady=8)
+
+        right = tk.Frame(f)
+        right.pack(side="left", fill="both", expand=True, padx=(6, 10), pady=8)
+
+        presets = tk.LabelFrame(right, text="高度点预设（圈数）", font=self.font_b)
+        presets.pack(fill="both", expand=True, pady=(0, 6))
+        self.lbl_active_hup = tk.Label(presets, text="", font=self.font, anchor="w")
+        self.lbl_active_hup.pack(fill="x", padx=8, pady=4)
+        lb_row = tk.Frame(presets)
+        lb_row.pack(fill="both", expand=True, padx=8, pady=2)
+        self.preset_list = tk.Listbox(lb_row, height=7, font=self.font,
+                                      exportselection=False)
+        pscroll = tk.Scrollbar(lb_row, command=self.preset_list.yview)
+        self.preset_list.configure(yscrollcommand=pscroll.set)
+        pscroll.pack(side="right", fill="y")
+        self.preset_list.pack(side="left", fill="both", expand=True)
+        prow = tk.Frame(presets)
+        prow.pack(fill="x", padx=6, pady=4)
+        tk.Button(prow, text="记下当前为新高度点", font=self.font,
+                  command=self._preset_add).pack(side="left", padx=2)
+        tk.Button(prow, text="前往所选", font=self.font,
+                  command=self._preset_goto).pack(side="left", padx=2)
+        tk.Button(prow, text="设为 H_UP", font=self.font,
+                  command=self._preset_set_hup).pack(side="left", padx=2)
+        tk.Button(prow, text="覆盖所选为当前", font=self.font,
+                  command=self._preset_overwrite).pack(side="left", padx=2)
+        tk.Button(prow, text="删除所选", font=self.font,
+                  command=self._preset_delete).pack(side="left", padx=2)
+
+        tests = tk.LabelFrame(right, text="测试 / 报告", font=self.font_b)
+        tests.pack(fill="x", pady=(0, 2))
+        trow = tk.Frame(tests)
+        trow.pack(fill="x", padx=6, pady=5)
+        tk.Button(trow, text="抬升循环测试 (3 次)", font=self.font,
+                  command=self._start_lift_cycle_test).pack(side="left", padx=2)
+        tk.Button(trow, text="停止测试", font=self.font,
+                  command=self._stop_lift_cycle_test).pack(side="left", padx=2)
+        tk.Button(trow, text="生成底盘测试报告", font=self.font,
+                  command=self._export_report).pack(side="left", padx=2)
+        self.lbl_test = tk.Label(tests, text="循环测试：空闲", font=self.font,
+                                 anchor="w", justify="left")
+        self.lbl_test.pack(fill="x", padx=8, pady=(0, 6))
+        tk.Label(tests, text=("说明：循环测试在预览模式下按 H_UP 自动往返 3 次并统计到达圈数误差、"
+                              "最大前后差与最高温度；实测模式仅提示需固件支持。报告包含参数、高度点、"
+                              "事件日志和当前曲线截图。"),
+                 font=self.font, fg="#555555", anchor="w", justify="left",
+                 wraplength=420).pack(fill="x", padx=8, pady=(0, 6))
+        self._refresh_preset_list()
+
+    # -------------------------------------------------------------- helpers
+    def _send(self, cmd):
+        """向固件发送一条约定命令（预览下只写日志）。"""
+        if not cmd:
+            return
+        self._log_event(f"发送: {cmd}")
+        try:
+            self.reader.send_cmd(cmd)
+        except Exception as exc:  # noqa: BLE001
+            self._log_event(f"发送失败: {exc}")
+
+    def _log_event(self, text):
+        try:
+            self._event_lines.append((time.strftime("%Y-%m-%d %H:%M:%S"), str(text)))
+            if len(self._event_lines) > 500:
+                self._event_lines = self._event_lines[-500:]
+        except Exception:
+            pass
+        try:
+            if hasattr(self.reader, "push_log"):
+                self.reader.push_log(f"[底盘] {text}")
+        except Exception:
+            pass
+        ts = time.strftime("%H:%M:%S")
+        try:
+            self.stair_log.configure(state="normal")
+            self.stair_log.insert("end", f"[{ts}] {text}\n")
+            self.stair_log.see("end")
+            self.stair_log.configure(state="disabled")
+        except Exception:
+            pass
+        try:
+            if hasattr(self.plot, "add_event"):
+                self.plot.add_event(f"[底盘] {text}")
+        except Exception:
+            pass
+
+    def _lift_index(self, idx):
+        return 0 if idx == 0 else 1
+
+    def _hup(self):
+        h = self.cfg.get("h_up", {})
+        f, r = h.get("front"), h.get("rear")
+        if f is None or r is None:
+            return None
+        return [float(f), float(r)]
+
+    # ------------------------------------------------- params / presets / report
+    def _save_params(self):
+        new_vals = {}
+        for section, key, label in PARAM_SPECS:
+            var = self.param_vars.get((section, key))
+            if var is None:
+                continue
+            try:
+                v = float(var.get().strip())
+            except (TypeError, ValueError):
+                messagebox.showerror("参数", f"「{label}」不是有效数字", parent=self.top)
+                return
+            if v <= 0:
+                messagebox.showerror("参数", f"「{label}」必须大于 0", parent=self.top)
+                return
+            new_vals.setdefault(section, {})[key] = v
+        for section, kv in new_vals.items():
+            self.cfg.setdefault(section, {}).update(kv)
+        # 圈数差告警同时更新 lift.sync_warn（与旧字段保持一致）
+        ok = _save_chassis_cfg(self.cfg)
+        self._log_event("参数已保存" + ("（已写入 app_settings.json）" if ok else "（仅本次有效）"))
+        if self.small_enabled and self.seq_state == "ADVANCING":
+            base = float(self.cfg["stair"]["speed"])
+            self.small_target = [base + self.small_trim[0], base + self.small_trim[1]]
+
+    def _preset_items(self):
+        presets = self.cfg.get("h_presets")
+        if not isinstance(presets, list):
+            presets = []
+            self.cfg["h_presets"] = presets
+        return presets
+
+    def _refresh_preset_list(self):
+        if self.preset_list is None:
+            return
+        try:
+            self.preset_list.delete(0, tk.END)
+            for p in self._preset_items():
+                self.preset_list.insert(
+                    tk.END, f"{p.get('name', '?')}：前 {float(p.get('front', 0)):+.2f} 圈 / "
+                            f"后 {float(p.get('rear', 0)):+.2f} 圈")
+            hup = self._hup()
+            if self.lbl_active_hup is not None:
+                self.lbl_active_hup.configure(
+                    text=("当前 H_UP：" + (f"前 {hup[0]:+.2f} / 后 {hup[1]:+.2f} 圈"
+                                           if hup is not None else "未示教")))
+        except Exception:
+            pass
+
+    def _preset_selected_index(self):
+        if self.preset_list is None:
+            return None
+        sel = self.preset_list.curselection()
+        if not sel:
+            messagebox.showinfo("高度点", "请先在列表里选中一个高度点", parent=self.top)
+            return None
+        return int(sel[0])
+
+    def _preset_add(self):
+        if self.estop:
+            return
+        idx = self._preset_selected_index() if False else None
+        name = simpledialog.askstring(
+            "高度点", "给当前高度点起个名字（例如 一级台阶/二级台阶）：",
+            initialvalue=f"H{len(self._preset_items()) + 1}", parent=self.top)
+        if not name:
+            return
+        name = name.strip()[:24] or f"H{len(self._preset_items()) + 1}"
+        f, r = round(self.lift_turns[0], 2), round(self.lift_turns[1], 2)
+        presets = self._preset_items()
+        for p in presets:
+            if p.get("name") == name:
+                p.update({"front": f, "rear": r,
+                          "source": time.strftime("%Y-%m-%d %H:%M:%S")})
+                break
+        else:
+            presets.append({"name": name, "front": f, "rear": r,
+                            "source": time.strftime("%Y-%m-%d %H:%M:%S")})
+        _save_chassis_cfg(self.cfg)
+        self._refresh_preset_list()
+        self._log_event(f"高度点「{name}」= 前 {f:+.2f} / 后 {r:+.2f} 圈")
+
+    def _preset_goto(self):
+        i = self._preset_selected_index()
+        if i is None:
+            return
+        presets = self._preset_items()
+        if not (0 <= i < len(presets)):
+            return
+        p = presets[i]
+        self._lift_goto(float(p.get("front", 0)), float(p.get("rear", 0)),
+                        f"前往 {p.get('name', '高度点')}")
+
+    def _preset_set_hup(self):
+        i = self._preset_selected_index()
+        if i is None:
+            return
+        presets = self._preset_items()
+        if not (0 <= i < len(presets)):
+            return
+        p = presets[i]
+        self.cfg["h_up"] = {"front": float(p.get("front", 0)),
+                            "rear": float(p.get("rear", 0)),
+                            "source": f"预设 {p.get('name', '')} {time.strftime('%Y-%m-%d %H:%M:%S')}"}
+        _save_chassis_cfg(self.cfg)
+        self._refresh_preset_list()
+        self._log_event(f"H_UP 已设为高度点「{p.get('name', '')}」")
+
+    def _preset_overwrite(self):
+        i = self._preset_selected_index()
+        if i is None or self.estop:
+            return
+        presets = self._preset_items()
+        if not (0 <= i < len(presets)):
+            return
+        presets[i]["front"] = round(self.lift_turns[0], 2)
+        presets[i]["rear"] = round(self.lift_turns[1], 2)
+        presets[i]["source"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _save_chassis_cfg(self.cfg)
+        self._refresh_preset_list()
+        self._log_event(f"高度点「{presets[i].get('name', '')}」已更新为当前圈数")
+
+    def _preset_delete(self):
+        i = self._preset_selected_index()
+        if i is None:
+            return
+        presets = self._preset_items()
+        if 0 <= i < len(presets):
+            name = presets.pop(i).get("name", "")
+            _save_chassis_cfg(self.cfg)
+            self._refresh_preset_list()
+            self._log_event(f"已删除高度点「{name}」")
+
+    # ------------------------------------------------- chart / history
+    def _clear_chart_hist(self):
+        for dq in self.hist.values():
+            dq.clear()
+        self._chart_t = 0.0
+        self._update_chart(force=True)
+        self._log_event("底盘曲线历史已清空")
+
+    def _record_history(self, dt):
+        self._chart_t += dt
+        h = self.hist
+        if self.preview:
+            vals = {
+                "front": self.lift_turns[0], "rear": self.lift_turns[1],
+                "lift_cur_f": self.lift_current[0], "lift_cur_r": self.lift_current[1],
+                "lift_temp_f": self.lift_temp[0],
+                "w0": self.omni_actual[0], "w1": self.omni_actual[1],
+                "w2": self.omni_actual[2], "w3": self.omni_actual[3],
+                "small_l": self.small_actual[0], "small_r": self.small_actual[1],
+                "small_cur_l": self.small_current[0], "small_cur_r": self.small_current[1],
+            }
+        else:
+            axes = self._axis_latest()
+            vals = {
+                "front": self.lift_turns[0], "rear": self.lift_turns[1],
+                "lift_cur_f": self.lift_current[0], "lift_cur_r": self.lift_current[1],
+                "lift_temp_f": self.lift_temp[0],
+                "w0": axes[4]["vel"], "w1": axes[5]["vel"],
+                "w2": axes[6]["vel"], "w3": axes[7]["vel"],
+                "small_l": axes[10]["vel"], "small_r": axes[11]["vel"],
+                "small_cur_l": self.small_current[0], "small_cur_r": self.small_current[1],
+            }
+        h["t"].append(self._chart_t)
+        for k, v in vals.items():
+            h[k].append(float(v))
+        stair_speed = (self.small_actual[0] + self.small_actual[1]) / 2.0 \
+            if self.small_enabled and not self.paused else 0.0
+        h["stair_speed"].append(stair_speed)
+        if self.preview and self.seq_state == "ADVANCING" and not self.paused:
+            self._stair_odom += stair_speed * dt
+
+    def _update_chart(self, force=False):
+        if not _HAS_MPL or getattr(self, "chart_fig", None) is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_plot_t < 0.25:
+            return
+        self._last_plot_t = now
+        h = self.hist
+        if not h["t"]:
+            return
+        t = list(h["t"])
+        try:
+            for key, line in self.chart_lines.items():
+                if key in h:
+                    line.set_data(t, list(h[key]))
+            xmax = max(30.0, t[-1])
+            xmin = max(0.0, xmax - 30.0)
+            for ax in self.chart_axes:
+                ax.set_xlim(xmin, xmax)
+                ax.relim()
+                ax.autoscale_view(scalex=False, scaley=True)
+            self.chart_canvas.draw_idle()
+        except Exception:
+            pass
+
+    def _export_chart_csv(self):
+        path = os.path.join(os.getcwd(),
+                            datetime.datetime.now().strftime("chassis_chart_%Y%m%d_%H%M%S.csv"))
+        cols = ["t", "front", "rear", "lift_cur_f", "lift_cur_r", "lift_temp_f",
+                "w0", "w1", "w2", "w3", "small_l", "small_r",
+                "small_cur_l", "small_cur_r", "stair_speed"]
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(cols + ["stair_odom_m"])
+                n = len(self.hist["t"])
+                for i in range(n):
+                    row = [self.hist[c][i] for c in cols]
+                    row.append(self._stair_odom)
+                    w.writerow(row)
+            self._log_event(f"底盘曲线CSV已导出: {path}")
+            if messagebox is not None:
+                messagebox.showinfo("导出", f"已导出:\n{path}", parent=self.top)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("导出失败", str(exc), parent=self.top)
+
+    # ------------------------------------------------- cycle test / report
+    def _start_lift_cycle_test(self):
+        if not self.preview:
+            self._log_event("抬升循环测试：实测模式需固件支持重复回放与数据记录")
+            messagebox.showinfo("循环测试", "当前为串口实测模式：请等待固件支持后再做自动循环测试；"
+                                           "预览模式可直接运行。", parent=self.top)
+            return
+        if self.estop:
+            self._log_event("急停锁存中，不能开始循环测试")
+            return
+        hup = self._hup()
+        if hup is None:
+            messagebox.showinfo("循环测试", "请先示教 H_UP（抬升页或高度点页）。", parent=self.top)
+            return
+        if self._lift_active_sequence():
+            messagebox.showinfo("循环测试", "请先停止爬台阶流程。", parent=self.top)
+            return
+        self._test_state = "UP"
+        self._test_cycles = 0
+        self._test_target = 3
+        self._test_t0 = time.monotonic()
+        self._test_max_diff = 0.0
+        self._test_max_temp = max(self.lift_temp)
+        self._test_errors = []
+        self.lift_target = [hup[0], hup[1]]
+        self.jog_dir = 0
+        self.mode_text = "抬升循环测试"
+        self._log_event(f"抬升循环测试开始：目标 H_UP 前 {hup[0]:+.2f} / 后 {hup[1]:+.2f} 圈，共 3 次")
+
+    def _stop_lift_cycle_test(self):
+        if self._test_state in ("UP", "DOWN"):
+            self._test_state = "IDLE"
+            self.lift_target = [None, None]
+            self.lift_vel = [0.0, 0.0]
+            self._log_event("抬升循环测试已停止")
+
+    def _tick_lift_cycle_test(self, dt):
+        if self._test_state == "IDLE":
+            return
+        self._test_max_diff = max(self._test_max_diff,
+                                  abs(self.lift_turns[0] - self.lift_turns[1]))
+        self._test_max_temp = max(self._test_max_temp, max(self.lift_temp))
+        if self._test_state == "DONE":
+            return
+        if self.lift_target[0] is not None or self.lift_target[1] is not None:
+            return
+        hup = self._hup()
+        if hup is None:
+            self._test_state = "IDLE"
+            return
+        if self._test_state == "UP":
+            self._test_errors.append(abs(self.lift_turns[0] - hup[0]) +
+                                     abs(self.lift_turns[1] - hup[1]))
+            self._test_cycles += 1
+            if self._test_cycles >= self._test_target:
+                self._test_state = "DONE"
+                elapsed = time.monotonic() - self._test_t0
+                max_err = max(self._test_errors) if self._test_errors else 0.0
+                msg = (f"抬升循环测试完成：{self._test_cycles} 次，用时 {elapsed:.1f}s，"
+                       f"末次误差 {self._test_errors[-1]:.3f} 圈，最大误差 {max_err:.3f} 圈，"
+                       f"最大前后差 {self._test_max_diff:.3f} 圈，最高温度 {self._test_max_temp:.1f}°C")
+                self.mode_text = "抬升循环测试完成"
+                self._log_event(msg)
+                self.test_summary = msg
+                return
+            self._test_state = "DOWN"
+            self.lift_target = [0.0, 0.0]
+            self._log_event(f"循环测试：第 {self._test_cycles} 次抬升到达，下降回 H0")
+        elif self._test_state == "DOWN":
+            self._test_state = "UP"
+            self.lift_target = [hup[0], hup[1]]
+            self._log_event(f"循环测试：第 {self._test_cycles + 1} 次抬升")
+
+    def _export_report(self):
+        now = datetime.datetime.now()
+        stamp = now.strftime("%Y%m%d_%H%M%S")
+        base = os.path.join(os.getcwd(), f"chassis_report_{stamp}")
+        html_path = base + ".html"
+        img_name = None
+        if _HAS_MPL and getattr(self, "chart_fig", None) is not None:
+            img_name = os.path.basename(base + ".png")
+            try:
+                self.chart_fig.savefig(base + ".png", dpi=110)
+            except Exception:
+                img_name = None
+        try:
+            import html as _html
+            hup = self._hup()
+            rows = []
+            rows.append(f"<p><b>生成时间：</b>{_html.escape(now.strftime('%Y-%m-%d %H:%M:%S'))}</p>")
+            rows.append(f"<p><b>模式：</b>{'预览模拟' if self.preview else '串口实测'}　"
+                        f"<b>状态：</b>{_html.escape(str(self.mode_text))}</p>")
+            rows.append("<h2>一、参数</h2><table border='1' cellspacing='0' cellpadding='4'>")
+            for section, key, label in PARAM_SPECS:
+                try:
+                    v = self.cfg.get(section, {}).get(key, "")
+                except Exception:
+                    v = ""
+                rows.append(f"<tr><td>{_html.escape(label)}</td><td>{_html.escape(str(v))}</td></tr>")
+            rows.append("</table>")
+            rows.append("<h2>二、高度点</h2>")
+            fstep = self._fstep()
+            rows.append("<p><b>当前 H_UP：</b>" +
+                        (f"前 {hup[0]:+.2f} 圈 / 后 {hup[1]:+.2f} 圈" if hup else "未示教") +
+                        "　<b>H_FSTEP：</b>" +
+                        (f"前 {fstep:+.2f} 圈" if fstep is not None else "未示教") + "</p>")
+            presets = self._preset_items()
+            if presets:
+                rows.append("<table border='1' cellspacing='0' cellpadding='4'>"
+                            "<tr><th>名称</th><th>前(圈)</th><th>后(圈)</th><th>记录时间</th></tr>")
+                for p in presets:
+                    rows.append("<tr><td>" + _html.escape(str(p.get("name", ""))) + "</td><td>" +
+                                _html.escape(f"{float(p.get('front', 0)):+.2f}") + "</td><td>" +
+                                _html.escape(f"{float(p.get('rear', 0)):+.2f}") + "</td><td>" +
+                                _html.escape(str(p.get("source", ""))) + "</td></tr>")
+                rows.append("</table>")
+            rows.append("<h2>三、测试结果</h2>")
+            rows.append(f"<p>{_html.escape(getattr(self, 'test_summary', '未运行循环测试'))}</p>")
+            rows.append("<h2>四、当前状态</h2>")
+            rows.append(f"<p>前抬升 {self.lift_turns[0]:+.2f} 圈，后抬升 {self.lift_turns[1]:+.2f} 圈，"
+                        f"前后差 {self.lift_turns[0] - self.lift_turns[1]:+.2f} 圈；"
+                        f"小轮 左 {self.small_actual[0]:+.2f} / 右 {self.small_actual[1]:+.2f} m/s；"
+                        f"爬楼前进里程 {self._stair_odom:.2f} m</p>")
+            if img_name:
+                rows.append(f"<h2>五、曲线截图</h2><p><img src='{_html.escape(img_name)}' width='900'></p>")
+            rows.append("<h2>六、事件日志</h2><pre style='white-space:pre-wrap'>")
+            for ts, text in self._event_lines[-300:]:
+                rows.append(_html.escape(f"[{ts}] {text}"))
+            rows.append("</pre>")
+            html = ("<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+                    "<title>T-0008 底盘测试报告</title>"
+                    "<style>body{font-family:'Microsoft YaHei',sans-serif;margin:24px;}"
+                    "table{border-collapse:collapse;} td,th{padding:4px 8px;}</style></head><body>"
+                    "<h1>T-0008 小车底盘 测试报告</h1>" + "\n".join(rows) + "</body></html>")
+            with open(html_path, "w", encoding="utf-8") as fp:
+                fp.write(html)
+            self._log_event(f"底盘测试报告已生成: {html_path}")
+            try:
+                if messagebox is not None:
+                    messagebox.showinfo("报告", f"已生成测试报告:\n{html_path}", parent=self.top)
+            except Exception:
+                pass
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("报告", f"生成失败: {exc}", parent=self.top)
+
+    # -------------------------------------------------------------- omni
+    def _omni_from_sliders(self):
+        self._omni_apply(self.vx_var.get(), self.vy_var.get(), self.w_var.get())
+
+    def _omni_apply(self, vx, vy, w):
+        if self.estop:
+            self._log_event("急停锁存中，先解除急停")
+            return
+        if self.preview and (self.seq_state in ("LIFTING", "ADVANCING", "LANDING")):
+            self._log_event("爬台阶流程进行中：全向轮被互锁禁止")
+            return
+        vx = max(-1.0, min(1.0, float(vx)))
+        vy = max(-1.0, min(1.0, float(vy)))
+        w = max(-1.0, min(1.0, float(w)))
+        self.vx_var.set(vx)
+        self.vy_var.set(vy)
+        self.w_var.set(w)
+        self.omni_cmd = [vx, vy, w]
+        if not self.preview:
+            self._send(f"chassis drive {vx:.2f} {vy:.2f} {w:.2f}")
+
+    def _omni_stop(self):
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        try:
+            self.vx_var.set(0.0)
+            self.vy_var.set(0.0)
+            self.w_var.set(0.0)
+        except Exception:
+            pass
+        if not self.preview:
+            self._send("chassis stop")
+
+    def _odom_reset(self):
+        self.odom = [0.0, 0.0, 0.0]
+        self._log_event("里程计清零")
+
+    # -------------------------------------------------------------- lift
+    def _lift_active_sequence(self):
+        return self.seq_state in ("FRONT_STEP", "CREEP", "LIFTING", "ADVANCING", "LANDING")
+
+    def _fstep(self):
+        v = self.cfg.get("h_fstep")
+        if v is None:
+            return None
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    def _lift_jog_start(self, direction):
+        if self.estop:
+            self._log_event("急停锁存中，先解除急停")
+            return
+        if self.preview and self._lift_active_sequence():
+            self._log_event("爬台阶流程进行中：先在爬台阶页暂停/停止")
+            return
+        self.jog_dir = int(direction)
+        self.single_jog = None
+        self.lift_target = [None, None]
+        self.mode_text = "抬升中" if direction > 0 else "下降中"
+        if not self.preview:
+            spd = float(self.cfg["lift"]["jog_speed"]) * self.jog_dir
+            self._send(f"chassis lift jog {spd:.3f} {spd:.3f}")
+
+    def _lift_jog_stop(self):
+        if self.jog_dir == 0:
+            return
+        self.jog_dir = 0
+        if self.preview:
+            self.mode_text = "抬升停止"
+        else:
+            self._send("chassis lift jog 0 0")
+
+    def _single_jog_start(self, idx, direction):
+        if self.estop:
+            self._log_event("急停锁存中，先解除急停")
+            return
+        if self.preview and self._lift_active_sequence():
+            self._log_event("爬台阶流程进行中：先暂停/停止")
+            return
+        self.jog_dir = 0
+        self.single_jog = (idx, int(direction))
+        self.lift_target = [None, None]
+        self.mode_text = ("前组" if idx == 0 else "后组") + ("收绳抬升" if direction > 0 else "放绳下降")
+        if not self.preview:
+            spd = float(self.cfg["lift"]["jog_speed"]) * direction
+            self._send(f"chassis lift jog {spd:.3f} 0" if idx == 0
+                       else f"chassis lift jog 0 {spd:.3f}")
+
+    def _single_jog_stop(self):
+        if self.single_jog is None:
+            return
+        self.single_jog = None
+        if self.preview:
+            self.mode_text = "抬升停止"
+        else:
+            self._send("chassis lift jog 0 0")
+
+    def _lift_trim(self, idx, delta):
+        if self.estop:
+            return
+        if self.preview:
+            self.lift_turns[idx] = max(0.0, min(
+                float(self.cfg["lift"]["max_turns"]), self.lift_turns[idx] + delta))
+            if self.lift_target[idx] is not None:
+                self.lift_target[idx] = max(0.0, min(
+                    float(self.cfg["lift"]["max_turns"]), self.lift_target[idx] + delta))
+            self._log_event(f"{'前' if idx == 0 else '后'}抬升微调 {delta:+.2f} 圈")
+        else:
+            name = "front" if idx == 0 else "rear"
+            self._send(f"chassis lift trim {name} {delta:+.3f}")
+
+    def _lift_teach(self):
+        f = round(self.lift_turns[0], 2)
+        r = round(self.lift_turns[1], 2)
+        if self.estop:
+            return
+        src = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.cfg["h_up"] = {"front": f, "rear": r, "source": src}
+        presets = self._preset_items()
+        for p in presets:
+            if p.get("name") == "H_UP":
+                p.update({"front": f, "rear": r, "source": src})
+                break
+        else:
+            presets.append({"name": "H_UP", "front": f, "rear": r, "source": src})
+        ok = _save_chassis_cfg(self.cfg)
+        try:
+            self._refresh_preset_list()
+        except Exception:
+            pass
+        self._log_event(f"记下 H_UP：前 {f:+.2f} 圈 / 后 {r:+.2f} 圈"
+                        + ("（已保存）" if ok else "（保存失败，仅本次有效）"))
+        if not self.preview:
+            self._send(f"chassis lift teach {f:.3f} {r:.3f}")
+
+    def _lift_teach_fstep(self):
+        """阶段1示教：只记录前抬升电机把前杆抬上台阶的圈数（H_FSTEP）。"""
+        if self.estop:
+            return
+        f = round(self.lift_turns[0], 2)
+        self.cfg["h_fstep"] = f
+        ok = _save_chassis_cfg(self.cfg)
+        self._log_event(f"记下 H_FSTEP（前杆上台阶）：前 {f:+.2f} 圈"
+                        + ("（已保存）" if ok else "（保存失败，仅本次有效）"))
+        try:
+            self._refresh_preset_list()
+        except Exception:
+            pass
+        if not self.preview:
+            self._send(f"chassis lift teachfront {f:.3f}")
+
+    def _lift_goto_hup(self):
+        hup = self._hup()
+        if hup is None:
+            self._log_event("尚未示教 H_UP：先手动抬到高度并点“记下当前为 H_UP”")
+            return
+        self._lift_goto(hup[0], hup[1], "前往 H_UP")
+
+    def _lift_goto_h0(self):
+        self._lift_goto(0.0, 0.0, "回 H0")
+
+    def _lift_goto(self, front, rear, why):
+        if self.estop:
+            self._log_event("急停锁存中，先解除急停")
+            return
+        if self.preview and self._lift_active_sequence():
+            self._log_event("爬台阶流程进行中：先在爬台阶页暂停/停止")
+            return
+        self.jog_dir = 0
+        self.lift_target = [float(front), float(rear)]
+        self.mode_text = why
+        self._log_event(f"{why}：前 {front:+.2f} / 后 {rear:+.2f} 圈")
+        if not self.preview:
+            self._send(f"chassis lift goto {front:.3f} {rear:.3f}")
+
+    def _lift_set_zero(self):
+        if self.estop:
+            return
+        self.lift_turns = [0.0, 0.0]
+        self.lift_target = [None, None]
+        self._log_event("设当前为抬升零点")
+        if not self.preview:
+            self._send("chassis lift zero")
+
+    # -------------------------------------------------------------- stair
+    def _trim_small(self, idx, delta):
+        self.small_trim[idx] = max(-0.5, min(0.5, self.small_trim[idx] + delta))
+        self._log_event(f"小轮{'左' if idx == 0 else '右'}微调 {self.small_trim[idx]:+.2f} m/s")
+        if not self.preview:
+            self._send(f"chassis trim {self.small_trim[0]:.3f} {self.small_trim[1]:.3f}")
+
+    def _trim_small_reset(self):
+        self.small_trim = [0.0, 0.0]
+        self._log_event("小轮微调归零")
+        if not self.preview:
+            self._send("chassis trim 0 0")
+
+    def _stair_precondition_ok(self, silent=False):
+        reasons = []
+        if self.estop:
+            reasons.append("急停锁存中")
+        if self._hup() is None:
+            reasons.append("尚未示教 H_UP（前后抬底盘圈数；请到抬升示教页）")
+        if self._fstep() is None:
+            reasons.append("尚未示教 H_FSTEP（前杆上台阶圈数；抬升页点“记下前杆为 H_FSTEP”）")
+        if self.preview:
+            if self.lift_turns[0] > 0.15 or self.lift_turns[1] > 0.15:
+                reasons.append("抬升不在 H0（请先回 H0）")
+        if reasons and not silent:
+            messagebox.showinfo("爬台阶", "无法开始：\n - " + "\n - ".join(reasons),
+                                parent=self.top)
+        return not reasons
+
+    def _stair_start(self):
+        if not self._stair_precondition_ok():
+            return
+        stair_cfg = self.cfg.get("stair", {})
+        creep_time = float(stair_cfg.get("creep_time", 1.0))
+        creep_vx = float(stair_cfg.get("creep_vx", 0.35))
+        adv = float(stair_cfg.get("advance_time", 2.0))
+        if not self.preview:
+            self.seq_state = "FRONT_STEP"
+            self.paused = False
+            self._log_event(
+                f"已发送：一键上台阶（chassis stair start {creep_time:.2f} {creep_vx:.2f} {adv:.2f}）")
+            self._send(f"chassis stair start {creep_time:.2f} {creep_vx:.2f} {adv:.2f}")
+            self._update_sequence_buttons()
+            return
+        hup = self._hup()
+        fstep = self._fstep()
+        self.small_enabled = False
+        self.small_target = [0.0, 0.0]
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        for var in (self.vx_var, self.vy_var, self.w_var):
+            var.set(0.0)
+        # 阶段1：只抬前组到 H_FSTEP，后组保持 0（车体仍在全向轮上）
+        self.lift_target = [fstep, 0.0]
+        self.jog_dir = 0
+        self.single_jog = None
+        self.seq_state = "FRONT_STEP"
+        self.paused = False
+        self._seq_wait = 0.0
+        self._advance_t = 0.0
+        self._creep_t = 0.0
+        self._lift_hold = 0.0
+        self._stair_odom = 0.0
+        self.mode_text = "爬台阶·前杆上台"
+        self._log_event(
+            f"一键上台阶开始（新流程全自动）：前杆到 H_FSTEP({fstep:+.2f}圈) → "
+            f"全向轮前移 {creep_time:.1f}s(vx={creep_vx:+.2f}) → 前后同时抬到 H_UP"
+            f"({hup[0]:+.2f}/{hup[1]:+.2f}圈) → 小轮前进 {adv:.1f}s → 前后同时收杆落地")
+        self._update_sequence_buttons()
+
+    def _enter_landing(self, why):
+        self.seq_state = "LANDING"
+        self.small_enabled = False
+        self.small_target = [0.0, 0.0]
+        self.lift_target = [0.0, 0.0]
+        self.mode_text = "爬台阶·落地"
+        self._log_event(why)
+        self._update_sequence_buttons()
+
+    def _stair_confirm(self):
+        if not self.preview:
+            self._send("chassis stair confirm")
+            self._log_event("已发送：立即落地（chassis stair confirm）")
+            if self.seq_state == "ADVANCING":
+                self.seq_state = "LANDING"
+            return
+        if self.seq_state != "ADVANCING":
+            self._log_event("当前不在“小轮前进”阶段，无需落地")
+            return
+        if self.paused:
+            self._log_event("流程已暂停，先点“继续”")
+            return
+        self._enter_landing("人工提前落地：停小轮并失能 → 收杆落地（回 H0）")
+
+    def _stair_pause(self):
+        if not self.preview:
+            if self.paused:
+                self.paused = False
+                self._send("chassis stair resume")
+                self._log_event("已发送：继续（chassis stair resume）")
+            else:
+                self.paused = True
+                self._send("chassis stair pause")
+                self._log_event("已发送：暂停（chassis stair pause）")
+            self._update_sequence_buttons()
+            return
+        if self.seq_state not in ("FRONT_STEP", "CREEP", "LIFTING", "ADVANCING", "LANDING"):
+            return
+        self.paused = not self.paused
+        if self.paused:
+            # 暂停时：抬升保持当前圈数（清目标），全向轮/小轮停止
+            self.lift_target = [None, None]
+            self.lift_vel = [0.0, 0.0]
+            self.small_enabled = False
+            self.small_target = [0.0, 0.0]
+            self.omni_cmd = [0.0, 0.0, 0.0]
+            try:
+                self.vx_var.set(0.0)
+            except Exception:
+                pass
+            self.jog_dir = 0
+            self.mode_text = "爬台阶·已暂停（抬升保持）"
+            self._log_event("暂停：停全向轮/小轮、抬升保持当前位置")
+        else:
+            self._resume_sequence()
+            self.mode_text = "爬台阶·继续"
+            self._log_event("继续")
+        self._update_sequence_buttons()
+
+    def _resume_sequence(self):
+        hup = self._hup()
+        fstep = self._fstep()
+        if self.seq_state == "FRONT_STEP" and fstep is not None:
+            self.lift_target = [fstep, 0.0]
+        elif self.seq_state == "CREEP":
+            pass  # _tick_sequence 会按 creep_vx 重新设置 omni_cmd
+        elif self.seq_state == "LIFTING" and hup is not None:
+            self.lift_target = [hup[0], hup[1]]
+        elif self.seq_state == "ADVANCING":
+            base = float(self.cfg["stair"]["speed"])
+            self.small_enabled = True
+            self.small_target = [base + self.small_trim[0], base + self.small_trim[1]]
+        elif self.seq_state == "LANDING":
+            self.lift_target = [0.0, 0.0]
+
+    def _stair_hold(self):
+        """停止流程但保持当前高度（不自动落地）。"""
+        if not self.preview:
+            self._send("chassis stair stop")
+            self._log_event("已发送：停止（chassis stair stop）")
+            self.seq_state = "IDLE"
+            self.paused = False
+            self._update_sequence_buttons()
+            return
+        if self.seq_state in ("FRONT_STEP", "CREEP", "LIFTING", "ADVANCING", "LANDING") or self.paused:
+            self.seq_state = "IDLE"
+            self.paused = False
+            self._advance_t = 0.0
+            self._creep_t = 0.0
+            self.single_jog = None
+            self.lift_target = [None, None]
+            self.lift_vel = [0.0, 0.0]
+            self.omni_cmd = [0.0, 0.0, 0.0]
+            try:
+                self.vx_var.set(0.0)
+            except Exception:
+                pass
+            self.jog_dir = 0
+            self.small_enabled = False
+            self.small_target = [0.0, 0.0]
+            self.mode_text = "已停止（抬升保持当前高度）"
+            self._log_event("停止流程：全向轮/小轮停；抬升保持当前高度（回 H0 请到抬升页）")
+        self._update_sequence_buttons()
+
+    def _estop(self):
+        self.estop = True
+        self.jog_dir = 0
+        self.single_jog = None
+        self.paused = False
+        self.seq_state = "ESTOP"
+        self.lift_target = [None, None]
+        self.lift_vel = [0.0, 0.0]
+        self.small_enabled = False
+        self.small_target = [0.0, 0.0]
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        for v in (self.vx_var, self.vy_var, self.w_var):
+            try:
+                v.set(0.0)
+            except Exception:
+                pass
+        self.mode_text = "急停锁存（全部失能）"
+        self._log_event("急停：全部电机失能（悬空时会落下）；解除请在主界面/固件执行 estop clear")
+        self._send("estop")
+        self._update_sequence_buttons()
+
+    def _clear_estop(self):
+        self.estop = False
+        self.seq_state = "IDLE"
+        self.mode_text = "行驶待机"
+        self._log_event("解除急停（预览）")
+
+    def _chassis_stop(self):
+        self._omni_stop()
+        if self.preview:
+            self.lift_target = [None, None]
+            self.lift_vel = [0.0, 0.0]
+            self.jog_dir = 0
+            self.small_enabled = False
+            self.small_target = [0.0, 0.0]
+            self.mode_text = "底盘停止"
+        self._send("chassis stop")
+        self._log_event("底盘停止")
+
+    def _chassis_disable_all(self):
+        if self.preview:
+            self._chassis_stop()
+            self.lift_current = [0.0, 0.0]
+            self.mode_text = "底盘全部失能（预览）"
+        self._send("chassis disable all")
+        self._log_event("底盘全部失能")
+
+    # ----------------------------------------------------------- simulation
+    def _enable_small(self, on):
+        self.small_enabled = bool(on)
+        if on:
+            base = float(self.cfg["stair"]["speed"])
+            self.small_target = [base + self.small_trim[0], base + self.small_trim[1]]
+            adv = float(self.cfg["stair"].get("advance_time", 2.0))
+            self._log_event(f"抬升到位：保持抬升 → 使能后置小轮并自动前进（{adv:.1f}s 后自动落地）")
+        else:
+            self.small_target = [0.0, 0.0]
+
+    def _sim_omni(self, dt):
+        vx, vy, w = self.omni_cmd
+        ocfg = self.cfg["omni"]
+        mvx, mvy, mw = float(ocfg["max_vx"]), float(ocfg["max_vy"]), float(ocfg["max_w"])
+        max_wh = float(ocfg["max_wheel"])
+        # 示意逆解（仅预览展示用，非实车标定公式）
+        raw = [
+            vx - vy + w * 0.5,
+            vx + vy - w * 0.5,
+            vx + vy + w * 0.5,
+            vx - vy - w * 0.5,
+        ]
+        self.omni_target = [max(-max_wh, min(max_wh, r * max_wh)) for r in raw]
+        for i in range(4):
+            self.omni_actual[i] += (self.omni_target[i] - self.omni_actual[i]) * min(1.0, dt * 6.0)
+            self.omni_angle[i] += self.omni_actual[i] * dt
+        # 里程计
+        yaw = self.odom[2]
+        bvx, bvy = vx * mvx, vy * mvy
+        self.odom[0] += (bvx * math.cos(yaw) - bvy * math.sin(yaw)) * dt
+        self.odom[1] += (bvx * math.sin(yaw) + bvy * math.cos(yaw)) * dt
+        self.odom[2] += w * mw * dt
+
+    def _sim_lift(self, dt):
+        lcfg = self.cfg["lift"]
+        max_turns = float(lcfg["max_turns"])
+        speed = float(lcfg["speed"])
+        jog_speed = float(lcfg["jog_speed"])
+        for i in range(2):
+            prev = self.lift_turns[i]
+            target = self.lift_target[i]
+            if self.paused:
+                vel = 0.0
+            elif target is not None:
+                err = target - self.lift_turns[i]
+                if abs(err) <= max(speed * dt, 1e-4):
+                    self.lift_turns[i] = target
+                    self.lift_target[i] = None
+                    vel = 0.0
+                else:
+                    step = max(-speed * dt, min(speed * dt, err))
+                    self.lift_turns[i] += step
+                    vel = step / dt if dt > 0 else 0.0
+            else:
+                jog = self.jog_dir
+                if getattr(self, "single_jog", None) is not None:
+                    sj_idx, sj_dir = self.single_jog
+                    jog = sj_dir if i == sj_idx else 0
+                if jog != 0:
+                    self.lift_turns[i] = max(0.0, min(
+                        max_turns, self.lift_turns[i] + jog * jog_speed * dt))
+                    vel = jog * jog_speed
+                else:
+                    vel = 0.0
+            self.lift_turns[i] = max(0.0, min(max_turns, self.lift_turns[i]))
+            self.lift_vel[i] += (vel - self.lift_vel[i]) * min(1.0, dt * 10.0)
+            moving_up = vel > 0.02
+            moving_down = vel < -0.02
+            target_cur = 0.0
+            if self.estop:
+                target_cur = 0.0
+            elif moving_up:
+                target_cur = 2.6
+            elif moving_down:
+                target_cur = 0.6
+            elif self.lift_turns[i] > 0.05:
+                target_cur = 1.1  # 悬空保持电流
+            self.lift_current[i] += (target_cur - self.lift_current[i]) * min(1.0, dt * 4.0)
+            tgt_t = 35.0 + self.lift_current[i] * 5.0
+            self.lift_temp[i] += (tgt_t - self.lift_temp[i]) * min(1.0, dt * 0.05)
+
+    def _sim_small(self, dt):
+        for i in range(2):
+            tgt = self.small_target[i] if self.small_enabled and not self.paused else 0.0
+            self.small_actual[i] += (tgt - self.small_actual[i]) * min(1.0, dt * 5.0)
+            self.small_angle[i] += self.small_actual[i] / 0.03 * dt
+            cur = abs(self.small_actual[i]) * 12.0 if self.small_enabled and not self.estop else 0.0
+            self.small_current[i] += (cur - self.small_current[i]) * min(1.0, dt * 5.0)
+
+    def _tick_sequence(self, dt):
+        if not self.preview or self.paused or self.estop:
+            return
+        stair_cfg = self.cfg.get("stair", {})
+        if self.seq_state == "FRONT_STEP":
+            # 阶段1：只抬前杆到 H_FSTEP（后组保持 0），车体仍在全向轮上
+            if self.lift_target[0] is not None or self.lift_target[1] is not None:
+                return   # 前组未到位
+            self._creep_t = 0.0
+            self.seq_state = "CREEP"
+            self.mode_text = "爬台阶·全向轮前移"
+            creep_time = float(stair_cfg.get("creep_time", 1.0))
+            creep_vx = float(stair_cfg.get("creep_vx", 0.35))
+            self._log_event(
+                f"前杆上台阶到位（H_FSTEP={self._fstep():+.2f} 圈）：全向轮前移 {creep_time:.1f}s"
+                f"（vx={creep_vx:+.2f}）")
+            self._update_sequence_buttons()
+        elif self.seq_state == "CREEP":
+            creep_time = float(stair_cfg.get("creep_time", 1.0))
+            creep_vx = float(stair_cfg.get("creep_vx", 0.35))
+            self.omni_cmd = [creep_vx, 0.0, 0.0]
+            try:
+                self.vx_var.set(creep_vx)
+            except Exception:
+                pass
+            self._creep_t += dt
+            self._stair_odom += creep_vx * float(self.cfg["omni"]["max_vx"]) * dt
+            if self._creep_t >= creep_time:
+                self.omni_cmd = [0.0, 0.0, 0.0]
+                try:
+                    self.vx_var.set(0.0)
+                except Exception:
+                    pass
+                hup = self._hup()
+                self.lift_target = [hup[0], hup[1]]
+                self.seq_state = "LIFTING"
+                self._seq_wait = 0.0
+                self.mode_text = "爬台阶·前后同时抬升底盘"
+                self._log_event(
+                    f"全向轮前移到位（{self._creep_t:.1f}s）：前后电机同时收线抬底盘到 H_UP"
+                    f"（前 {hup[0]:+.2f} / 后 {hup[1]:+.2f} 圈；此后全向轮失能）")
+                self._update_sequence_buttons()
+        elif self.seq_state == "LIFTING":
+            if self.lift_target[0] is None and self.lift_target[1] is None:
+                self._seq_wait += dt
+                if self._seq_wait >= 0.5:
+                    self._seq_wait = 0.0
+                    self.seq_state = "ADVANCING"
+                    self.mode_text = "爬台阶·小轮前进"
+                    self._enable_small(True)
+                    self._update_sequence_buttons()
+        elif self.seq_state == "ADVANCING":
+            base = float(self.cfg["stair"]["speed"])
+            self.small_target = [base + self.small_trim[0], base + self.small_trim[1]]
+            # 全自动：按设定的前进时长计时，时间到自动停小轮并收杆落地。
+            self._advance_t += dt
+            adv = float(self.cfg["stair"].get("advance_time", 2.0))
+            if self._advance_t >= adv:
+                self._enter_landing(
+                    f"自动前进到位（{self._advance_t:.1f}s，约 {self._stair_odom:.2f} m）："
+                    "停小轮并失能 → 收杆落地（回 H0）")
+        elif self.seq_state == "LANDING":
+            if self.lift_target[0] is None and self.lift_target[1] is None \
+                    and self.lift_turns[0] <= 0.01 and self.lift_turns[1] <= 0.01:
+                self.seq_state = "DONE"
+                self.mode_text = "爬台阶完成（已落地，抬升/小轮失能）"
+                self.small_enabled = False
+                self.small_target = [0.0, 0.0]
+                self._log_event("落地完成：已回到 H0，回到行驶待机")
+                self._update_sequence_buttons()
+
+    # ---------------------------------------------------------- read values
+    def _axis_latest(self):
+        """返回 8 个底盘轴的显示数据。预览为模拟；实测从主曲线数据读取。"""
+        out = {}
+        if self.preview:
+            for i, axis in enumerate(OMNI_AXES):
+                out[axis] = {
+                    "pos": self.omni_angle[i], "vel": self.omni_actual[i],
+                    "torque": abs(self.omni_actual[i]) * 0.8,
+                    "tmos": 36.0 + abs(self.omni_actual[i]) * 6.0, "trotor": 38.0,
+                    "online": True, "enabled": not self.estop and self.seq_state not in
+                    ("LIFTING", "ADVANCING", "LANDING"),
+                    "fb_err": 0.0 if not self.estop else 0.0,
+                }
+            for i, axis in enumerate(LIFT_AXES):
+                out[axis] = {
+                    "pos": self.lift_turns[i] * 2.0 * math.pi,
+                    "vel": self.lift_vel[i] * 2.0 * math.pi,
+                    "torque": self.lift_current[i] * 0.35,
+                    "tmos": self.lift_temp[i], "trotor": self.lift_temp[i] + 2.0,
+                    "online": True,
+                    "enabled": not self.estop,
+                    "fb_err": 0.0,
+                }
+            for i, axis in enumerate(SMALL_AXES):
+                out[axis] = {
+                    "pos": self.small_angle[i], "vel": self.small_actual[i],
+                    "torque": self.small_current[i] * 0.08,
+                    "tmos": 36.0 + self.small_current[i], "trotor": 37.0,
+                    "online": True,
+                    "enabled": self.small_enabled and not self.estop,
+                    "fb_err": 0.0,
+                }
+            return out
+        data = getattr(self.plot, "axis_data", {}) or {}
+
+        def has_data(a):
+            d = data.get(a)
+            try:
+                return bool(d and d.get("t"))
+            except Exception:
+                return False
+
+        # 自动识别底盘轴起始编号：
+        #   有 8~11 轴数据 → 机械臂4轴 + 底盘8轴(4~11)；
+        #   否则有 0~3 轴数据 → 纯底盘固件 CHASSIS_ONLY=1（8 轴 0~7）；
+        #   否则默认 4。
+        if any(has_data(a) for a in range(8, 12)):
+            self.axis_base = 4
+        elif any(has_data(a) for a in range(0, 4)):
+            self.axis_base = 0
+        else:
+            self.axis_base = 4
+        for axis, _name in CHASSIS_AXES:
+            actual_axis = axis if self.axis_base == 4 else axis - 4
+            d = data.get(actual_axis)
+            row = {"pos": 0.0, "vel": 0.0, "torque": 0.0, "tmos": 0.0, "trotor": 0.0,
+                   "online": False, "enabled": False, "fb_err": 0.0}
+            if d:
+                try:
+                    if d.get("t"):
+                        row.update({
+                            "pos": float(d["pos"][-1]), "vel": float(d["vel"][-1]),
+                            "torque": float(d["torque"][-1]),
+                            "tmos": float(d["t_mos"][-1]), "trotor": float(d["t_rotor"][-1]),
+                            "online": bool(d["online"][-1]),
+                            "enabled": bool(d["enabled"][-1]),
+                            "fb_err": float(d["fb_err"][-1]),
+                        })
+                except Exception:
+                    pass
+            out[axis] = row
+        return out
+
+    # --------------------------------------------------------------- UI upd
+    def _update_sequence_buttons(self):
+        active = self.seq_state in ("FRONT_STEP", "CREEP", "LIFTING", "ADVANCING", "LANDING")
+        try:
+            self.btn_stair_start.configure(
+                state="normal" if (self.seq_state in ("IDLE", "DONE", "ESTOP") and not self.estop)
+                else "disabled")
+            self.btn_stair_land.configure(
+                state="normal" if (self.seq_state == "ADVANCING" and not self.paused
+                                   and not self.estop) else "disabled")
+            self.btn_stair_pause.configure(
+                text="继续" if self.paused else "暂停",
+                state="normal" if (active or self.paused) and not self.estop else "disabled")
+            self.btn_stair_hold.configure(
+                text="解除急停" if self.estop else "停止并保持",
+                state="normal" if (active or self.paused or self.estop) else "disabled")
+            if self.estop:
+                self.btn_stair_hold.configure(command=self._clear_estop)
+            else:
+                self.btn_stair_hold.configure(command=self._stair_hold)
+        except Exception:
+            pass
+
+    def _refresh_ui(self, force=False):
+        now = time.monotonic()
+        if not force and now - self._last_ui_t < 0.08:
+            return
+        self._last_ui_t = now
+        axes = self._axis_latest()
+        self.lbl_mode.configure(text=self.mode_text)
+        self.lbl_odom.configure(
+            text=f"x {self.odom[0]:+.2f} m  y {self.odom[1]:+.2f} m  yaw {math.degrees(self.odom[2]):+.1f}°"
+            if self.preview else "实测模式：里程计由固件/APP 接入后显示")
+
+        # ---- overview cards ----
+        for axis, name in CHASSIS_AXES:
+            d = axes[axis]
+            card = self.cards[axis]
+            actual_axis = axis if self.preview or self.axis_base == 4 else axis - 4
+            box = self.card_boxes.get(axis)
+            if box is not None:
+                try:
+                    want = f"轴{actual_axis} · {name}"
+                    if box.cget("text") != want:
+                        box.configure(text=want)
+                except Exception:
+                    pass
+            if self.estop:
+                state = "急停/失能"
+            elif not d["online"]:
+                state = "离线" if not self.preview else "—"
+            elif d["fb_err"] >= 8:
+                state = f"故障 {FAULT_NAMES.get(int(d['fb_err']), int(d['fb_err']))}"
+            elif d["enabled"]:
+                state = "使能"
+            else:
+                state = "失能/随动"
+            if axis in OMNI_AXES:
+                card["state"].set(state)
+                card["line1"].set(f"速度 {d['vel']:+.2f} m/s   位置 {d['pos']:+.2f} rad")
+                card["line2"].set(f"力矩 {d['torque']:+.2f} N·m  温度 {d['tmos']:.0f}°C")
+            elif axis in LIFT_AXES:
+                i = 0 if axis == 8 else 1
+                card["state"].set(state)
+                card["line1"].set(f"圈数 {self.lift_turns[i]:+.2f} 圈   速度 {self.lift_vel[i]:+.2f} 圈/s")
+                card["line2"].set(f"电流 {self.lift_current[i]:.1f} A  温度 {self.lift_temp[i]:.0f}°C")
+            else:
+                i = 0 if axis == 10 else 1
+                card["state"].set(state)
+                card["line1"].set(f"速度 {d['vel']:+.2f} m/s   目标 {self.small_target[i]:+.2f}")
+                card["line2"].set(f"电流 {self.small_current[i]:.1f} A")
+        diff = self.lift_turns[0] - self.lift_turns[1]
+        hold = self._hover_t if (self.lift_turns[0] > 0.2 or self.lift_turns[1] > 0.2) else 0.0
+        self.lbl_overview_lift.configure(
+            text=f"抬升：前 {self.lift_turns[0]:+.2f} 圈 / 后 {self.lift_turns[1]:+.2f} 圈   "
+                 f"前后差 {diff:+.2f} 圈   悬空保持 {hold:.1f} s\n"
+                 f"小轮：{'使能 · 目标 ' + format(self.small_target[0], '+.2f') + ' / ' + format(self.small_target[1], '+.2f') + ' m/s' if self.small_enabled else '失能随动'}"
+                 f"   全向轮：{'矢量 ' + format(self.omni_cmd[0], '+.2f') + ' / ' + format(self.omni_cmd[1], '+.2f') + ' / ' + format(self.omni_cmd[2], '+.2f') if any(self.omni_cmd) else '停止'}")
+        self.lbl_summary.configure(
+            text=("预览模式：数据为模拟，用于先把界面/流程走通；点击底部各页按钮可体验抬升示教与一键上台阶。"
+                  if self.preview else
+                  "实测模式：底盘指令为约定协议，固件实现对应命令前只会写入日志；轴数据读取自主曲线 TEL2（4~11 轴）。"))
+
+        # precheck
+        hup = self._hup()
+        online = [a for a, _n in CHASSIS_AXES if axes[a]["online"]]
+        items = []
+        items.append(f"在线轴：{len(online)}/8" + ("（预览模拟全在线）" if self.preview else ""))
+        items.append("H_UP 已示教" if hup is not None else "H_UP 未示教（抬升页记下当前高度）")
+        items.append("抬升在 H0" if (self.lift_turns[0] <= 0.15 and self.lift_turns[1] <= 0.15)
+                     else "抬升未回 H0（禁止全向轮驱车）")
+        items.append(f"前后圈数差 {diff:+.2f} 圈" + (
+            "（前杆上台阶段，属正常）" if self.seq_state in ("FRONT_STEP", "CREEP")
+            else ("（超阈值）" if abs(diff) > float(self.cfg["lift"]["sync_warn"]) else "（正常）")))
+        items.append("急停锁存" if self.estop else "急停正常")
+        self.lbl_precheck.configure(text="  |  ".join(items))
+
+        # ---- omni page ----
+        self.lbl_vx.configure(text=f"vx 前后 {self.omni_cmd[0]:+.2f}")
+        self.lbl_vy.configure(text=f"vy 左右 {self.omni_cmd[1]:+.2f}")
+        self.lbl_w.configure(text=f"w 自转 {self.omni_cmd[2]:+.2f}")
+        own = ["左前", "右前", "左后", "右后"]
+        for i in range(4):
+            self.wheel_vars[i].set(
+                f"{own[i]}：目标 {self.omni_target[i]:+.2f}   实际 {self.omni_actual[i]:+.2f}   "
+                f"差 {self.omni_target[i] - self.omni_actual[i]:+.2f} m/s")
+        self._draw_omni()
+
+        # ---- lift page ----
+        for i in range(2):
+            big, sub = self.lift_big_vars[i]
+            big.set(f"{self.lift_turns[i]:+.2f} 圈")
+            sub.set(f"速度 {self.lift_vel[i]:+.2f} 圈/s   电流 {self.lift_current[i]:.1f} A   "
+                    f"温度 {self.lift_temp[i]:.0f}°C")
+        lift_state = "空闲"
+        if self.estop:
+            lift_state = "急停/失能"
+        elif self.paused:
+            lift_state = "已暂停·保持"
+        elif self.lift_target[0] is not None or self.lift_target[1] is not None:
+            lift_state = "前往目标中"
+        elif self.jog_dir > 0:
+            lift_state = "收绳抬升中"
+        elif self.jog_dir < 0:
+            lift_state = "放绳下降中"
+        warn = "  ⚠ 前后差偏大" if abs(diff) > float(self.cfg["lift"]["sync_warn"]) else ""
+        self.lbl_lift_diff.configure(
+            text=f"前后圈数差：{diff:+.2f} 圈{warn}   |   状态：{lift_state}   |   悬空保持：{hold:.1f} s")
+        fstep = self._fstep()
+        hup_txt = ("H_UP：未示教（抬到抬底盘高度后点“记下当前为 H_UP”）" if hup is None
+                   else f"H_UP：前 {hup[0]:+.2f} 圈 / 后 {hup[1]:+.2f} 圈")
+        fstep_txt = ("H_FSTEP：未示教（前杆抬上台阶后点“记下前杆为 H_FSTEP”）"
+                     if fstep is None else f"H_FSTEP：前 {fstep:+.2f} 圈")
+        self.lbl_hup.configure(text=hup_txt + "\n" + fstep_txt)
+
+        # ---- stair page ----
+        state_cn = {
+            "IDLE": "空闲（等待开始）", "FRONT_STEP": "前电机单独收线：前杆上台阶（车体仍在地面）",
+            "CREEP": "全向轮缓慢前移（前杆已在台阶上）",
+            "LIFTING": "前后电机同时收线：抬升底盘到 H_UP（全向轮失能）",
+            "ADVANCING": "小轮前进（可左右微调；到时自动落地）",
+            "LANDING": "前后同时收杆落地（回 H0）", "DONE": "完成（已落地）",
+            "ESTOP": "急停锁存",
+        }.get(self.seq_state, self.seq_state)
+        if self.seq_state == "CREEP":
+            ct = float(self.cfg.get("stair", {}).get("creep_time", 1.0))
+            state_cn = (f"全向轮前移（自动 {min(self._creep_t, ct):.1f}/{ct:.1f}s）")
+        if self.seq_state == "ADVANCING":
+            adv = float(self.cfg.get("stair", {}).get("advance_time", 2.0))
+            state_cn = (f"小轮前进（自动 {min(self._advance_t, adv):.1f}/{adv:.1f}s，"
+                        f"约 {self._stair_odom:.2f} m；到时自动落地）")
+        if self.paused:
+            state_cn += " · 已暂停"
+        self.lbl_stair_state.configure(text=f"当前状态：{state_cn}   模式：{self.mode_text}")
+        keys = ["H_UP 已示教" if hup is not None else "H_UP 未示教",
+                "H_FSTEP 已示教" if fstep is not None else "H_FSTEP 未示教",
+                "急停已锁存" if self.estop else "急停正常",
+                f"全向轮：{'停止/失能' if (self.seq_state in ('LIFTING','ADVANCING','LANDING') or not any(self.omni_cmd)) else '矢量输出中'}",
+                f"小轮：{'使能前进中' if self.small_enabled and not self.paused else '失能随动'}"]
+        self.lbl_stair_pre.configure(text="前置检查： " + "  |  ".join(keys))
+        self.lbl_small.configure(
+            text=f"小轮目标（含微调）：左 {self.small_target[0]:+.2f} / 右 {self.small_target[1]:+.2f} m/s   "
+                 f"实际：左 {self.small_actual[0]:+.2f} / 右 {self.small_actual[1]:+.2f}   "
+                 f"电流：左 {self.small_current[0]:.1f} A / 右 {self.small_current[1]:.1f} A")
+        self.lbl_trim.configure(text=f"左 {self.small_trim[0]:+.2f} / 右 {self.small_trim[1]:+.2f}")
+        if self.preview:
+            self.lbl_small.configure(
+                text=f"小轮目标（含微调）：左 {self.small_target[0]:+.2f} / 右 {self.small_target[1]:+.2f} m/s   "
+                     f"实际：左 {self.small_actual[0]:+.2f} / 右 {self.small_actual[1]:+.2f}   "
+                     f"电流：左 {self.small_current[0]:.1f} A / 右 {self.small_current[1]:.1f} A   "
+                     f"本次前进：{self._stair_odom:.2f} m")
+        # 告警横幅（底盘专属）
+        alerts = self._chassis_alerts(diff, hold)
+        self.alarm_var.set(("⚠ " + " | ".join(alerts)) if alerts else "")
+        sig = "|".join(alerts)
+        if sig and sig != self._last_alarm_sig:
+            try:
+                if hasattr(self.reader, "push_log"):
+                    self.reader.push_log("[底盘告警] " + sig)
+                if hasattr(self.plot, "add_event"):
+                    self.plot.add_event("[底盘告警] " + sig)
+                if hasattr(self, "_event_lines"):
+                    self._event_lines.append((time.strftime("%Y-%m-%d %H:%M:%S"),
+                                              "告警: " + sig))
+            except Exception:
+                pass
+        self._last_alarm_sig = sig
+        if self.lbl_active_hup is not None:
+            self.lbl_active_hup.configure(
+                text=("当前 H_UP：" + (f"前 {hup[0]:+.2f} / 后 {hup[1]:+.2f} 圈"
+                                       if hup is not None else "未示教")
+                      + "　H_FSTEP：" + (f"前 {fstep:+.2f} 圈" if fstep is not None else "未示教")))
+        if getattr(self, "lbl_test", None) is not None:
+            if self._test_state in ("UP", "DOWN"):
+                self.lbl_test.configure(
+                    text=f"循环测试进行中：第 {min(self._test_cycles + 1, self._test_target)}/"
+                         f"{self._test_target} 次（{self._test_state}）")
+            elif self._test_state == "DONE":
+                self.lbl_test.configure(text=getattr(self, "test_summary", "循环测试完成"))
+            else:
+                self.lbl_test.configure(text="循环测试：空闲")
+        # 步骤高亮：1预备 2前杆上台 3全向轮前移 4抬升底盘 5小轮前进 6收杆落地 7完成
+        active_idx = {"IDLE": -1, "FRONT_STEP": 1, "CREEP": 2, "LIFTING": 3,
+                      "ADVANCING": 4, "LANDING": 5, "DONE": 6, "ESTOP": -1
+                      }.get(self.seq_state, -1)
+        for i, lb in enumerate(self.step_labels):
+            if i == active_idx:
+                lb.configure(bg="#bbdefb", fg="#0d47a1")
+            elif active_idx >= 0 and i < active_idx:
+                lb.configure(bg="#c8e6c9", fg="#1b5e20")
+            else:
+                lb.configure(bg=self.top.cget("bg"), fg="#333333")
+
+    def _chassis_alerts(self, diff, hold):
+        """底盘专属告警（仅提示，不自动停机）。"""
+        alerts = []
+        if self.estop:
+            alerts.append("急停锁存（全部失能）")
+        try:
+            lift_cfg = self.cfg.get("lift", {})
+            acfg = self.cfg.get("alarms", {})
+            if self.seq_state not in ("FRONT_STEP", "CREEP") and \
+                    abs(diff) > float(lift_cfg.get("sync_warn", 0.15)):
+                alerts.append(f"前后抬升圈数差 {diff:+.2f} 圈")
+            if max(self.lift_temp) >= float(acfg.get("lift_temp", 80.0)):
+                alerts.append(f"抬升温度 {max(self.lift_temp):.0f}°C")
+            if hold >= float(acfg.get("hold_timeout", 120.0)):
+                alerts.append(f"悬空保持超时 {hold:.0f}s")
+            if self.small_enabled and not self.paused:
+                sd = abs(self.small_actual[0] - self.small_actual[1])
+                if sd > float(acfg.get("small_diff", 0.05)):
+                    alerts.append(f"小轮左右速度差 {sd:.2f} m/s")
+            if max(self.small_current) >= float(acfg.get("small_current", 8.0)):
+                alerts.append(f"小轮电流 {max(self.small_current):.1f} A")
+        except Exception:
+            pass
+        return alerts
+
+    def _draw_omni(self):
+        cv = self.canvas_omni
+        cv.delete("all")
+        w, h = 440, 330
+        cx, cy = w / 2, h / 2 + 8
+        cv.create_rectangle(cx - 150, cy - 105, cx + 150, cy + 105, width=2, outline="#333333")
+        cv.create_text(cx, 14, text="车头 ↑", font=self.font_b)
+        # 四轮位置（左前、右前、左后、右后）
+        pos = [(cx - 150, cy - 105), (cx + 150, cy - 105),
+               (cx - 150, cy + 105), (cx + 150, cy + 105)]
+        names = ["左前", "右前", "左后", "右后"]
+        for i, (x, y) in enumerate(pos):
+            cv.create_oval(x - 24, y - 16, x + 24, y + 16, width=2, outline="#1565c0",
+                           fill="#e3f2fd" if self.omni_actual[i] >= 0 else "#ffebee")
+            cv.create_text(x, y - 26, text=names[i], font=self.font)
+            # 速度箭头（竖直方向示意）
+            v = self.omni_actual[i] / max(1e-6, float(self.cfg["omni"]["max_wheel"]))
+            dy = -50 * v
+            if abs(dy) > 2:
+                cv.create_line(x, y + 16, x, y + 16 + dy, arrow="last", width=3, fill="#1b5e20")
+            cv.create_text(x, y + 30, text=f"{self.omni_actual[i]:+.2f}", font=self.font)
+        # 车体矢量箭头
+        vx, vy, w = self.omni_cmd
+        ax, ay = cx - 95 * vy, cy - 95 * vx
+        if abs(vx) > 0.02 or abs(vy) > 0.02:
+            cv.create_line(cx, cy, ax, ay, arrow="last", width=4, fill="#d84315")
+        cv.create_text(cx, cy, text=f"vx {vx:+.2f}\nvy {vy:+.2f}\nω {w:+.2f}",
+                       font=self.font, fill="#333333")
+        if abs(w) > 0.02:
+            cv.create_arc(cx - 55, cy - 55, cx + 55, cy + 55, start=30,
+                          extent=120 if w > 0 else -120, style="arc", width=3, fill="#6a1b9a")
+            cv.create_text(cx + 70, cy - 66, text="自转", font=self.font, fill="#6a1b9a")
+        cv.create_text(cx, h - 12,
+                       text=f"里程计  x {self.odom[0]:+.2f}  y {self.odom[1]:+.2f}  yaw {math.degrees(self.odom[2]):+.1f}°",
+                       font=self.font)
+
+    # ------------------------------------------------------------- ticking
+    def _schedule(self):
+        if self.closed:
+            return
+        try:
+            self.top.after(100, self._tick)
+        except Exception:
+            pass
+
+    def _tick(self):
+        if self.closed:
+            return
+        try:
+            now = time.monotonic()
+            dt = max(0.01, min(0.5, now - self._tick_t))
+            self._tick_t = now
+            if self.preview:
+                if not self.estop:
+                    self._sim_omni(dt)
+                    self._sim_lift(dt)
+                    self._sim_small(dt)
+                else:
+                    self.omni_actual = [0.0, 0.0, 0.0, 0.0]
+                    self.omni_target = [0.0, 0.0, 0.0, 0.0]
+                    self.lift_vel = [0.0, 0.0]
+                    self.small_actual = [0.0, 0.0]
+                    self.lift_current = [0.0, 0.0]
+                    self.small_current = [0.0, 0.0]
+                self._tick_sequence(dt)
+                self._tick_lift_cycle_test(dt)
+            # 悬空保持计时
+            lifted = self.lift_turns[0] > 0.2 or self.lift_turns[1] > 0.2
+            if lifted and not self.estop:
+                self._hover_t += dt
+            elif not lifted:
+                self._hover_t = 0.0
+            self._record_history(dt)
+            self._refresh_ui()
+            self._update_chart()
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.top_status.configure(text=f"内部异常: {exc}")
+            except Exception:
+                pass
+        finally:
+            self._schedule()
+
+    def close(self):
+        self.closed = True
+        try:
+            self.top.destroy()
+        except Exception:
+            pass

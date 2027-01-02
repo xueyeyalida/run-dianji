@@ -3,6 +3,7 @@
 #include "esp_console.h"
 #include "dm_link.h"
 #include "arm.h"
+#include "chassis.h"
 #include "config_store.h"
 #include "console_cmds.h"
 #include "trajectory.h"
@@ -57,14 +58,26 @@ static void start_console(void)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "T-0008 达妙 MIT 最小驱动 (CAN1=GPIO9/10, 1Mbps)");
+    ESP_LOGI(TAG, "T-0008 底盘固件 (CAN1=GPIO9/10, 1Mbps, CHASSIS_ONLY=%d, 全向轮=速度模式3, 抬升/小轮=MIT)",
+             CHASSIS_ONLY);
 
     // 先初始化 NVS；轴数量和每个轴的 ID 都从这里加载。
     config_store_init();
+#if !CHASSIS_ONLY
     (void)arm_init();
+#endif
     uint8_t axis_count = config_store_get_axis_count();
     if (axis_count < 1 || axis_count > DM_LINK_MAX_AXES) axis_count = 1;
     for (uint8_t i = 0; i < axis_count; i++) {
+        // 模式分配: 4 个全向轮用原生速度模式(CTRL_MODE=3);
+        // 抬升 2 轴 + 后置小轮 2 轴用 MIT(CTRL_MODE=1)
+#if CHASSIS_ONLY
+        // 0-3 全向轮 -> 3; 4-5 抬升, 6-7 小轮 -> 1
+        s_axis_cfgs[i].ctrl_mode = (i < 4) ? 3 : 1;
+#else
+        // 0-3 机械臂 -> 1; 4-7 全向轮 -> 3; 8-9 抬升, 10-11 小轮 -> 1
+        s_axis_cfgs[i].ctrl_mode = (i >= 4 && i <= 7) ? 3 : 1;
+#endif
         axis_config_t cfg;
         if (config_store_load_axis_config(i, &cfg)) {
             s_axis_cfgs[i].esc_id = cfg.esc_id;
@@ -103,6 +116,10 @@ void app_main(void)
     trajectory_init();
 
     dm_link_start(CTRL_RATE_HZ);
+    // 底盘模块（4 全向轮 + 2 抬升 + 2 后置小轮）：100Hz 任务。
+    // CHASSIS_ONLY=1（默认）时只考虑底盘 8 轴（0~7），不初始化机械臂；
+    // 轴数不足时任务仍在但不输出，chassis 命令会提示需要配满 8 轴。
+    chassis_init();
 
     // 200Hz 反馈遥测任务：默认禁用，不自动开始记录，不影响控制/安全逻辑；
     // 通过串口 "log on" / "log off" 控制。

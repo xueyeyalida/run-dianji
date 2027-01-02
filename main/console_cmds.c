@@ -1,6 +1,7 @@
 #include "console_cmds.h"
 #include "dm_link.h"
 #include "arm.h"
+#include "chassis.h"
 #include "config_store.h"
 #include "trajectory.h"
 #include "telemetry.h"
@@ -626,7 +627,7 @@ static int cmd_mitall(int argc, char **argv)
     }
     dm_link_group_target_t target;
     memset(&target, 0, sizeof(target));
-    target.mask = (uint8_t)((1u << dm_link_get_axis_count()) - 1u);
+    target.mask = (uint16_t)((1u << dm_link_get_axis_count()) - 1u);
     for (uint8_t axis = 0; axis < dm_link_get_axis_count(); axis++) {
         target.v[axis] = v;
         target.kd[axis] = kd;
@@ -666,7 +667,7 @@ static int cmd_mitgroup(int argc, char **argv)
     }
     dm_link_group_target_t target;
     memset(&target, 0, sizeof(target));
-    target.mask = (uint8_t)((1u << count) - 1u);
+    target.mask = (uint16_t)((1u << count) - 1u);
     for (uint8_t axis = 0; axis < count; axis++) {
         if (!parse_float_strict(argv[1 + axis], &target.v[axis])) {
             printf("参数非法: 轴%u v_des 必须是有限数字\n", (unsigned)axis);
@@ -699,14 +700,14 @@ static int cmd_preset(int argc, char **argv)
     uint8_t id = (uint8_t)id_long;
     char msg[160];
     if (strcmp(argv[1], "save") == 0) {
-        uint8_t mask = dm_link_get_group_mask();
+        uint16_t mask = dm_link_get_group_mask();
         if (mask == 0) {
             printf("拒绝: 当前没有活动组目标（先 mitall/mitgroup）\n");
             return 1;
         }
         group_preset_t p;
         memset(&p, 0, sizeof(p));
-        p.mask = mask;
+        p.mask = (uint8_t)mask;   /* 预设结构保持 8 位兼容；>8 轴预设后续再扩 */
         for (uint8_t axis = 0; axis < DM_LINK_MAX_AXES; axis++) {
             if (!(mask & (1u << axis))) continue;
             dm_target_t t;
@@ -730,7 +731,7 @@ static int cmd_preset(int argc, char **argv)
         }
         dm_link_group_target_t target;
         memset(&target, 0, sizeof(target));
-        target.mask = p.mask;
+        target.mask = (uint16_t)p.mask;
         memcpy(target.p, p.p, sizeof(target.p));
         memcpy(target.v, p.v, sizeof(target.v));
         memcpy(target.kp, p.kp, sizeof(target.kp));
@@ -1166,6 +1167,13 @@ static bool arm_parse_duration(const char *s, uint32_t *out)
 
 static int cmd_arm(int argc, char **argv)
 {
+#if CHASSIS_ONLY
+    (void)argc;
+    (void)argv;
+    printf("当前固件为底盘模式（CHASSIS_ONLY=1，0~7 轴全部给底盘），机械臂命令已禁用；"
+           "需要机械臂请把 chassis.h 的 CHASSIS_ONLY 改为 0 重新编译\n");
+    return 1;
+#endif
     if (argc < 2) {
         printf("用法: arm status|cfg|calibrate|save | arm set <j> <field> <v> | "
                "arm hold <p0> <p1> <p2> <p3> | arm move <p0> <p1> <p2> <p3> [ms] | "
@@ -2025,6 +2033,12 @@ static int cmd_play(int argc, char **argv)
     return motion_job_start(JOB_PLAY) ? 0 : 1;
 }
 
+static int cmd_chassis(int argc, char **argv)
+{
+    chassis_console(argc, argv);
+    return 0;
+}
+
 static void register_cmd(const char *name, const char *help, esp_console_cmd_func_t func)
 {
     const esp_console_cmd_t cmd = {
@@ -2050,6 +2064,7 @@ void console_cmds_register(void)
     register_cmd("motorcheck", "motorcheck [axis] 读取Gr/PMAX/VMAX/TMAX/CTRL_MODE/TIMEOUT", &cmd_motorcheck);
     register_cmd("reprobe", "reprobe 重新读取当前轴量程/模式", &cmd_reprobe);
     register_cmd("arm", "arm status|hold|move|sethome|home 四轴机械臂MIT位置", &cmd_arm);
+    register_cmd("chassis", "chassis status|drive|lift|stair|trim 底盘(全向轮/抬升/小轮)控制", &cmd_chassis);
     register_cmd("mitpos", "mitpos <target_pm> [kp] [kd] [ms] 异步受控单轴MIT位置实验", &cmd_mitpos);
     register_cmd("axis", "axis [n]|count|add|cfg|kp [n]|kd [n] 多轴配置/选择", &cmd_axis);
     register_cmd("enable", "发送使能帧", &cmd_enable);

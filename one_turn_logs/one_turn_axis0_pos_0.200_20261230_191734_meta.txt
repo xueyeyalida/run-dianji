@@ -1,0 +1,8 @@
+axis=0
+speed_rad_s=+0.200000
+direction=+
+turns=1
+port=DEMO
+source=monitor_button
+finished=2026-12-30T19:17:34
+csv_rows=265

@@ -1,3 +1,5 @@
 pyserial
 matplotlib
 tkinterdnd2
+# 3D OpenGL 流畅版查看器（arm_gl_view.py）的依赖另见 requirements-gl.txt，
+# 不装也能用：3D 模型会自动用 matplotlib 版。

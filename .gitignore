@@ -11,6 +11,7 @@ sdkconfig.old
 __pycache__/
 *.pyc
 telemetry_*.csv
+arm_pose_feed.json
 
 # Tracked snapshot test data (do not ignore these committed snapshots)
 !test_data/

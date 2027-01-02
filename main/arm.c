@@ -1,5 +1,6 @@
 #include "arm.h"
 #include "arm_io.h"
+#include "chassis.h"
 #include "dm_motor.h"
 
 #include <stdio.h>
@@ -127,7 +128,7 @@ typedef struct {
 bool arm_pose_save(uint8_t id, char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0 || id >= ARM_POSE_MAX) return false;
-    if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
+    if (dm_link_get_axis_count() < ARM_JOINT_COUNT) {
         snprintf(msg, msg_len, "姿态保存需要4轴，当前%u轴", (unsigned)dm_link_get_axis_count());
         return false;
     }
@@ -278,13 +279,17 @@ bool arm_get_home(float out[ARM_JOINT_COUNT])
 bool arm_ready(char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) return false;
-    if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
+    if (dm_link_get_axis_count() < ARM_JOINT_COUNT) {
         snprintf(msg, msg_len, "机械臂需要4轴，当前配置%u轴；先 axis count/add 并重启",
                  (unsigned)dm_link_get_axis_count());
         return false;
     }
     if (arm_io_estop_active()) {
         snprintf(msg, msg_len, "硬件急停输入有效，拒绝机械臂运动");
+        return false;
+    }
+    if (chassis_is_active()) {
+        snprintf(msg, msg_len, "底盘正在输出/上台阶流程中；先 chassis stop 或 chassis disable 再操作机械臂");
         return false;
     }
     if (!s_arm_motion_enabled) {
@@ -320,8 +325,12 @@ bool arm_ready(char *msg, size_t msg_len)
 bool arm_calibrate(char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) return false;
-    if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
+    if (dm_link_get_axis_count() < ARM_JOINT_COUNT) {
         snprintf(msg, msg_len, "机械臂需要4轴，当前%u轴", (unsigned)dm_link_get_axis_count());
+        return false;
+    }
+    if (chassis_is_active()) {
+        snprintf(msg, msg_len, "底盘正在输出/上台阶流程中；先 chassis stop 或 chassis disable 再标定机械臂");
         return false;
     }
     for (uint8_t axis = 0; axis < ARM_JOINT_COUNT; axis++) {
@@ -386,7 +395,7 @@ bool arm_calibrate(char *msg, size_t msg_len)
 bool arm_set_home_current(char *msg, size_t msg_len)
 {
     if (!msg || msg_len == 0) return false;
-    if (dm_link_get_axis_count() != ARM_JOINT_COUNT) {
+    if (dm_link_get_axis_count() < ARM_JOINT_COUNT) {
         snprintf(msg, msg_len, "机械臂需要4轴，当前%u轴", (unsigned)dm_link_get_axis_count());
         return false;
     }

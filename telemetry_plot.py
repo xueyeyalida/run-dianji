@@ -62,6 +62,13 @@ except ImportError:
 
 try:
     import matplotlib
+    # 本程序固定用 TkAgg：机器上若装了 PyQt5/PyQt6，matplotlib 会自动选 qtagg，
+    # 与 PyQt 版本不匹配时导入就抛 ValueError（'Subplots' is not in list），
+    # 窗口还没出来就退出。必须在 import pyplot 之前强制指定后端。
+    try:
+        matplotlib.use("TkAgg", force=True)
+    except Exception:
+        pass
     import matplotlib.pyplot as plt
     from matplotlib.widgets import RadioButtons, Button, TextBox
     import matplotlib.animation as animation
@@ -78,6 +85,29 @@ try:
 except ImportError:
     print("缺少依赖 matplotlib，请先运行: pip install matplotlib")
     sys.exit(1)
+
+POSE_FEED_PATH = os.path.join(os.getcwd(), "arm_pose_feed.json")
+
+
+def write_pose_feed(plot):
+    """把 4 个电机的实测角度写给 arm_gl_view.py（OpenGL 3D 查看器）。
+
+    写失败不影响主界面：文件只是给 3D 窗口“跟随实机”用的。
+    """
+    q = []
+    for a in range(4):
+        d = plot.axis_data.get(a) or {}
+        pos = d.get("pos")
+        if not pos:
+            return
+        q.append(round(float(pos[-1]), 5))
+    tmp = POSE_FEED_PATH + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"t": time.time(), "q": q}, f)
+        os.replace(tmp, POSE_FEED_PATH)
+    except Exception:  # noqa: BLE001
+        pass
 
 try:
     import tkinter as tk
@@ -190,7 +220,7 @@ _install_chinese_toolbar()
 FIELDS = ["t_us", "pos", "vel", "torque", "t_mos", "t_rotor",
           "fb_err", "online", "enabled", "p_des", "v_des", "kp", "kd", "t_ff"]
 MULTI_FIELDS = ["axis"] + FIELDS
-MAX_AXES = 8
+MAX_AXES = 12  # 0-3 机械臂；4-7 全向轮；8-9 抬升；10-11 后置台阶小轮
 MULTI_AXIS_COUNT = 4  # 四轴视图: M0/M1主臂双输入, M2腕部, M3夹爪
 AXIS_LABELS = [f"轴{i}" for i in range(MAX_AXES)]
 PLOT_SERIES = ["t", "pos", "vel", "torque", "t_mos", "t_rotor", "fb_err",
@@ -336,6 +366,95 @@ def save_inertia_values(values):
         json.dump({"unit": "kg*m^2", "axis": "J",
                    "J": [float(v) for v in values[:MAX_AXES]]}, f,
                   ensure_ascii=False, indent=2)
+
+
+DISPLAY_THEMES = ("浅色", "深色")
+DISPLAY_FONT_SCALES = (1.0, 1.15, 1.3)
+
+# 告警阈值默认值（可在 app_settings.json 的 alarms 字段覆盖）。
+# 只用于本地提示，不会自动下发停机命令，避免误动作。
+ALARM_DEFAULTS = {
+    "t_mos": 85.0,          # MOS 温度上限 °C
+    "t_rotor": 110.0,       # 转子温度上限 °C
+    "fb_err": 5.0,          # 反馈错误码达到即告警
+    "follow_err": 0.35,     # |p_des - pos| 跟随误差上限 rad
+    "loss": 5.0,            # 丢包率上限 %
+    "rate_low": 150.0,      # 单轴实测速率下限 Hz
+}
+
+# 断线重连策略默认值（app_settings.json 的 reconnect 字段可覆盖）。
+RECONNECT_DEFAULTS = {"base": 3.0, "max": 30.0}
+
+
+def _load_display_settings():
+    """读取与工具窗口共用的 app_settings.json 里的主题/字号。
+
+    只取显示相关字段；文件缺失或字段非法时回退默认（浅色/1.0），
+    不影响启动和数据采集。
+    """
+    out = {}
+    try:
+        path = os.path.join(os.getcwd(), "app_settings.json")
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return out
+        if data.get("theme") in DISPLAY_THEMES:
+            out["theme"] = data["theme"]
+        try:
+            scale = float(data.get("font_scale", 1.0))
+        except (TypeError, ValueError):
+            scale = 1.0
+        if 0.8 <= scale <= 1.8:
+            out["font_scale"] = scale
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _load_app_settings():
+    """读取 app_settings.json 全量（失败返回空 dict）。"""
+    try:
+        path = os.path.join(os.getcwd(), "app_settings.json")
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def load_alarm_config():
+    """告警阈值：默认值 + 用户在设置里改的 alarms 字段。"""
+    cfg = dict(ALARM_DEFAULTS)
+    user = _load_app_settings().get("alarms")
+    if isinstance(user, dict):
+        for key, val in user.items():
+            if key not in cfg:
+                continue
+            try:
+                val = float(val)
+            except (TypeError, ValueError):
+                continue
+            if val > 0.0:
+                cfg[key] = val
+    return cfg
+
+
+def load_reconnect_config():
+    """断线重连：base 起步间隔、max 最大间隔（秒），指数退避。"""
+    cfg = dict(RECONNECT_DEFAULTS)
+    user = _load_app_settings().get("reconnect")
+    if isinstance(user, dict):
+        for key in ("base", "max"):
+            try:
+                val = float(user.get(key, cfg[key]))
+            except (TypeError, ValueError):
+                continue
+            if 0.2 <= val <= 120.0:
+                cfg[key] = val
+    if cfg["max"] < cfg["base"]:
+        cfg["max"] = cfg["base"]
+    return cfg
 
 
 def ask_inertia_values(parent, values, default_axis=0):
@@ -619,6 +738,39 @@ def open_arm_debug(plot, reader):
                 pass
 
 
+def open_chassis(plot, reader):
+    """打开底盘调试窗口（只创建一个窗口；关闭后可重新打开）。"""
+    existing = getattr(plot, "chassis_window", None)
+    if existing is not None:
+        try:
+            alive = bool(existing.top.winfo_exists()) and not getattr(existing, "closed", True)
+        except Exception:
+            alive = False
+        if alive:
+            try:
+                existing.top.lift()
+                existing.top.focus_force()
+            except Exception:
+                pass
+            return
+        plot.chassis_window = None
+    try:
+        parent = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+    except Exception:
+        parent = None
+    try:
+        from chassis_window import ChassisWindow
+        plot.chassis_window = ChassisWindow(parent, plot, reader)
+    except Exception as exc:  # noqa: BLE001
+        reader.push_log(f"[底盘窗口] 打开失败: {exc}")
+        if messagebox is not None:
+            try:
+                messagebox.showerror("底盘窗口", str(exc),
+                                     parent=parent if isinstance(parent, tk.Misc) else None)
+            except Exception:
+                pass
+
+
 def open_tools(plot, reader, cmd_history, csv_path):
     existing = getattr(plot, "tools_window", None)
     if existing is not None:
@@ -626,8 +778,9 @@ def open_tools(plot, reader, cmd_history, csv_path):
             alive = bool(existing.top.winfo_exists())
         except Exception:
             alive = False
-        if alive:
+        if alive and not getattr(existing, "closed", False):
             try:
+                existing.top.deiconify()
                 existing.top.lift()
                 existing.top.focus_force()
             except Exception:
@@ -643,6 +796,7 @@ def open_tools(plot, reader, cmd_history, csv_path):
         from app_tools import ToolsWindow
         plot.tools_window = ToolsWindow(parent, plot, reader, cmd_history, csv_path)
     except Exception as exc:  # noqa: BLE001
+        plot.tools_window = None
         reader.push_log(f"[工具窗口] 打开失败: {exc}")
         if messagebox is not None:
             try:
@@ -810,6 +964,21 @@ class SerialReader(threading.Thread):
         self.job_result = ""
         self.one_turn_active = False
 
+        # 接收质量统计：实测采样率、按固件 t_us 推算的丢帧、重连次数。
+        # 曲线好看不代表数据完整，这几个数用于判断观测到的波形是否可信。
+        self.reconnects = 0
+        self.stat_rows = 0
+        self.stat_drops = 0
+        self.rate_hz = 0.0
+        self._stat_win = 0
+        self._stat_t0 = time.monotonic()
+        self._last_t_us = {}
+
+        # 断线重连：指数退避，首次 base 秒，之后翻倍，封顶 max 秒。
+        self.reconnect_cfg = load_reconnect_config()
+        self.fail_streak = 0
+        self.last_fail_reason = ""
+
     def begin_capture(self, axis):
         with self.capture_lock:
             self.capture_axis = int(axis)
@@ -836,8 +1005,15 @@ class SerialReader(threading.Thread):
         while not self.stop_flag.is_set():
             try:
                 self.ser = serial.Serial(self.port_name, self.baud, timeout=0.5)
+                if self.reconnects or self.stat_rows:
+                    self.reconnects += 1
                 self.connected = True
                 self.error_msg = None
+                # 重新连上后固件的 t_us 可能从 0 重新计数，旧值必须清掉，
+                # 否则第一次丢帧判断会算出一个巨大的假缺口。
+                self._last_t_us = {}
+                self._stat_t0 = time.monotonic()
+                self._stat_win = 0
                 print(f"[串口] 已连接 {self.port_name} @ {self.baud}；"
                       + ("GUI 自动发送 log on" if self.auto_log_on
                          else "遥测默认关闭，在终端输入 log on 开始调试监测"))
@@ -846,19 +1022,37 @@ class SerialReader(threading.Thread):
                     # 打开串口时板子可能被复位，等启动完成后再发 log on。
                     time.sleep(1.8)
                     self.send_cmd("log on")
+                # 连上并进入读取循环，退避计数归零。
+                self.fail_streak = 0
                 self._read_loop()
             except serial.SerialException as e:
                 self.connected = False
                 self.error_msg = f"串口错误: {e}"
-                print(f"[串口] {self.error_msg}，3秒后重试...")
-                time.sleep(3)
+                delay = self._backoff_delay()
+                print(f"[串口] {self.error_msg}，{delay:.1f}秒后重试...")
+                time.sleep(delay)
             except Exception as e:  # noqa: BLE001
                 self.connected = False
                 self.error_msg = f"未知错误: {e}"
-                print(f"[串口] {self.error_msg}，3秒后重试...")
-                time.sleep(3)
+                delay = self._backoff_delay()
+                print(f"[串口] {self.error_msg}，{delay:.1f}秒后重试...")
+                time.sleep(delay)
 
         self._shutdown()
+
+    def _backoff_delay(self):
+        """按连续失败次数计算重连等待：base, 2x, 4x ... 封顶 max。"""
+        cfg = self.reconnect_cfg
+        self.fail_streak += 1
+        try:
+            delay = cfg["base"] * (2 ** (self.fail_streak - 1))
+        except OverflowError:
+            delay = cfg["max"]
+        delay = min(cfg["max"], max(cfg["base"], delay))
+        self.last_fail_reason = self.error_msg or ""
+        self.push_log(f"[重连] 第{self.fail_streak}次失败：{self.last_fail_reason}；"
+                      f"{delay:.1f}s 后再试")
+        return delay
 
     def _write_raw(self, data: bytes):
         """实际写串口，调用方需保证 self.ser 可用；本方法本身只负责加锁。"""
@@ -949,6 +1143,29 @@ class SerialReader(threading.Thread):
             return
         if row is None:
             return
+        # 接收质量统计：只统计解析成功的遥测行，命令回显/日志不计入。
+        self.stat_rows += 1
+        self._stat_win += 1
+        now_m = time.monotonic()
+        span = now_m - self._stat_t0
+        if span >= 1.0:
+            self.rate_hz = self._stat_win / span
+            self._stat_win = 0
+            self._stat_t0 = now_m
+        try:
+            axis_id = int(row[0])
+            t_us = float(row[1])
+        except (IndexError, TypeError, ValueError):
+            axis_id, t_us = None, None
+        if t_us is not None and t_us >= 0.0 and axis_id is not None:
+            prev = self._last_t_us.get(axis_id)
+            if prev is not None and t_us > prev:
+                # 固件按 200Hz（5000us）每轴一帧；缺口超过 1.5 帧才算丢帧，
+                # 容忍串口抖动和调度抖动带来的轻微间隔变化。
+                expected = (t_us - prev) / 5000.0
+                if expected > 1.5:
+                    self.stat_drops += int(round(expected)) - 1
+            self._last_t_us[axis_id] = t_us
         if self.capture_axis is not None and int(row[0]) == self.capture_axis:
             with self.capture_lock:
                 self.capture_rows.append(row)
@@ -979,6 +1196,26 @@ class SerialReader(threading.Thread):
     def push_log(self, text):
         with self.lock:
             self.log_queue.append(str(text))
+
+    def get_stats(self):
+        """接收质量快照，供状态栏显示。
+
+        rate  —— 最近一秒的实测行速率（多轴时按行叠加，每轴 200Hz）
+        drops —— 按固件 t_us 间隔推算出的丢帧数
+        loss  —— 丢帧占“应收到”的比例（%），用于判断曲线是否可信
+        """
+        rows = self.stat_rows
+        drops = self.stat_drops
+        total = rows + drops
+        loss = (100.0 * drops / total) if total else 0.0
+        return {
+            "rate": self.rate_hz,
+            "rows": rows,
+            "drops": drops,
+            "loss": loss,
+            "reconnects": self.reconnects,
+            "connected": self.connected,
+        }
 
     def stop(self):
         self.stop_flag.set()
@@ -1031,6 +1268,11 @@ class DemoReader(threading.Thread):
 
     def stop(self):
         self._stop_event.set()
+
+    def get_stats(self):
+        """预览数据由本机生成，不存在串口丢帧；固定按 200Hz/轴报告。"""
+        return {"rate": 200.0, "rows": 0, "drops": 0, "loss": 0.0,
+                "reconnects": 0, "connected": True}
 
     def run(self):
         try:
@@ -1227,6 +1469,9 @@ class LivePlot:
         self.status_text = self.fig.text(0.30, 0.955,
                                          "遥测未开启：在终端输入 log on 开始调试监测（关闭窗口时自动保存）",
                                          fontsize=13, va="top", ha="left")
+        # 告警横幅：只在有超标项时显示，位置在状态栏上方。
+        self.alarm_text = self.fig.text(0.30, 0.985, "", fontsize=12.5,
+                                        color="#b00020", va="top", ha="left")
         self.txt_cur = self.ax.text(0.01, 0.96, "", transform=self.ax.transAxes,
                                     fontsize=13, va="top", ha="left",
                                     bbox=dict(boxstyle="round", facecolor="white",
@@ -1361,6 +1606,24 @@ class LivePlot:
                       edgecolor="none", pad=2))
         self.fig.canvas.mpl_connect("motion_notify_event", self._on_cursor_move)
         self.t0 = None
+
+        # 接收质量快照，由 run_live 每帧从 reader.get_stats() 更新。
+        self.hw_stats = {"rate": 0.0, "rows": 0, "drops": 0, "loss": 0.0,
+                         "reconnects": 0, "connected": False}
+        # 阈值告警：纯本地提示，不自动下发任何停机/失能命令。
+        self.alarm_cfg = load_alarm_config()
+        self.alarm_sink = None
+        self._alarm_cache = None
+        self._selfcheck_sent = False
+        self._selfcheck_t0 = None
+        # 主题/字号：构造末尾统一应用，历史回放窗口也按同一设置显示。
+        self.theme = "浅色"
+        self.font_scale = 1.0
+        self._base_fonts = {"title": 15.0, "status": 13.0, "tick": 13.0,
+                            "cur": 13.0, "cursor": 11.0, "radio": 12.0,
+                            "btn": 12.5, "dial": 12.0}
+        display = _load_display_settings()
+        self.apply_display(display.get("theme"), display.get("font_scale"))
         fit_matplotlib_window(self.fig)
 
     def _bind_axis(self, axis):
@@ -1368,6 +1631,101 @@ class LivePlot:
         self.selected_axis = axis
         for key, dq in self.axis_data[axis].items():
             setattr(self, key, dq)
+
+    def apply_display(self, theme=None, scale=None):
+        """切换浅色/深色主题与字号档位，并在当前窗口立即生效。
+
+        只改显示层（背景、文字、网格、按钮/单选配色），不动数据、阈值
+        和任何固件命令；设置由 app_settings.json 持久化，下次启动沿用。
+        """
+        if theme in DISPLAY_THEMES:
+            self.theme = theme
+        try:
+            if scale is not None:
+                self.font_scale = max(0.8, min(1.8, float(scale)))
+        except (TypeError, ValueError):
+            pass
+        dark = "深" in self.theme
+        bg = "#1e1e1e" if dark else "#ffffff"
+        ax_bg = "#242424" if dark else "#ffffff"
+        fg = "#e8e8e8" if dark else "#1a1a1a"
+        grid_color = "#6f6f6f" if dark else "#b0b0b0"
+        box_bg = "#2c2c2c" if dark else "#ffffff"
+        s = self.font_scale
+        base = self._base_fonts
+
+        self.fig.set_facecolor(bg)
+        for ax in self.fig.axes:
+            ax.set_facecolor(ax_bg)
+            for spine in ax.spines.values():
+                spine.set_color(fg)
+            ax.tick_params(colors=fg, labelsize=base["tick"] * s)
+            ax.xaxis.label.set_color(fg)
+            ax.yaxis.label.set_color(fg)
+            ax.title.set_color(fg)
+            ax.title.set_fontsize(base["dial"] * s)
+            ax.grid(True, color=grid_color, alpha=0.45 if dark else 0.35)
+
+        title = getattr(self.fig, "_suptitle", None)
+        if title is not None:
+            title.set_color(fg)
+            title.set_fontsize(base["title"] * s)
+        for text in self.fig.texts:
+            text.set_color(fg)
+        self.status_text.set_fontsize(base["status"] * s)
+        alarm_text = getattr(self, "alarm_text", None)
+        if alarm_text is not None:
+            # 上面统一把 fig.texts 刷成前景色，告警横幅要单独保持红色。
+            alarm_text.set_color("#ff8a80" if dark else "#b00020")
+            alarm_text.set_fontsize(base["status"] * s)
+        self.txt_cur.set_fontsize(base["cur"] * s)
+        self.cursor_text.set_fontsize(base["cursor"] * s)
+        for text in (self.txt_cur, self.cursor_text):
+            patch = text.get_bbox_patch()
+            if patch is not None:
+                patch.set_facecolor(box_bg)
+
+        for label in getattr(self.radio, "labels", []):
+            label.set_color(fg)
+            label.set_fontsize(base["radio"] * s)
+        mode_radio = getattr(self, "mode_radio", None)
+        for label in getattr(mode_radio, "labels", []) if mode_radio else []:
+            label.set_color(fg)
+            label.set_fontsize(base["radio"] * s)
+        buttons = [getattr(self, name, None) for name in
+                   ("axis_btn", "history_btn", "ai_settings_btn")]
+        buttons += list(getattr(self, "group_buttons", []))
+        for btn in buttons:
+            if btn is None:
+                continue
+            btn.color = ax_bg
+            btn.hovercolor = "#3a3a3a" if dark else "#e6e6e6"
+            try:
+                btn.label.set_color(fg)
+                btn.label.set_fontsize(base["btn"] * s)
+            except Exception:  # noqa: BLE001
+                pass
+
+        cmd_box = getattr(self, "cmd_box", None)
+        if cmd_box is not None:
+            try:
+                cmd_box.text_disp.set_color(fg)
+                cmd_box.text_disp.set_fontsize(base["status"] * s)
+            except Exception:  # noqa: BLE001
+                pass
+        log_text = getattr(self, "log_text", None)
+        if log_text is not None:
+            try:
+                log_text.set_fontsize(base["status"] * s)
+            except Exception:  # noqa: BLE001
+                pass
+        self.cursor_v.set_color(fg)
+        self.cursor_h.set_color(fg)
+        try:
+            self.fig.canvas.draw_idle()
+        except Exception:  # noqa: BLE001
+            pass
+
 
     def _on_cursor_move(self, event):
         if (not self.cursor_enabled or not self.t or
@@ -1727,6 +2085,73 @@ class LivePlot:
                     pass
             self._last_fb_err[axis] = code
 
+    def _check_alarms(self):
+        """按阈值检查当前最新值，更新告警横幅；新出现的告警回调 alarm_sink 一次。"""
+        cfg = self.alarm_cfg
+        items = []
+        for axis in self.axis_ids:
+            d = self.axis_data[axis]
+            if not d["t"]:
+                continue
+            if d["t_mos"][-1] >= cfg["t_mos"]:
+                items.append(f"轴{axis} MOSFET {d['t_mos'][-1]:.0f}°C≥{cfg['t_mos']:.0f}")
+            if d["t_rotor"][-1] >= cfg["t_rotor"]:
+                items.append(f"轴{axis} 转子 {d['t_rotor'][-1]:.0f}°C≥{cfg['t_rotor']:.0f}")
+            code = d["fb_err"][-1]
+            if code >= cfg["fb_err"]:
+                items.append(f"轴{axis} 故障码 {code:.0f}")
+            ferr = abs(d["p_des"][-1] - d["pos"][-1])
+            if d["enabled"][-1] and ferr >= cfg["follow_err"]:
+                items.append(f"轴{axis} 跟随误差 {ferr:.2f}rad≥{cfg['follow_err']:.2f}")
+        st = self.hw_stats
+        if st.get("rows", 0) >= 2000 and st.get("loss", 0.0) >= cfg["loss"]:
+            items.append(f"丢包 {st['loss']:.1f}%≥{cfg['loss']:.0f}%")
+        if not st.get("connected", False):
+            items.append("串口已断开")
+
+        text = ("⚠ " + " | ".join(items)) if items else ""
+        if text != self._alarm_cache:
+            self._alarm_cache = text
+            try:
+                self.alarm_text.set_text(text)
+            except Exception:  # noqa: BLE001
+                pass
+            if items and self.alarm_sink is not None:
+                try:
+                    self.alarm_sink(text)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def selfcheck(self):
+        """首帧数据后跑一次环境自检，返回一行结论；返回 None 表示还没到时机。"""
+        if self._selfcheck_sent:
+            return None
+        axes = [a for a in self.axis_ids if self.axis_data[a]["t"]]
+        if not axes:
+            return None
+        if self._selfcheck_t0 is None:
+            self._selfcheck_t0 = time.monotonic()
+            return None
+        # 等 2.5 秒，让在线状态/错误码稳定后再报结论。
+        if time.monotonic() - self._selfcheck_t0 < 2.5:
+            return None
+        self._selfcheck_sent = True
+        online = [a for a in axes if self.axis_data[a]["online"][-1]]
+        errs = [(a, self.axis_data[a]["fb_err"][-1]) for a in axes
+                if self.axis_data[a]["fb_err"][-1] >= self.alarm_cfg["fb_err"]]
+        st = self.hw_stats
+        parts = [f"[自检] 轴{min(axes)}~{max(axes)} 共{len(axes)}个，在线{len(online)}个"]
+        offline = [a for a in axes if a not in online]
+        if offline:
+            parts.append("离线: " + ",".join(str(a) for a in offline))
+        if errs:
+            parts.append("故障码: " + ",".join(f"轴{a}=e{int(c)}" for a, c in errs))
+        parts.append(f"速率 {st.get('rate', 0.0):.0f}Hz")
+        parts.append(f"丢包 {st.get('loss', 0.0):.1f}%")
+        if st.get("reconnects"):
+            parts.append(f"重连 {int(st['reconnects'])} 次")
+        return " | ".join(parts)
+
     def redraw(self):
         if not self.t:
             return
@@ -1795,12 +2220,17 @@ class LivePlot:
             f"温度 {tmos:.0f}/{trotor:.0f}°C | "
             f"kp {self.kp[-1]:.2f} kd {self.kd[-1]:.2f} tff {self.t_ff[-1]:.2f}\n"
             f"位置 {pos:+.4f} | 目标 {pdes:+.4f} | 误差 {pdes-pos:+.4f}\n"
-            f"速度 {vel:+.4f} | 目标 {vdes:+.4f} | 力矩 {torque:+.4f} N·m"
+            f"速度 {vel:+.4f} | 目标 {vdes:+.4f} | 力矩 {torque:+.4f} N·m\n"
+            f"接收 {self.hw_stats.get('rate', 0.0):.0f}Hz | "
+            f"丢包 {self.hw_stats.get('loss', 0.0):.1f}%"
+            f"（{int(self.hw_stats.get('drops', 0))}帧） | "
+            f"重连 {int(self.hw_stats.get('reconnects', 0))}"
         )
         self._update_current_text()
         self._update_dial()
         self._update_ylim()
         self.ax.set_xlim(max(0.0, t[0]), max(t[-1], t[0] + 0.1))
+        self._check_alarms()
 
 
 def _stdin_cmd_loop(reader):
@@ -1822,10 +2252,71 @@ def _stdin_cmd_loop(reader):
         reader.send_cmd(line)
 
 
-def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0):
+def choose_subsystem_gui():
+    """启动时的部分选择：机械臂 / 底盘。返回 'arm'、'chassis' 或 None（取消）。"""
+    if tk is None:
+        return "arm"
+    result = {"part": None}
+    try:
+        root = tk.Tk()
+    except Exception:
+        return "arm"
+    root.title("T-0008 调试工具 - 选择部分")
+    root.resizable(False, False)
+    root.configure(bg="#f5f5f5")
+    w, h = 640, 380
+    try:
+        screenw = root.winfo_screenwidth()
+        screenh = root.winfo_screenheight()
+        x = max(0, (screenw - w) // 2)
+        y = max(0, (screenh - h) // 2 - 30)
+        root.geometry(f"{w}x{h}+{x}+{y}")
+    except Exception:
+        root.geometry(f"{w}x{h}")
+    tk.Label(root, text="T-0008 调试工具", font=("Microsoft YaHei UI", 18, "bold"),
+             bg="#f5f5f5").pack(pady=(22, 4))
+    tk.Label(root, text="请选择要打开的部分（键盘 1 / 2 也可选择，Esc 取消）",
+             font=("Microsoft YaHei UI", 11), bg="#f5f5f5", fg="#555555").pack()
+    row = tk.Frame(root, bg="#f5f5f5")
+    row.pack(expand=True, fill="x", padx=26)
+
+    def pick(part):
+        result["part"] = part
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    cards = [
+        ("arm", "机械臂", "四轴 MIT 机械臂\n实时曲线 · 单圈测试 · 惯量 · 机械臂调试窗口", "#1565c0"),
+        ("chassis", "底盘", "全向轮 · 抬升示教 · 后置台阶小轮\n底盘总览 · 一键上台阶流程", "#2e7d32"),
+    ]
+    for part, title, desc, color in cards:
+        card = tk.Frame(row, bg="white", highlightbackground="#cccccc", highlightthickness=1)
+        card.pack(side="left", expand=True, fill="both", padx=10, pady=10)
+        tk.Label(card, text=title, font=("Microsoft YaHei UI", 22, "bold"), bg="white",
+                 fg=color).pack(pady=(24, 6))
+        tk.Label(card, text=desc, font=("Microsoft YaHei UI", 11), bg="white",
+                 fg="#444444", justify="center").pack(padx=12)
+        tk.Button(card, text=f"进入{title}", font=("Microsoft YaHei UI", 13, "bold"),
+                  fg="white", bg=color, activebackground=color, activeforeground="white",
+                  width=14, height=2, command=lambda p=part: pick(p)).pack(pady=(20, 22))
+    root.protocol("WM_DELETE_WINDOW", lambda: pick(None))
+    root.bind("<Escape>", lambda _e: pick(None))
+    root.bind("1", lambda _e: pick("arm"))
+    root.bind("2", lambda _e: pick("chassis"))
+    root.mainloop()
+    return result["part"]
+
+
+def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0,
+             subsystem="arm"):
+    if subsystem not in ("arm", "chassis"):
+        subsystem = "arm"
+    sub_title = "机械臂" if subsystem == "arm" else "底盘"
     if demo:
         reader = DemoReader(csv_path)
-        print("预览模式: 不连接主控，使用4轴模拟遥测；命令只做模拟。")
+        print(f"预览模式: 不连接主控（{sub_title}）；模拟遥测，命令只做模拟。")
     else:
         reader = SerialReader(port, baud, csv_path, auto_log_on=gui_mode)
     reader.start()
@@ -1849,7 +2340,8 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0):
     ai_results = queue.Queue()
     try:
         while not user_closed:
-            plot = LivePlot(f"T-0008 调试监测 (CSV: {csv_path})")
+            plot = LivePlot(f"T-0008 {sub_title}调试监测 (CSV: {csv_path})")
+            plot.subsystem = subsystem
             try:
                 if 0 <= int(default_axis) < MAX_AXES:
                     plot._bind_axis(int(default_axis))
@@ -1857,7 +2349,7 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0):
             except Exception:
                 pass
             if demo:
-                plot.fig.suptitle("T-0008 预览模式（模拟数据）",
+                plot.fig.suptitle(f"T-0008 {sub_title} · 预览模式（模拟数据）",
                                   fontsize=15, y=0.995)
 
             if gui_mode:
@@ -1969,22 +2461,33 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0):
                 cmd_box.on_submit(on_submit)
 
                 # 多电机总控快捷按钮：只发串口命令，不绕过固件的使能/急停校验。
-                group_buttons = [
-                    ("全部使能", "all enable"),
-                    ("全部失能", "all disable"),
-                    ("全部停止", "all stop"),
-                    ("急停", "estop"),
-                    ("惯量设置", "__inertia__"),
-                    ("单圈测试", "__one_turn__"),
-                    ("机械臂", "__arm__"),
-                    ("工具", "__tools__"),
-                ]
+                if subsystem == "chassis":
+                    group_buttons = [
+                        ("底盘窗口", "__chassis__"),
+                        ("底盘停止", "chassis stop"),
+                        ("底盘失能", "chassis disable all"),
+                        ("急停", "estop"),
+                        ("工具", "__tools__"),
+                    ]
+                else:
+                    group_buttons = [
+                        ("全部使能", "all enable"),
+                        ("全部失能", "all disable"),
+                        ("全部停止", "all stop"),
+                        ("急停", "estop"),
+                        ("惯量设置", "__inertia__"),
+                        ("单圈测试", "__one_turn__"),
+                        ("机械臂", "__arm__"),
+                        ("工具", "__tools__"),
+                    ]
                 plot.group_buttons = []
+                btn_step = 0.074 if len(group_buttons) > 8 else 0.083
+                btn_w = 0.068 if len(group_buttons) > 8 else 0.075
                 for idx, (label, command) in enumerate(group_buttons):
-                    btn_ax = plot.fig.add_axes([0.31 + idx * 0.083, 0.012, 0.075, 0.038])
+                    btn_ax = plot.fig.add_axes([0.31 + idx * btn_step, 0.012, btn_w, 0.038])
                     btn = Button(btn_ax, label)
                     try:
-                        btn.label.set_fontsize(11.5)
+                        btn.label.set_fontsize(11.5 if len(group_buttons) <= 8 else 10.5)
                     except Exception:  # noqa: BLE001
                         pass
                     if command == "__one_turn__":
@@ -1997,6 +2500,10 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0):
                         btn.on_clicked(
                             lambda _event, reader=reader, plot=plot:
                             open_arm_debug(plot, reader))
+                    elif command == "__chassis__":
+                        btn.on_clicked(
+                            lambda _event, reader=reader, plot=plot:
+                            open_chassis(plot, reader))
                     elif command == "__tools__":
                         btn.on_clicked(
                             lambda _event, reader=reader, plot=plot,
@@ -2019,16 +2526,66 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0):
                         btn.on_clicked(on_group)
                     plot.group_buttons.append(btn)
 
+                # 命令框、发送方式、底部按钮是在窗口构造之后才加的，
+                # 这里按当前主题/字号再刷一次，避免深色时这些控件仍是白底黑字。
+                try:
+                    plot.apply_display(plot.theme, plot.font_scale)
+                except Exception:  # noqa: BLE001
+                    pass
                 fit_matplotlib_window(plot.fig)
+                if subsystem == "chassis":
+                    # 底盘部分：曲线窗口留在后台负责连接/CSV/日志，自动弹出底盘窗口。
+                    try:
+                        plot.fig.canvas.get_tk_widget().after(
+                            500, lambda p=plot, r=reader: open_chassis(p, r))
+                    except Exception:
+                        pass
 
             def update(_frame):
                 try:
+                    plot.hw_stats = reader.get_stats()
+                    if plot.alarm_sink is None:
+                        def on_alarm(text, reader=reader, plot=plot):
+                            reader.push_log(text)
+                            # 首次告警弹一次窗；之后只走横幅+日志，避免刷屏。
+                            if getattr(plot, "_alarm_popup_done", False):
+                                return
+                            plot._alarm_popup_done = True
+                            if messagebox is None:
+                                return
+                            try:
+                                root = plot.fig.canvas.get_tk_widget().winfo_toplevel()
+                                root.after(10, lambda: messagebox.showwarning(
+                                    "阈值告警", text + "\n\n（仅提示，未发送任何停机命令）",
+                                    parent=root))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        plot.alarm_sink = on_alarm
+                    msg = plot.selfcheck()
+                    if msg:
+                        reader.push_log(msg)
+                    title_size = plot._base_fonts["title"] * plot.font_scale
+                    title_color = plot.status_text.get_color()
                     if reader.error_msg:
-                        plot.fig.suptitle(f"[连接异常] {reader.error_msg}（自动重试中...）")
+                        plot.fig.suptitle(
+                            f"[连接异常] {reader.error_msg}（自动重试中...）",
+                            color=title_color, fontsize=title_size)
+                        plot._conn_error = True
+                    elif getattr(plot, "_conn_error", False):
+                        # 重连成功后把标题恢复，避免一直停在“连接异常”。
+                        plot.fig.suptitle(
+                            "T-0008 预览模式（模拟数据）" if demo
+                            else f"T-0008 调试监测 (CSV: {csv_path})",
+                            color=title_color, fontsize=title_size)
+                        plot._conn_error = False
                     rows = reader.pop_all()
                     if rows:
                         plot.append_rows(rows)
                         plot.redraw()
+                    try:
+                        write_pose_feed(plot)
+                    except Exception:  # noqa: BLE001
+                        pass
                     if gui_mode:
                         logs = reader.pop_logs()
                         while True:
@@ -2185,6 +2742,8 @@ def main():
                     help="无终端 GUI 模式：命令输入和日志显示在曲线窗口内")
     ap.add_argument("--demo", action="store_true",
                     help="无主控预览：使用4轴模拟遥测，不打开串口")
+    ap.add_argument("--part", choices=["arm", "chassis"], default=None,
+                    help="直接指定调试部分（arm=机械臂，chassis=底盘）；不指定时在GUI启动时弹窗选择")
     ap.add_argument("--compare", nargs=2, default=None,
                     help="两个CSV同图对比")
     ap.add_argument("--compare-axis", type=int, default=0,
@@ -2215,6 +2774,17 @@ def main():
         settings = load_app_settings()
     except Exception:
         pass
+
+    # 选择调试部分：机械臂 / 底盘。GUI 实时模式启动时弹窗选择；命令行/终端模式默认机械臂。
+    part = args.part
+    if part is None:
+        if args.gui:
+            part = choose_subsystem_gui()
+            if not part:
+                print("已取消启动。")
+                return
+        else:
+            part = "arm"
 
     demo = args.demo
     configured_port = str(settings.get("port", "")).strip()
@@ -2260,7 +2830,12 @@ def main():
         default_axis = int(settings.get("default_axis", 0))
     except Exception:
         default_axis = 0
-    print(f"{'预览模式' if demo else '串口'}: {port} @ {args.baud}，CSV: {csv_path}")
+    if part == "chassis" and not (4 <= default_axis <= 11):
+        default_axis = 4
+    if part == "arm" and not (0 <= default_axis <= 3):
+        default_axis = 0
+    print(f"[{ '机械臂' if part == 'arm' else '底盘' }] {'预览模式' if demo else '串口'}: "
+          f"{port} @ {args.baud}，CSV: {csv_path}")
     if demo:
         print("提示: 预览模式不连接主控；曲线/预检/按钮用于查看功能，不会驱动真实电机。")
     else:
@@ -2269,7 +2844,7 @@ def main():
               "依次执行 log on、enable，然后 pos <目标弧度> (或 spin <目标速度>) 作为阶跃输入；"
               "p_des/v_des 曲线的跳变时刻即阶跃起点，对比 pos/vel 曲线即为阶跃响应。")
     run_live(port, args.baud, csv_path, gui_mode=args.gui, demo=demo,
-             default_axis=default_axis)
+             default_axis=default_axis, subsystem=part)
 
 
 if __name__ == "__main__":

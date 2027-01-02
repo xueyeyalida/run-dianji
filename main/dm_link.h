@@ -15,11 +15,14 @@
 #include "esp_err.h"
 #include "dm_motor.h"
 
-#define DM_LINK_MAX_AXES 8
+#define DM_LINK_MAX_AXES 12   /* 0-3 机械臂；4-7 全向轮；8-9 抬升；10-11 后置小轮 */
 
 typedef struct {
     uint32_t esc_id;   // 驱动器 ESC_ID（1..0x7FE）
     uint32_t mst_id;   // 反馈/控制帧使用的 MST_ID（0..0x7FE）
+    // 期望控制模式：1=MIT（默认，0 也按 MIT）；3=速度模式（控制帧 0x200+ID，float v_des）。
+    // 每次初始化写入 CTRL_MODE 寄存器并读回确认（模式掉电不保存，上电由主控重写）。
+    uint8_t ctrl_mode;
 } dm_axis_cfg_t;
 
 // 初始化 CAN1 和多个轴；探测每个轴的量程并切 MIT 模式，全部保持失能。
@@ -190,7 +193,7 @@ void dm_link_group_status(char *msg, size_t msg_len);
 // MIT 组目标：mask 中置位的轴按各自 p/v/kp/kd/t_ff 在同一目标锁内提交。
 // 当前位置模式封禁，因此 kp 必须为 0；这是后续多轴轨迹/总控的统一入口。
 typedef struct {
-    uint8_t mask;
+    uint16_t mask;
     float p[DM_LINK_MAX_AXES];
     float v[DM_LINK_MAX_AXES];
     float kp[DM_LINK_MAX_AXES];
@@ -238,7 +241,18 @@ typedef enum {
 
 dm_link_group_state_t dm_link_get_group_state(void);
 const char *dm_link_group_state_name(dm_link_group_state_t state);
-uint8_t dm_link_get_group_mask(void);
+uint16_t dm_link_get_group_mask(void);
+
+// 按掩码使能/失能指定轴（底盘模块用：只操作 4~11 轴，不动机械臂轴）。
+// enable：先预检所有选中轴(在线/量程/未使能/失能确认/TIMEOUT)，再逐轴使能并等待反馈确认；
+// 任一轴确认失败则把此前已使能的选中轴失能。disable：逐轴发送失能帧并清零目标。
+bool dm_link_enable_mask(uint16_t mask, char *msg, size_t msg_len);
+bool dm_link_disable_mask(uint16_t mask, char *msg, size_t msg_len);
+
+// 指定轴的 MIT 速度/力矩目标（kp 必须为 0；不切换当前轴，不影响组目标之外的轴）。
+// 供底盘模块 100Hz 逐轴更新用；组目标活动/急停锁存期间拒绝。
+bool dm_link_set_target_axis(uint8_t axis, float p_des, float v_des,
+                             float kp, float kd, float t_ff);
 
 // 逐轴速度版本：speeds 必须包含 s_axis_count 项，负值表示反向；
 // 每轴目标圈数为 turns，方向由各自 speeds 的符号决定。

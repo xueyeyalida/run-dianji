@@ -1,0 +1,58 @@
+{
+  "theme": "浅色",
+  "font_scale": 1.0,
+  "default_axis": 0,
+  "port": "",
+  "out_dir": "",
+  "arm_geometry": {
+    "arm1": 0.393,
+    "arm2": 0.198,
+    "arm3": 0.2,
+    "jaw": 0.1,
+    "source": "三串臂装配实测(带装配变换)"
+  },
+  "alarms": {
+    "t_mos": 85.0,
+    "t_rotor": 110.0,
+    "fb_err": 5.0,
+    "follow_err": 0.35,
+    "loss": 5.0
+  },
+  "reconnect": {
+    "base": 3.0,
+    "max": 30.0
+  },
+  "chassis": {
+    "h_up": {
+      "front": null,
+      "rear": null,
+      "source": ""
+    },
+    "h_fstep": null,
+    "h_presets": [],
+    "lift": {
+      "speed": 0.6,
+      "jog_speed": 0.4,
+      "max_turns": 8.0,
+      "sync_warn": 0.15
+    },
+    "omni": {
+      "max_vx": 0.6,
+      "max_vy": 0.6,
+      "max_w": 1.2,
+      "max_wheel": 1.0
+    },
+    "stair": {
+      "speed": 0.15,
+      "advance_time": 2.0,
+      "creep_time": 1.0,
+      "creep_vx": 0.35
+    },
+    "alarms": {
+      "lift_temp": 80.0,
+      "hold_timeout": 120.0,
+      "small_diff": 0.05,
+      "small_current": 8.0
+    }
+  }
+}

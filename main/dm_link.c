@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     dm_motor_t motor;
     ctrl_target_t target;
+    uint8_t ctrl_mode;   // 1=MIT；3=速度模式（0x200+ID，float v_des）
 } dm_axis_state_t;
 
 static dm_axis_state_t s_axes[DM_LINK_MAX_AXES];
@@ -65,7 +66,7 @@ static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
 #define TX_FAIL_STREAK_ABORT_THRESHOLD 10 // 200Hz 下约 50ms 连续失败
 static volatile uint32_t s_tx_fail_streak[DM_LINK_MAX_AXES];
 // 最近一次组目标选中的轴掩码；非零表示总控组处于活动状态。
-static volatile uint8_t s_group_active_mask = 0;
+static volatile uint16_t s_group_active_mask = 0;
 static volatile bool s_group_fault_latched = false;
 // 组位置会话：每次组位置/组速度/停止/失能/故障都会更换，防止旧轨迹 worker
 // 用相同 mask 覆盖新目标。位置组只允许本会话的 update 更新。
@@ -598,8 +599,18 @@ static void ctrl_task(void *arg)
             }
 
             uint8_t frame[8];
+            uint32_t send_id = esc_id;
+            uint8_t ctrl_mode;
             xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
-            dm_motor_pack_mit(&s_axes[axis].motor, p, v, kp, kd, tff, frame);
+            ctrl_mode = s_axes[axis].ctrl_mode;
+            if (ctrl_mode == 3) {
+                // 速度模式：控制帧 ID=0x200+ESC_ID，D[0..3]=float v_des (rad/s)
+                memset(frame, 0, sizeof(frame));
+                memcpy(frame, &v, sizeof(v));
+                if (0x200u + esc_id <= 0x7FFu) send_id = 0x200u + esc_id;
+            } else {
+                dm_motor_pack_mit(&s_axes[axis].motor, p, v, kp, kd, tff, frame);
+            }
             xSemaphoreGive(s_motor_mutex);
 
             int64_t remain_us = cycle_deadline_us - esp_timer_get_time();
@@ -610,7 +621,7 @@ static void ctrl_task(void *arg)
                 send_timeout_ms = (uint32_t)(remain_us / 1000);
             }
 
-            esp_err_t err = twai_bus_send(esc_id, frame, 8, send_timeout_ms);
+            esp_err_t err = twai_bus_send(send_id, frame, 8, send_timeout_ms);
             if (err != ESP_OK) {
                 s_tx_fail_streak[axis]++;
                 int64_t now = esp_timer_get_time();
@@ -707,6 +718,7 @@ esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
     for (uint8_t i = 0; i < (uint8_t)count; i++) {
         dm_motor_init_defaults(&s_axes[i].motor, axes[i].esc_id, axes[i].mst_id);
         memset(&s_axes[i].target, 0, sizeof(s_axes[i].target));
+        s_axes[i].ctrl_mode = (axes[i].ctrl_mode == 3) ? 3 : 1;
         s_tx_fail_streak[i] = 0;
         s_last_send_fail_log_us[i] = 0;
     }
@@ -788,8 +800,9 @@ esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
                      (unsigned)axis);
         }
 
-        if (!dm_link_reg_write_u32(DM_RID_CTRL_MODE, 1)) {
-            ESP_LOGE(TAG, "轴%u 写 CTRL_MODE=1(MIT) 失败", (unsigned)axis);
+        uint32_t want_mode = s_axes[axis].ctrl_mode;
+        if (!dm_link_reg_write_u32(DM_RID_CTRL_MODE, want_mode)) {
+            ESP_LOGE(TAG, "轴%u 写 CTRL_MODE=%u 失败", (unsigned)axis, (unsigned)want_mode);
             ranges_ok = false;
         } else {
             uint8_t mode_raw[4];
@@ -797,11 +810,12 @@ esp_err_t dm_link_init_axes(int tx_gpio, int rx_gpio,
             if (dm_link_reg_read_raw(DM_RID_CTRL_MODE, mode_raw)) {
                 memcpy(&mode_val, mode_raw, 4);
             }
-            if (mode_val == 1) {
-                ESP_LOGI(TAG, "轴%u CTRL_MODE 已确认为 1 (MIT)", (unsigned)axis);
+            if (mode_val == want_mode) {
+                ESP_LOGI(TAG, "轴%u CTRL_MODE 已确认为 %u (%s)", (unsigned)axis,
+                         (unsigned)want_mode, want_mode == 3 ? "速度模式" : "MIT");
             } else {
-                ESP_LOGE(TAG, "轴%u CTRL_MODE 读回值=%u，与期望值1不符，禁止使能",
-                         (unsigned)axis, (unsigned)mode_val);
+                ESP_LOGE(TAG, "轴%u CTRL_MODE 读回值=%u，与期望值%u不符，禁止使能",
+                         (unsigned)axis, (unsigned)mode_val, (unsigned)want_mode);
                 ranges_ok = false;
             }
         }
@@ -1333,6 +1347,39 @@ void dm_link_set_target(float p_des, float v_des, float kp, float kd, float t_ff
     axis_unlock();
 }
 
+bool dm_link_set_target_axis(uint8_t axis, float p_des, float v_des,
+                             float kp, float kd, float t_ff)
+{
+    if (!link_ready() || axis >= s_axis_count) return false;
+    if (!isfinite(p_des) || !isfinite(v_des) || !isfinite(kp) ||
+        !isfinite(kd) || !isfinite(t_ff)) return false;
+    if (kp != 0.0f) return false;           // 位置环硬封禁
+    if (kd < 0.0f || kd > 5.0f) return false;
+    if (estop_latched_load() || estop_request_load()) return false;
+    float tmax = 0.0f, vmax = 0.0f;
+    bool enabled = false;
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+    tmax = s_axes[axis].motor.t_max;
+    vmax = s_axes[axis].motor.v_max;
+    enabled = s_axes[axis].motor.enabled;
+    xSemaphoreGive(s_motor_mutex);
+    if (!enabled) return false;
+    if (fabsf(t_ff) > tmax) return false;
+    if (kd < 0.002f && fabsf(t_ff) > 0.5f) return false;
+    if (vmax > 0.0f && fabsf(v_des) > vmax) {
+        v_des = v_des > 0.0f ? vmax : -vmax;
+    }
+    xSemaphoreTake(s_target_mutex, portMAX_DELAY);
+    if (s_group_active_mask != 0 || s_group_position_active ||
+        estop_latched_load() || estop_request_load()) {
+        xSemaphoreGive(s_target_mutex);
+        return false;
+    }
+    set_target_axis_locked(axis, 0.0f, v_des, 0.0f, kd, t_ff);
+    xSemaphoreGive(s_target_mutex);
+    return true;
+}
+
 bool dm_link_set_position_servo(float target_rad, float kp_outer, float kd,
                                 char *msg, size_t msg_len)
 {
@@ -1480,6 +1527,102 @@ bool dm_link_disable_all(char *msg, size_t msg_len)
             snprintf(msg, msg_len, "组失能: 轴%u 失能帧发送失败，其余轴已处理",
                      (unsigned)failed);
         }
+    }
+    return all_ok;
+}
+
+bool dm_link_enable_mask(uint16_t mask, char *msg, size_t msg_len)
+{
+    if (!msg || msg_len == 0) return false;
+    if (!link_ready()) {
+        snprintf(msg, msg_len, "掩码使能拒绝: dm_link 尚未初始化");
+        return false;
+    }
+    if (mask == 0) {
+        snprintf(msg, msg_len, "掩码使能拒绝: mask=0");
+        return false;
+    }
+    for (uint8_t axis = 0; axis < DM_LINK_MAX_AXES; axis++) {
+        if ((mask & (1u << axis)) && axis >= s_axis_count) {
+            snprintf(msg, msg_len, "掩码使能拒绝: mask 包含不存在的轴%u(当前%u轴)",
+                     (unsigned)axis, (unsigned)s_axis_count);
+            return false;
+        }
+    }
+    if (estop_latched_load() || estop_request_load()) {
+        snprintf(msg, msg_len, "掩码使能拒绝: 急停锁存/请求中");
+        return false;
+    }
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(mask & (1u << axis))) continue;
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.online || !m.ranges_ok || m.fb_err >= 5) {
+            snprintf(msg, msg_len,
+                     "掩码使能拒绝: 轴%u 未就绪(online=%s ranges_ok=%s fb_err=%u)",
+                     (unsigned)axis, m.online ? "yes" : "no",
+                     m.ranges_ok ? "yes" : "no", (unsigned)m.fb_err);
+            return false;
+        }
+        if (m.enabled) {
+            snprintf(msg, msg_len, "掩码使能拒绝: 轴%u 已使能；请先失能", (unsigned)axis);
+            return false;
+        }
+        if (s_disable_pending[axis]) {
+            snprintf(msg, msg_len,
+                     "掩码使能拒绝: 轴%u 上一次失能尚未确认(fb_err!=0)", (unsigned)axis);
+            return false;
+        }
+        if (!dm_link_timeout_ok(axis)) {
+            snprintf(msg, msg_len,
+                     "掩码使能拒绝: 轴%u TIMEOUT不在 %u..%u ms；先 timeout 400 save",
+                     (unsigned)axis, (unsigned)DM_TIMEOUT_MIN_MS,
+                     (unsigned)DM_TIMEOUT_MAX_MS);
+            return false;
+        }
+    }
+    uint16_t enabled_mask = 0;
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(mask & (1u << axis))) continue;
+        dm_link_enable_axis(axis);
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (!m.enabled) {
+            char dummy[8];
+            (void)dm_link_disable_mask(enabled_mask, dummy, sizeof(dummy));
+            snprintf(msg, msg_len, "掩码使能失败: 轴%u 未获反馈确认；已失能此前已使能的轴",
+                     (unsigned)axis);
+            return false;
+        }
+        enabled_mask |= (uint16_t)(1u << axis);
+    }
+    snprintf(msg, msg_len, "掩码 0x%04X 的轴已使能并获反馈确认", (unsigned)mask);
+    return true;
+}
+
+bool dm_link_disable_mask(uint16_t mask, char *msg, size_t msg_len)
+{
+    if (!link_ready()) {
+        if (msg && msg_len) snprintf(msg, msg_len, "掩码失能: dm_link 尚未初始化");
+        return false;
+    }
+    if (mask == 0) {
+        if (msg && msg_len) snprintf(msg, msg_len, "掩码失能: mask=0");
+        return false;
+    }
+    bool all_ok = true;
+    uint8_t failed = 0xFF;
+    for (uint8_t axis = 0; axis < s_axis_count; axis++) {
+        if (!(mask & (1u << axis))) continue;
+        if (!dm_link_disable_axis(axis)) {
+            all_ok = false;
+            if (failed == 0xFF) failed = axis;
+        }
+    }
+    if (msg && msg_len) {
+        if (all_ok) snprintf(msg, msg_len, "掩码 0x%04X 的轴已发送失能帧", (unsigned)mask);
+        else snprintf(msg, msg_len, "掩码失能: 轴%u 失能帧发送失败，其余轴已处理",
+                      (unsigned)failed);
     }
     return all_ok;
 }
@@ -1636,7 +1779,7 @@ const char *dm_link_group_state_name(dm_link_group_state_t state)
     }
 }
 
-uint8_t dm_link_get_group_mask(void)
+uint16_t dm_link_get_group_mask(void)
 {
     return s_group_active_mask;
 }
@@ -2323,12 +2466,13 @@ bool dm_link_reprobe_ranges(char *msg, size_t msg_len)
         t_ok = isfinite(t_val) && t_val > 0.0f;
     }
     bool mode_ok = false;
-    if (dm_link_reg_write_u32(DM_RID_CTRL_MODE, 1)) {
+    uint32_t want_mode = s_axes[axis].ctrl_mode ? s_axes[axis].ctrl_mode : 1;
+    if (dm_link_reg_write_u32(DM_RID_CTRL_MODE, want_mode)) {
         uint8_t mode_raw[4] = {0};
         if (dm_link_reg_read_raw_axis(axis, DM_RID_CTRL_MODE, mode_raw)) {
             uint32_t mode = 0xFFFFFFFF;
             memcpy(&mode, mode_raw, sizeof(mode));
-            mode_ok = (mode == 1);
+            mode_ok = (mode == want_mode);
         }
     }
     if (!p_ok || !v_ok || !t_ok || !mode_ok) {

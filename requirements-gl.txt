@@ -1,0 +1,6 @@
+# 可选：3D OpenGL 流畅版查看器（arm_gl_view.py，“3D真实模型（OpenGL 流畅）”按钮）
+# 安装：python -m pip install -r requirements-gl.txt
+# 不装也能用：3D 模型会自动退回 matplotlib 版“3D真实模型（三串臂装配）”。
+pyqtgraph
+PyQt5
+PyOpenGL

@@ -5,6 +5,7 @@ idf_component_register(
         "twai_bus.c"
         "dm_link.c"
         "arm.c"
+        "chassis.c"
         "arm_io.c"
         "trajectory.c"
         "config_store.c"

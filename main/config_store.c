@@ -138,6 +138,15 @@ typedef enum {
     CFG_BLOB_INVALID = 2,
 } cfg_blob_state_t;
 
+// 旧版统一配置（DM_LINK_MAX_AXES=8 时写入的 cfg_all）：升级到 12 轴后
+// 尺寸变了，这里按旧结构读出并把前 count 轴迁移到新结构，避免丢已有轴配置。
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t count;
+    axis_config_t axes[8];
+} config_blob_v1_8_t;
+
 static cfg_blob_state_t read_config_blob_state(nvs_handle_t h, config_blob_t *blob)
 {
     size_t len = sizeof(*blob);
@@ -145,6 +154,26 @@ static cfg_blob_state_t read_config_blob_state(nvs_handle_t h, config_blob_t *bl
     esp_err_t err = nvs_get_blob(h, ALL_CONFIG_KEY, blob, &len);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         return CFG_BLOB_MISSING;
+    }
+    if (err == ESP_OK && len == sizeof(config_blob_v1_8_t) && len != sizeof(*blob)) {
+        config_blob_v1_8_t old;
+        size_t old_len = sizeof(old);
+        memset(&old, 0, sizeof(old));
+        esp_err_t err2 = nvs_get_blob(h, ALL_CONFIG_KEY, &old, &old_len);
+        if (err2 == ESP_OK && old_len == sizeof(old) &&
+            old.magic == CONFIG_BLOB_MAGIC && old.version == CONFIG_BLOB_VERSION &&
+            old.count >= 1 && old.count <= 8) {
+            blob->magic = old.magic;
+            blob->version = old.version;
+            blob->count = old.count;
+            for (uint8_t i = 0; i < old.count; i++) blob->axes[i] = old.axes[i];
+            if (config_blob_valid(blob)) {
+                ESP_LOGW(TAG, "检测到旧版8轴配置，已迁移到12轴布局（%u 轴）",
+                         (unsigned)blob->count);
+                return CFG_BLOB_OK;
+            }
+        }
+        return CFG_BLOB_INVALID;
     }
     if (err != ESP_OK || len != sizeof(*blob) || !config_blob_valid(blob)) {
         return CFG_BLOB_INVALID;

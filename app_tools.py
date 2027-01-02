@@ -69,6 +69,8 @@ class ToolsWindow:
         self._extra_history_paths = []
         self._last_cmd_count = -1
         self.font = ("Microsoft YaHei UI", 12)
+        self.closed = False
+        self._log_after_id = None
         self.top = tk.Toplevel(parent)
         self.top.title("T-0008 工具")
         self.top.geometry("980x760")
@@ -76,21 +78,45 @@ class ToolsWindow:
         self.top.option_add("*Font", "{Microsoft YaHei UI} 12")
         self.top.resizable(True, True)
         self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self.top.bind("<Destroy>", self._on_destroy, add="+")
         self._build()
         self._setup_dnd()
-        self.top.after(600, self.refresh_logs)
+        self._log_after_id = self.top.after(600, self.refresh_logs)
 
-    def close(self):
+    def _on_destroy(self, event=None):
+        # 无论窗口是怎么被销毁的，都清掉主窗口的引用，保证“工具”按钮能再次打开。
+        if event is not None and getattr(event, "widget", None) is not self.top:
+            return
+        self.closed = True
         try:
-            self.plot.tools_window = None
+            if getattr(self.plot, "tools_window", None) is self:
+                self.plot.tools_window = None
         except Exception:
             pass
+
+    def close(self):
+        if self.closed:
+            try:
+                self.top.destroy()
+            except Exception:
+                pass
+            return
+        self.closed = True
+        try:
+            if self._log_after_id is not None:
+                self.top.after_cancel(self._log_after_id)
+                self._log_after_id = None
+        except Exception:
+            pass
+        self._on_destroy()
         try:
             self.top.destroy()
         except Exception:
             pass
 
     def refresh_logs(self):
+        if getattr(self, "closed", False):
+            return
         try:
             if not self.top.winfo_exists():
                 return
@@ -107,10 +133,11 @@ class ToolsWindow:
         self.log_text.delete("1.0", tk.END)
         self.log_text.insert("1.0", "\n".join(lines[-300:]))
         self.log_text.configure(state="disabled")
-        try:
-            self.top.after(700, self.refresh_logs)
-        except Exception:
-            pass
+        if not self.closed:
+            try:
+                self._log_after_id = self.top.after(700, self.refresh_logs)
+            except Exception:
+                pass
 
     def _setup_dnd(self):
         if TkinterDnD is None:
@@ -165,8 +192,8 @@ class ToolsWindow:
                   command=self.export_range).pack(anchor="w", padx=10, pady=6)
         tk.Button(tab, text="保存当前截图", font=self.font,
                   command=self.save_screenshot).pack(anchor="w", padx=10, pady=6)
-        tk.Button(tab, text="3D骨架示意", font=self.font,
-                  command=self.open_skeleton).pack(anchor="w", padx=10, pady=6)
+        tk.Label(tab, text="3D 骨架/真实模型已移到「机械臂」窗口的「3D 模型」页。",
+                 font=self.font, fg="#555555").pack(anchor="w", padx=10, pady=(10, 6))
 
         # 历史
         tab2 = ttk.Frame(nb)
@@ -254,6 +281,13 @@ class ToolsWindow:
         self.port_var = tk.StringVar(value=self.settings.get("port", ""))
         self.out_var = tk.StringVar(value=self.settings.get("out_dir", ""))
         self.axis_var = tk.StringVar(value=str(self.settings.get("default_axis", 0)))
+        theme = self.settings.get("theme", "浅色")
+        self.theme_var = tk.StringVar(value=theme if theme in ("浅色", "深色") else "浅色")
+        try:
+            scale_now = float(self.settings.get("font_scale", 1.0))
+        except (TypeError, ValueError):
+            scale_now = 1.0
+        self.scale_var = tk.StringVar(value=f"{scale_now:g}")
         tk.Label(tab4, text="默认串口（留空自动）", font=self.font).grid(
             row=0, column=0, sticky="w", padx=10, pady=6)
         tk.Entry(tab4, textvariable=self.port_var, width=20,
@@ -267,12 +301,81 @@ class ToolsWindow:
         tk.Spinbox(tab4, from_=0, to=7, textvariable=self.axis_var,
                    width=6, font=self.font).grid(row=2, column=1, sticky="w",
                                                  padx=10, pady=6)
-        tk.Button(tab4, text="保存设置（部分下次启动生效）", font=self.font,
-                  command=self.save_settings).grid(row=3, column=0, columnspan=2,
+        tk.Label(tab4, text="主题", font=self.font).grid(
+            row=3, column=0, sticky="w", padx=10, pady=6)
+        ttk.Combobox(tab4, textvariable=self.theme_var, values=["浅色", "深色"],
+                     state="readonly", width=8).grid(row=3, column=1, sticky="w",
+                                                    padx=10, pady=6)
+        tk.Label(tab4, text="字号档位", font=self.font).grid(
+            row=4, column=0, sticky="w", padx=10, pady=6)
+        ttk.Combobox(tab4, textvariable=self.scale_var,
+                     values=["1", "1.15", "1.3"], state="readonly", width=8).grid(
+            row=4, column=1, sticky="w", padx=10, pady=6)
+        geom = self.settings.get("arm_geometry") or {}
+        try:
+            from skeleton_window import DEFAULT_GEOMETRY
+            base = dict(DEFAULT_GEOMETRY)
+        except Exception:  # noqa: BLE001
+            base = {"arm1": 0.422, "arm2": 0.230, "arm3": 0.120, "jaw": 0.100}
+        self.arm_vars = {}
+        arm_row = tk.Frame(tab4)
+        arm_row.grid(row=5, column=0, columnspan=2, sticky="w", padx=10, pady=6)
+        tk.Label(arm_row, text="骨架臂长(mm) 肩-肘 / 肘-腕 / 腕-末端 / 夹爪:",
+                 font=self.font).pack(side="left")
+        for key in ("arm1", "arm2", "arm3", "jaw"):
+            try:
+                val = float(geom.get(key, base.get(key, 0.1)))
+            except (TypeError, ValueError):
+                val = float(base.get(key, 0.1))
+            var = tk.StringVar(value=f"{val * 1000:.0f}")
+            self.arm_vars[key] = var
+            tk.Entry(arm_row, textvariable=var, width=6,
+                     font=self.font).pack(side="left", padx=4)
+        alarms = self.settings.get("alarms") or {}
+        recon = self.settings.get("reconnect") or {}
+        try:
+            from telemetry_plot import ALARM_DEFAULTS, RECONNECT_DEFAULTS
+            alarm_base = dict(ALARM_DEFAULTS)
+            recon_base = dict(RECONNECT_DEFAULTS)
+        except Exception:  # noqa: BLE001
+            alarm_base = {"t_mos": 85.0, "t_rotor": 110.0, "follow_err": 0.35, "loss": 5.0}
+            recon_base = {"base": 3.0, "max": 30.0}
+        self.alarm_vars = {}
+        self.recon_vars = {}
+        limit_row = tk.Frame(tab4)
+        limit_row.grid(row=6, column=0, columnspan=2, sticky="w", padx=10, pady=6)
+        tk.Label(limit_row, text="告警阈值 MOS°C / 转子°C / 跟随误差rad / 丢包%:",
+                 font=self.font).pack(side="left")
+        for key in ("t_mos", "t_rotor", "follow_err", "loss"):
+            try:
+                val = float(alarms.get(key, alarm_base.get(key, 0.0)))
+            except (TypeError, ValueError):
+                val = float(alarm_base.get(key, 0.0))
+            var = tk.StringVar(value=f"{val:g}")
+            self.alarm_vars[key] = var
+            tk.Entry(limit_row, textvariable=var, width=7,
+                     font=self.font).pack(side="left", padx=3)
+        recon_row = tk.Frame(tab4)
+        recon_row.grid(row=7, column=0, columnspan=2, sticky="w", padx=10, pady=6)
+        tk.Label(recon_row, text="断线重连 起始s / 最大s:",
+                 font=self.font).pack(side="left")
+        for key in ("base", "max"):
+            try:
+                val = float(recon.get(key, recon_base.get(key, 3.0)))
+            except (TypeError, ValueError):
+                val = float(recon_base.get(key, 3.0))
+            var = tk.StringVar(value=f"{val:g}")
+            self.recon_vars[key] = var
+            tk.Entry(recon_row, textvariable=var, width=7,
+                     font=self.font).pack(side="left", padx=3)
+        tk.Button(tab4, text="应用并保存（主题/字号立即生效）", font=self.font,
+                  command=self.save_settings).grid(row=8, column=0, columnspan=2,
                                                    sticky="w", padx=10, pady=10)
-        tk.Label(tab4, text="当前版本可保存默认串口/输出目录/默认轴；"
-                            "字号和主题的动态切换尚未接入。",
-                 fg="#555555", font=self.font).grid(row=4, column=0, columnspan=2,
+        tk.Label(tab4, text="默认串口/输出目录/默认轴下次启动生效；"
+                            "主题与字号保存后立即作用于曲线窗口，历史回放窗口按同一设置显示；"
+                            "骨架臂长默认取三串臂STEP实测值，改完对已打开的3D骨架立即生效；"
+                            "告警阈值与重连间隔下次启动生效。",
+                 fg="#555555", font=self.font).grid(row=9, column=0, columnspan=2,
                                                     sticky="w", padx=10)
 
         # 报告
@@ -335,21 +438,6 @@ class ToolsWindow:
             return
         self.plot.fig.savefig(path, dpi=150)
         messagebox.showinfo("截图", f"已保存:\n{path}", parent=self.top)
-
-    def open_skeleton(self):
-        existing = getattr(self, "skeleton", None)
-        if existing is not None and not getattr(existing, "closed", True):
-            try:
-                existing.top.lift()
-                existing.top.focus_force()
-            except Exception:
-                pass
-            return
-        try:
-            from skeleton_window import SkeletonWindow
-            self.skeleton = SkeletonWindow(self.top, self.plot)
-        except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("3D骨架", str(exc), parent=self.top)
 
     # 历史
     def refresh_history(self):
@@ -486,9 +574,63 @@ class ToolsWindow:
             data["default_axis"] = int(self.axis_var.get())
         except ValueError:
             data["default_axis"] = 0
+        data["theme"] = self.theme_var.get()
+        try:
+            data["font_scale"] = float(self.scale_var.get())
+        except ValueError:
+            data["font_scale"] = 1.0
+        geom = {}
+        for key, var in getattr(self, "arm_vars", {}).items():
+            try:
+                mm = float(var.get())
+            except ValueError:
+                continue
+            if 10.0 <= mm <= 3000.0:
+                geom[key] = mm / 1000.0
+        if geom:
+            geom["source"] = "三串臂.STEP 实测/手改"
+            data["arm_geometry"] = geom
+        alarms = {}
+        for key, var in getattr(self, "alarm_vars", {}).items():
+            try:
+                val = float(var.get())
+            except ValueError:
+                continue
+            if val > 0.0:
+                alarms[key] = val
+        if alarms:
+            data["alarms"] = alarms
+        recon = {}
+        for key, var in getattr(self, "recon_vars", {}).items():
+            try:
+                val = float(var.get())
+            except ValueError:
+                continue
+            if 0.2 <= val <= 120.0:
+                recon[key] = val
+        if recon:
+            if "max" in recon and "base" in recon:
+                recon["max"] = max(recon["max"], recon["base"])
+            data["reconnect"] = recon
         save_app_settings(data)
-        messagebox.showinfo("设置", "已保存（默认串口/输出目录/默认轴下次启动生效）",
-                            parent=self.top)
+        # 主题/字号立即作用到当前曲线窗口；保存失败不影响数据采集。
+        applied = False
+        try:
+            self.plot.apply_display(data["theme"], data["font_scale"])
+            applied = True
+        except Exception:  # noqa: BLE001
+            applied = False
+        skel = getattr(self, "skeleton", None)
+        if skel is not None and not getattr(skel, "closed", True) and geom:
+            try:
+                skel.set_geometry(geom)
+            except Exception:  # noqa: BLE001
+                pass
+        messagebox.showinfo(
+            "设置",
+            "已保存。主题/字号已立即应用。" if applied
+            else "已保存。主题/字号将在下次启动时生效。",
+            parent=self.top)
 
     # 报告
     def make_report(self):
