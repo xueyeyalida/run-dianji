@@ -32,9 +32,14 @@ from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
 
 MESH_NPZ = "arm_model_mesh.npz"
 MESH_JSON = "arm_model_mesh.json"
+# 高质量 LOD（逐零件抽稀，不会跨零件粘连；默认给 matplotlib 流畅模式用）
+LOD_NPZ = "arm_model_mesh_lod.npz"
+LOD_JSON = "arm_model_mesh_lod.json"
 LINE_JSON = "arm_model_cache.json"
 GROUP_COLORS = ["#607d8b", "#90a4ae", "#b0bec5", "#8d6e63", "#ef6c00"]
-DECIMATE_CELL = 10.0
+# 旧版是运行时按 10mm 全局聚类抽稀（会把相邻零件粘成大三角片、细零件消失），已废弃；
+# 现在 >0 只表示“使用预生成的逐零件 LOD 缓存”，不匹配具体毫米数。
+DECIMATE_CELL = 1.0
 JOINT_NAMES = ("肩", "肘", "腕", "夹爪")
 
 COL_ALUM = "#717880"
@@ -189,8 +194,14 @@ class ArmModelWindow:
         default_piv = np.asarray([(0, -10, 1026), (-385, -60, 1090),
                                   (-369, -81, 894), (-435, -45, 637)], dtype=float)
         npz, meta = None, None
+        using_lod = False
+        self._using_lod = False
         if mesh_path and os.path.exists(mesh_path):
             npz, meta = mesh_path, mesh_path.replace(".npz", ".json")
+        elif (cell > 0 and os.path.exists(here(LOD_NPZ))
+              and os.path.exists(here(LOD_JSON))):
+            npz, meta = here(LOD_NPZ), here(LOD_JSON)
+            using_lod = True
         elif os.path.exists(here(MESH_NPZ)) and os.path.exists(here(MESH_JSON)):
             npz, meta = here(MESH_NPZ), here(MESH_JSON)
         if npz:
@@ -203,6 +214,7 @@ class ArmModelWindow:
             piv = m.get("pivots") or []
             self.PIVOTS = np.asarray(piv, float) if len(piv) == 4 else default_piv
             self.is_mesh = True
+            self._using_lod = using_lod
         else:
             m = json.load(open(here(LINE_JSON), "r", encoding="utf-8"))
             self.parts = m["parts"]
@@ -218,8 +230,10 @@ class ArmModelWindow:
             self.F = np.asarray(segs, int)
             self.PIVOTS = default_piv
             self.is_mesh = False
+        pre_gear_faces = len(self.F)
         if self.is_mesh:
             self._add_gears()
+        gear_faces = len(self.F) - pre_gear_faces
         self.n_el = len(self.F)
         self.G = np.zeros(len(self.V), dtype=np.int32)
         for p in self.parts:
@@ -242,8 +256,18 @@ class ArmModelWindow:
             idx = np.concatenate([np.arange(p["v0"], p["v1"]) for p in jaw])
             ys = self.V[idx, 1]
             self.jaw_span = float(ys.max() - ys.min())
+        # 全量面数（用于底部“面数 当前/全量”显示）
         self.n_full = len(self.F)
-        if self.is_mesh and cell > 0.0:
+        if self.is_mesh and getattr(self, "_using_lod", False):
+            try:
+                zf = np.load(here(MESH_NPZ))
+                self.n_full = int(len(zf["f"])) + gear_faces
+            except Exception:  # noqa: BLE001
+                pass
+        # 旧运行时全局抽稀会把相邻零件粘成大三角片并让细零件消失；
+        # 现在默认使用逐零件预生成的 LOD 缓存，不再运行时 _decimate。
+        # （仅当外部显式传入 mesh_path 且 cell>0 时才保留旧兜底，默认路径不触发。）
+        if self.is_mesh and cell > 0.0 and mesh_path and not getattr(self, "_using_lod", False):
             try:
                 self._decimate(cell)
             except Exception:  # noqa: BLE001
