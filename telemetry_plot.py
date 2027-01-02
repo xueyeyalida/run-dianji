@@ -226,7 +226,7 @@ CHASSIS_MONITOR_COUNT = 8  # 底盘八轴总览: 4 全向轮 + 2 抬升 + 2 后�
 # 底盘槽位 0..7 的顺序固定, 实际轴号在运行时按收到的 TEL2 自动判断:
 #   纯底盘 CHASSIS_ONLY=1 → 轴 0..7; 混合布局 → 轴 4..11
 CHASSIS_MONITOR_NAMES = [
-    "左前全向", "右前全向", "左后全向", "右后全向",
+    "左前全向轮", "右前全向轮", "左后全向轮", "右后全向轮",
     "前抬升", "后抬升", "左后小轮", "右后小轮",
 ]
 MONITOR_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728",
@@ -1492,7 +1492,7 @@ class LivePlot:
         for slot in range(self._multi_slot_count):
             color = MONITOR_COLORS[slot % len(MONITOR_COLORS)]
             if self._is_chassis_mode:
-                label = f"轴{slot} {CHASSIS_MONITOR_NAMES[slot]} 力矩"
+                label = f"{CHASSIS_MONITOR_NAMES[slot]} 力矩"
             else:
                 label = f"轴{slot}受力 torque"
             (lt,) = self.ax.plot([], [], label=label, color=color, linewidth=1.4)
@@ -1557,7 +1557,7 @@ class LivePlot:
             self._multi_channel_name: {
                 "lines": (
                     [(self.multi_axis_lines[slot][0],
-                      f"轴{slot} {CHASSIS_MONITOR_NAMES[slot]} 力矩")
+                      f"{CHASSIS_MONITOR_NAMES[slot]} 力矩")
                      for slot in range(self._multi_slot_count)]
                     if self._is_chassis_mode else
                     [(self.multi_axis_lines[slot][0], f"轴{slot}受力 torque")
@@ -1601,7 +1601,9 @@ class LivePlot:
             except Exception:  # noqa: BLE001
                 pass
 
-        self.fig.text(0.03, 0.915, "显示轴（点击切换）", fontsize=12)
+        self.fig.text(0.03, 0.915,
+                      "显示电机（点击切换）" if self._is_chassis_mode else "显示轴（点击切换）",
+                      fontsize=12)
         axis_ax = self.fig.add_axes([0.03, 0.84, 0.18, 0.05])
         self.axis_btn = Button(axis_ax, "轴0")
         try:
@@ -1879,7 +1881,7 @@ class LivePlot:
             axis = ids[0]
         self._bind_axis(axis)
         try:
-            self.axis_btn.label.set_text(f"轴{axis}")
+            self.axis_btn.label.set_text(self._axis_display_name(axis))
         except Exception:  # noqa: BLE001
             pass
         if self._history_by_axis:
@@ -2033,6 +2035,15 @@ class LivePlot:
             return list(range(4, 12))
         return list(range(8))
 
+    def _axis_display_name(self, axis):
+        """左侧“显示轴/电机”按钮的显示名：底盘按安装位置命名，机械臂保持 轴N。"""
+        if self._is_chassis_mode:
+            axes = self._monitor_axes()
+            if axis in axes:
+                return CHASSIS_MONITOR_NAMES[axes.index(axis)]
+            return f"电机{axis}"
+        return f"轴{axis}"
+
     def _sync_multi_labels(self):
         """同步底盘八轴总览的图例标签(实际轴号可能从 0~7 切到 4~11)。"""
         if not self._is_chassis_mode:
@@ -2042,7 +2053,7 @@ class LivePlot:
         new_lines = []
         for slot, axis in enumerate(axes):
             name = CHASSIS_MONITOR_NAMES[slot]
-            label = f"轴{axis} {name} 力矩"
+            label = f"{name} 力矩"
             lt = self.multi_axis_lines[slot][0]
             lt.set_label(label)
             new_lines.append((lt, label))
@@ -2062,7 +2073,7 @@ class LivePlot:
                     if not data["t"]:
                         continue
                     parts.append(
-                        f"轴{axis} {CHASSIS_MONITOR_NAMES[slot]}: 力矩 {data['torque'][-1]:+.3f} N·m | "
+                        f"{CHASSIS_MONITOR_NAMES[slot]}: 力矩 {data['torque'][-1]:+.3f} N·m | "
                         f"{'在线' if data['online'][-1] else '离线'}/"
                         f"{'使能' if data['enabled'][-1] else '失能'}/e{int(data['fb_err'][-1])} | "
                         f"速度 {data['vel'][-1]:+.2f} rad/s | "
@@ -2276,7 +2287,7 @@ class LivePlot:
             first_axis = available[0]
             self._bind_axis(first_axis)
             try:
-                self.axis_btn.label.set_text(f"轴{first_axis}")
+                self.axis_btn.label.set_text(self._axis_display_name(first_axis))
             except Exception:  # noqa: BLE001
                 pass
         t = list(self.t)
@@ -2323,23 +2334,27 @@ class LivePlot:
         enabled = self.enabled[-1]
 
         axis_parts = []
-        for axis in range(MAX_AXES):
-            data = self.axis_data[axis]
-            if not data["t"]:
-                continue
-            if self._is_chassis_mode:
-                # 底盘模式压缩成“0:在/使/e0”，一行尽量放全 8 台
+        if self._is_chassis_mode:
+            # 底盘按安装位置命名：左前全向轮:在/使/e0 | ...，一行显示 8 台电机状态
+            for slot, axis in enumerate(monitor_axes):
+                data = self.axis_data[axis]
+                if not data["t"]:
+                    continue
                 axis_parts.append(
-                    f"{axis}:{'在' if data['online'][-1] else '离'}/"
+                    f"{CHASSIS_MONITOR_NAMES[slot]}:{'在' if data['online'][-1] else '离'}/"
                     f"{'使' if data['enabled'][-1] else '失'}/e{int(data['fb_err'][-1])}"
                 )
-            else:
+        else:
+            for axis in range(MAX_AXES):
+                data = self.axis_data[axis]
+                if not data["t"]:
+                    continue
                 axis_parts.append(
                     f"轴{axis}:{'在' if data['online'][-1] else '离'}/"
                     f"{'使' if data['enabled'][-1] else '失'}/"
                     f"e{int(data['fb_err'][-1])}"
                 )
-        axis_prefix = "底盘8轴: " if self._is_chassis_mode else "多轴: "
+        axis_prefix = "底盘8台电机: " if self._is_chassis_mode else "多轴: "
         axis_summary = axis_prefix + (" | ".join(axis_parts) if axis_parts else "等待数据")
         force_parts = []
         for slot, axis in enumerate(monitor_axes):
@@ -2348,7 +2363,7 @@ class LivePlot:
                 continue
             if self._is_chassis_mode:
                 force_parts.append(
-                    f"轴{axis}{CHASSIS_MONITOR_NAMES[slot]} {data['torque'][-1]:+.2f}"
+                    f"{CHASSIS_MONITOR_NAMES[slot]} {data['torque'][-1]:+.2f}"
                 )
             else:
                 force_parts.append(
@@ -2358,20 +2373,22 @@ class LivePlot:
         if force_parts:
             if self._is_chassis_mode:
                 # 8 台分两行：前 4 个(全向轮)一行，后 4 个(抬升+小轮)一行
-                force_summary = "底盘8轴力矩: " + " | ".join(force_parts[:4])
+                force_summary = "底盘8台电机力矩: " + " | ".join(force_parts[:4])
                 if len(force_parts) > 4:
-                    force_summary += "\n            " + " | ".join(force_parts[4:8])
+                    force_summary += "\n                " + " | ".join(force_parts[4:8])
             else:
                 force_summary = "四轴受力/补偿: " + " | ".join(force_parts[:2])
                 if len(force_parts) > 2:
                     force_summary += "\n              " + " | ".join(force_parts[2:])
         else:
-            force_summary = (("底盘8轴力矩: " if self._is_chassis_mode
+            force_summary = (("底盘8台电机力矩: " if self._is_chassis_mode
                               else "四轴受力/补偿: ") + "等待数据")
-        self.status_text.set_text(
+        cur_axis_label = (f"当前电机 {self._axis_display_name(self.selected_axis)}"
+                          if self._is_chassis_mode else f"当前轴{self.selected_axis}")
+        status_text = (
             f"{axis_summary}\n"
             f"{force_summary}\n"
-            f"当前轴{self.selected_axis} | 在线 {'YES' if online else 'NO'} | "
+            f"{cur_axis_label} | 在线 {'YES' if online else 'NO'} | "
             f"使能 {'YES' if enabled else 'NO'} | fb_err {err:.0f} | "
             f"温度 {tmos:.0f}/{trotor:.0f}°C | "
             f"kp {self.kp[-1]:.2f} kd {self.kd[-1]:.2f} tff {self.t_ff[-1]:.2f}\n"
@@ -2382,6 +2399,9 @@ class LivePlot:
             f"（{int(self.hw_stats.get('drops', 0))}帧） | "
             f"重连 {int(self.hw_stats.get('reconnects', 0))}"
         )
+        if getattr(self, "_last_status_text", None) != status_text:
+            self._last_status_text = status_text
+            self.status_text.set_text(status_text)
         self._update_current_text()
         self._update_dial()
         self._update_ylim()
@@ -2502,7 +2522,7 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0,
             try:
                 if 0 <= int(default_axis) < MAX_AXES:
                     plot._bind_axis(int(default_axis))
-                    plot.axis_btn.label.set_text(f"轴{int(default_axis)}")
+                    plot.axis_btn.label.set_text(plot._axis_display_name(int(default_axis)))
             except Exception:
                 pass
             if demo:
@@ -2739,10 +2759,11 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0,
                     if rows:
                         plot.append_rows(rows)
                         plot.redraw()
-                    try:
-                        write_pose_feed(plot)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    if subsystem != "chassis":
+                        try:
+                            write_pose_feed(plot)
+                        except Exception:  # noqa: BLE001
+                            pass
                     if gui_mode:
                         logs = reader.pop_logs()
                         while True:
@@ -2769,8 +2790,11 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0,
                     traceback.print_exc()
                 return []
 
+            # 底盘八轴 + 弹出底盘窗口时主图重绘更重，刷新间隔放宽到 300ms 降负载；
+            # 机械臂仍保持 200ms。
             ani = animation.FuncAnimation(
-                plot.fig, update, interval=200, cache_frame_data=False)
+                plot.fig, update, interval=(300 if subsystem == "chassis" else 200),
+                cache_frame_data=False)
             # 保存引用，避免 FuncAnimation 被提前回收。
             plot.ani = ani
 
