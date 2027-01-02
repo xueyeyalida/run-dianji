@@ -64,6 +64,9 @@
       "creep_time": 1.0,
       "creep_vx": 0.35
     },
+    "bench": {
+      "timeout": 2.0
+    },
     "alarms": {
       "lift_temp": 80.0,
       "hold_timeout": 120.0,

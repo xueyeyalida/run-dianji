@@ -2228,9 +2228,12 @@ class LivePlot:
             code = d["fb_err"][-1]
             if code >= cfg["fb_err"]:
                 items.append(f"轴{axis} 故障码 {code:.0f}")
-            ferr = abs(d["p_des"][-1] - d["pos"][-1])
-            if d["enabled"][-1] and ferr >= cfg["follow_err"]:
-                items.append(f"轴{axis} 跟随误差 {ferr:.2f}rad≥{cfg['follow_err']:.2f}")
+            # 速度模式/底盘速度伺服轴不使用驱动器位置环(p_des=0, kp=0), 持续转动时
+            # pos 会一直增大, 用 |p_des-pos| 当跟随误差会误报; 只对机械臂 MIT 位置轴检查.
+            if not self._is_chassis_mode:
+                ferr = abs(d["p_des"][-1] - d["pos"][-1])
+                if d["enabled"][-1] and ferr >= cfg["follow_err"]:
+                    items.append(f"轴{axis} 跟随误差 {ferr:.2f}rad≥{cfg['follow_err']:.2f}")
         st = self.hw_stats
         if st.get("rows", 0) >= 2000 and st.get("loss", 0.0) >= cfg["loss"]:
             items.append(f"丢包 {st['loss']:.1f}%≥{cfg['loss']:.0f}%")
@@ -2645,7 +2648,7 @@ def run_live(port, baud, csv_path, gui_mode=False, demo=False, default_axis=0,
                     group_buttons = [
                         ("底盘窗口", "__chassis__"),
                         ("底盘停止", "chassis stop"),
-                        ("底盘失能", "chassis disable all"),
+                        ("底盘失能", "chassis disable"),
                         ("急停", "estop"),
                         ("工具", "__tools__"),
                     ]

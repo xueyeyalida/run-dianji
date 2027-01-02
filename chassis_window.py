@@ -166,6 +166,7 @@ DEFAULT_CHASSIS_CFG = {
     "small": {"radius": 0.030, "kd": 1.0},
     "stair": {"speed": 0.15, "advance_time": 2.0,
               "creep_time": 1.0, "creep_vx": 0.35},
+    "bench": {"timeout": 2.0},
     "alarms": {"lift_temp": 80.0, "hold_timeout": 120.0,
                "small_diff": 0.05, "small_current": 8.0,
                "lift_load_diff": 3.0, "progress_diff": 0.25},
@@ -197,6 +198,7 @@ PARAM_SPECS = [
     ("stair", "advance_time", "小轮自动前进时长 (s)"),
     ("stair", "creep_time", "前杆上台后全向轮前移时长 (s)"),
     ("stair", "creep_vx", "全向轮前移 vx（归一化）"),
+    ("bench", "timeout", "单轴点动保活超时 (s)"),
     ("alarms", "lift_temp", "抬升温度告警 (°C)"),
     ("alarms", "hold_timeout", "悬空保持超时 (s)"),
     ("alarms", "small_diff", "小轮左右速度差告警 (m/s)"),
@@ -231,6 +233,7 @@ FIRMWARE_CFG_MAP = {
     ("stair", "advance_time"): "stair.advance_time",
     ("stair", "creep_time"): "stair.creep_time",
     ("stair", "creep_vx"): "stair.creep_vx",
+    ("bench", "timeout"): "bench.timeout",
     ("alarms", "lift_temp"): "alarms.lift_temp",
     ("alarms", "hold_timeout"): "alarms.hold_timeout",
     ("alarms", "small_diff"): "alarms.small_diff",
@@ -253,12 +256,13 @@ def _load_chassis_cfg():
         "omni": dict(DEFAULT_CHASSIS_CFG["omni"]),
         "small": dict(DEFAULT_CHASSIS_CFG["small"]),
         "stair": dict(DEFAULT_CHASSIS_CFG["stair"]),
+        "bench": dict(DEFAULT_CHASSIS_CFG["bench"]),
         "alarms": dict(DEFAULT_CHASSIS_CFG["alarms"]),
         "profiles": [],
     }
     got = data.get("chassis") if isinstance(data, dict) else None
     if isinstance(got, dict):
-        for section in ("h_up", "lift", "omni", "small", "stair", "alarms"):
+        for section in ("h_up", "lift", "omni", "small", "stair", "bench", "alarms"):
             val = got.get(section)
             if isinstance(val, dict):
                 cfg[section].update(val)
@@ -390,6 +394,24 @@ class ChassisWindow:
         self._expect_fw_cfg_until = 0.0
         self.stair_down = False
         self._homing_preview = 0
+        # 实测状态保护: 记录最后一条新状态内容/时间, 断线或状态过期时停止保活与动作
+        self._last_status_sig = ""
+        self._last_status_rx_t = 0.0
+        self._fw_status_rx_t = time.monotonic()
+        self._last_tel_t = 0.0
+        self._fw_stale = False
+        self._fw_stale_logged = False
+        self._fw_fault = False
+        self._fw_coord_valid = True
+        self._fw_ready = True
+        self._estop_guard_until = 0.0
+        self._estop_clear_pending = False
+        # 单轴台架保活 / 直线测试参数
+        self._bench_last_tx_t = 0.0
+        self._bench_base_vel = 0.0
+        self._straight_test_vx = 0.30
+        self._straight_test_t = 2.0
+        self._straight_test_end = None
         # 测试状态（预览循环测试）
         self._test_state = "IDLE"      # IDLE / UP / DOWN / DONE
         self._test_cycles = 0
@@ -1168,6 +1190,9 @@ class ChassisWindow:
                 continue
             k, v = item.split("=", 1)
             d[k.strip()] = v.strip()
+        # 残缺 CHS 不能当成安全状态: 必须包含阶段/急停/前后圈数等关键字段
+        if not all(k in d for k in ("mode", "stair", "paused", "estop", "front", "rear")):
+            return None
 
         def fnum(k, default=None):
             try:
@@ -1196,6 +1221,9 @@ class ChassisWindow:
             "estop": inum("estop") != 0, "lift": [front, rear],
             "servo": inum("servo") != 0, "jog": inum("jog") != 0,
             "home": inum("home", 0),
+            "fault": inum("fault", 0) != 0,
+            "coord": inum("coord", 1) != 0,
+            "ready": inum("ready", 1) != 0,
             "tf": inum("tf") != 0, "tr": inum("tr") != 0,
             "target_f": fnum("target_f", 0.0), "target_r": fnum("target_r", 0.0),
             "hup": inum("hup") != 0, "hup_f": fnum("hup_f", 0.0),
@@ -1229,10 +1257,12 @@ class ChassisWindow:
         m = re.search(r"模式=(\S+)\s+台阶=(\S+?)(\(暂停\))?\s+全向轮=(\S+)\s+小轮=(\S+)\s+急停=(\S+)", head)
         if not m:
             return None
-        st = {"mode": m.group(1), "stair": m.group(2),
+        st = {"mode": m.group(1), "stair": m.group(2), "dir": "UP",
               "paused": bool(m.group(3)), "omni": m.group(4) == "ON",
               "small": m.group(5) == "ON", "estop": "锁存" in m.group(6),
-              "lift": None, "h_fstep": None, "servo": False, "source": "text"}
+              "lift": None, "h_fstep": None, "servo": False, "source": "text",
+              "fault": False, "coord": True, "ready": True, "home": 0,
+              "reason": "-", "alarm": 0}
         for j in range(last + 1, min(len(lines), last + 10)):
             s = str(lines[j]).strip()
             if not s:
@@ -1249,6 +1279,37 @@ class ChassisWindow:
             if ms:
                 st["servo"] = ms.group(1) == "ON"
         return st
+
+    def _telemetry_latest_t(self):
+        """主曲线 axis_data 中最新的 TEL2 时间戳(秒); 没有数据返回 0。"""
+        data = getattr(self.plot, "axis_data", {}) or {}
+        tmax = 0.0
+        for d in data.values():
+            try:
+                tq = d.get("t")
+                if tq:
+                    v = float(tq[-1])
+                    if v > tmax:
+                        tmax = v
+            except Exception:
+                continue
+        return tmax
+
+    def _mark_fw_stale(self, why):
+        """固件状态过期/断线: 停止保活与本地待执行动作, 不再使用旧数据判断安全。"""
+        self._fw_stale = True
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        self._bench_override = None
+        self._bench_queue = []
+        self._bench_current = None
+        self.jog_dir = 0
+        self.single_jog = None
+        self.small_enabled = False
+        self.small_target = [0.0, 0.0]
+        self.mode_text = f"通信异常：{why}"
+        if not self._fw_stale_logged:
+            self._fw_stale_logged = True
+            self._log_event(f"固件状态过期/断线（{why}）：已停止重发运动指令，等待恢复")
 
     def _sync_from_firmware(self, dt):
         """实测模式：每 0.5s 请求一次 `chassis status` 并同步界面状态。
@@ -1273,9 +1334,15 @@ class ChassisWindow:
             connected = bool(getattr(self.reader, "connected", False))
         except Exception:
             connected = False
-        if not connected:
-            return
         now = time.monotonic()
+        # 遥测新鲜度: TEL2 的 t 在增长说明固件还活着; 断线或长时间没有新 TEL2 判 stale
+        tel_t = self._telemetry_latest_t()
+        if tel_t > getattr(self, "_last_tel_t", 0.0) + 1e-6:
+            self._last_tel_t = tel_t
+            self._fw_status_rx_t = now
+        if not connected:
+            self._mark_fw_stale("串口断开")
+            return
         if now - self._last_status_req_t >= 0.5:
             self._last_status_req_t = now
             try:
@@ -1288,15 +1355,42 @@ class ChassisWindow:
             lines = []
         st = self._parse_chassis_status(lines)
         if not st:
+            if now - getattr(self, "_fw_status_rx_t", 0.0) > 1.5:
+                self._mark_fw_stale("固件遥测/状态超时")
             return
+        # 状态内容变化也算“固件活着”的证据(即使 TEL2 暂未到)
+        sig = "|".join(str(st.get(k, "")) for k in (
+            "mode", "stair", "dir", "paused", "reason", "small", "estop",
+            "fault", "coord", "ready", "home", "alarm", "lift", "ready"))
+        status_changed = (sig != self._last_status_sig)
+        if status_changed:
+            self._last_status_sig = sig
+            self._fw_status_rx_t = now
+        if now - getattr(self, "_fw_status_rx_t", 0.0) > 1.5:
+            self._mark_fw_stale("固件遥测/状态超时")
+            return
+        if self._fw_stale:
+            self._fw_stale = False
+            self._fw_stale_logged = False
+            self._log_event("固件状态恢复：重新同步，需确认后再发运动命令")
         prev_status = self.fw_status or {}
         self.fw_status = st
+        self._fw_fault = bool(st.get("fault", False))
+        self._fw_coord_valid = bool(st.get("coord", True))
+        self._fw_ready = bool(st.get("ready", True))
+        if not self._fw_ready:
+            self.mode_text = "固件底盘轴未就绪(轴数不足)"
+            return
         prev = self.seq_state
         stair = st["stair"]
         if stair in ("IDLE", "DONE", "ESTOP") or stair in STAIR_RUN_STATES:
             if stair != prev and (stair in ("LIFTING", "LANDING", "DOWN_LIFT", "DOWN_LOWER")):
                 self._lift_seg_start = list(self.lift_turns)
             self.seq_state = stair
+        else:
+            # 未知/残缺阶段不覆盖本地状态
+            self._mark_fw_stale("未知台阶阶段 " + str(stair))
+            return
         if st.get("source") == "chs":
             new_down = (st.get("dir") == "DOWN")
             if new_down != self.stair_down:
@@ -1311,10 +1405,18 @@ class ChassisWindow:
             self.small_target = [0.0, 0.0]
         if st.get("lift") is not None:
             self.lift_turns = list(st["lift"])
+        # 急停状态: 发急停后有 1.2s 保护窗口忽略旧回包; 解除需等 CHS 真正 estop=0
         if st["estop"]:
             self.estop = True
-        elif self.estop and stair != "ESTOP":
-            self.estop = False
+            self._estop_clear_pending = False
+        elif self.estop:
+            if now < self._estop_guard_until:
+                pass  # 仍可能是急停前的旧状态回包, 忽略
+            elif stair == "ESTOP":
+                pass  # 固件流程仍处 ESTOP, 不能仅凭 estop 位清本地
+            else:
+                self.estop = False
+                self._estop_clear_pending = False
         reason = st.get("reason") or ""
         if reason == "-":
             reason = ""
@@ -1358,6 +1460,10 @@ class ChassisWindow:
         if self._fw_home == 0:
             self.mode_text = f"固件:{st['mode']}/{stair}" + (
                 f"（暂停:{reason}）" if self.paused and reason else "")
+        if self._fw_fault:
+            self.mode_text += "（固件故障锁存: 需 stop/重新使能或回零）"
+        if not self._fw_coord_valid:
+            self.mode_text += "（抬升坐标无效: 请自动回零/确认H0后设零）"
         # 解析固件静态自检行 CHK,...(只在新结果出现时记日志)
         for line in reversed(lines):
             chk = self._parse_chk_line(line)
@@ -1399,21 +1505,25 @@ class ChassisWindow:
         fstep = self._fstep()
         items.append((hup is not None, "H_UP 已示教"))
         items.append((fstep is not None, "H_FSTEP 已示教"))
+        h0_ok = abs(self.lift_turns[0]) <= 0.15 and abs(self.lift_turns[1]) <= 0.15
         if self.preview:
-            items.append((self.lift_turns[0] <= 0.15 and self.lift_turns[1] <= 0.15,
-                          "抬升在 H0"))
+            items.append((h0_ok, "抬升在 H0"))
             items.append((True, "8 台电机在线（预览模拟）"))
             items.append((True, "无故障码（预览模拟）"))
         else:
             axes = self._axes_current or self._axis_latest()
             online = sum(1 for a, _n in CHASSIS_AXES
                          if axes.get(a, {}).get("online"))
+            items.append((not self._fw_stale, "固件状态新鲜" if not self._fw_stale else "固件状态过期/断线"))
+            items.append((bool(self._fw_ready), "固件轴数就绪（8 轴）" if self._fw_ready else "固件底盘轴数不足"))
             items.append((online == 8, f"8 台电机在线（{online}/8）"))
             errs = [AXIS_NAMES[a] for a, _n in CHASSIS_AXES
                     if axes.get(a, {}).get("fb_err", 0) >= 5]
             items.append((not errs, "无故障码" if not errs else "故障：" + "、".join(errs)))
-            items.append((self.lift_turns[0] <= 0.15 and self.lift_turns[1] <= 0.15,
-                          "抬升在 H0"))
+            items.append((bool(self._fw_coord_valid),
+                          "抬升坐标有效" if self._fw_coord_valid else "抬升坐标无效（需自动回零/设零）"))
+            items.append((not self._fw_fault, "固件无故障锁存" if not self._fw_fault else "固件故障锁存中"))
+            items.append((h0_ok, "抬升在 H0"))
         items.append((not self.estop, "急停未锁存"))
         try:
             tmax = max(self.lift_temp)
@@ -1509,6 +1619,19 @@ class ChassisWindow:
         self._sync_param_vars()
         self._refresh_preset_list()
         self._log_event(f"已载入方案「{p.get('name', '')}」：H_FSTEP={self.cfg.get('h_fstep')} H_UP={self.cfg.get('h_up')}")
+        if not self.preview:
+            if self._fw_stale or self._lift_active_sequence():
+                self._log_event("方案已保存到APP，但固件当前不可下发(状态过期/流程中)；请空闲时点“保存参数”并重新示教")
+            else:
+                # 实测载入方案后必须把新的 H_UP/H_FSTEP 和流程参数同步到固件, 否则固件仍用旧示教值
+                hup_now = self._hup()
+                fstep_now = self._fstep()
+                if hup_now is not None:
+                    self._send(f"chassis lift teach {hup_now[0]:.3f} {hup_now[1]:.3f}")
+                if fstep_now is not None:
+                    self._send(f"chassis lift teachfront {fstep_now:.3f}")
+                self._push_params_to_firmware(log=True)
+                self._log_event("已把方案的高度点/参数下发固件")
 
     def _profile_delete(self):
         if self._profile_list is None:
@@ -1553,12 +1676,27 @@ class ChassisWindow:
     def _calib_straight_test(self):
         if self.estop:
             return
-        self._straight_test_end = time.monotonic() + 2.0
+        if self._lift_active_sequence():
+            self._log_event("台阶流程进行中，不能做直线测试")
+            return
+        if not self.preview and self._fw_stale:
+            self._log_event("固件状态过期/断线，不能做直线测试")
+            return
+        # 按钮叫“直线测试(1m)”就真的走 1m: 距离 = vx*max_vx*t → 算出时长, 限制在 1~8s
+        vx_cmd = 0.30
+        max_vx = float(self.cfg.get("omni", {}).get("max_vx", 0.6)) or 0.6
+        t_test = max(1.0, min(8.0, 1.0 / (vx_cmd * max_vx)))
+        self._straight_test_vx = vx_cmd
+        self._straight_test_t = t_test
+        self._straight_test_end = time.monotonic() + t_test
         # 实测同样走 _omni_apply：APP 每 0.15s 重发 chassis drive（固件 0.5s 失联自动停车）
-        self._omni_apply(0.30, 0.0, 0.0)
-        self._log_event("直线测试开始：vx=0.30 走 2 秒后自动停；停后用“记录直线偏差”记录结果")
+        self._omni_apply(vx_cmd, 0.0, 0.0)
+        if self.omni_cmd[0] <= 0.0:
+            self._straight_test_end = None
+            return
+        self._log_event(f"直线测试开始：vx={vx_cmd:.2f} 速度 {vx_cmd * max_vx:.2f} m/s，走约 1m（{t_test:.1f} 秒）后自动停；停后用“记录直线偏差”")
         if getattr(self, "lbl_calib_note", None) is not None:
-            self.lbl_calib_note.configure(text="直线测试中… 2 秒后自动停车")
+            self.lbl_calib_note.configure(text=f"直线测试中… 约 {t_test:.1f} 秒后自动停车（目标 1m）")
 
     def _record_straight_offset(self):
         """直线测试记录: 输入横向偏移(cm, 左负右正), 自动换算 omni.straight_trim 修正系数并下发。
@@ -1574,8 +1712,8 @@ class ChassisWindow:
             return
         max_vy = float(self.cfg.get("omni", {}).get("max_vy", 0.6)) or 0.6
         lat_m = float(val) / 100.0
-        t_test = 2.0
-        vx_cmd = 0.30
+        t_test = max(0.1, float(getattr(self, "_straight_test_t", 2.0)))
+        vx_cmd = float(getattr(self, "_straight_test_vx", 0.30))
         vy_corr_mps = -lat_m / t_test
         vy_norm = vy_corr_mps / max_vy
         trim = max(-0.5, min(0.5, vy_norm / vx_cmd))
@@ -1600,13 +1738,28 @@ class ChassisWindow:
             self._log_event("急停锁存中，不能做单轴测试")
             return
         if self._lift_active_sequence() or self.small_enabled:
-            self._log_event("上台阶流程/小轮运行中，先停止再单轴测试")
+            self._log_event("台阶流程/小轮运行中，先停止再单轴测试")
             return
+        if not self.preview and self._fw_stale:
+            self._log_event("固件状态过期/断线，不能做单轴测试")
+            return
+        # 单轴点动前取消本地行驶/抬升点动等待(固件 bench 入口也会撤销旧输出)
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        for v in (self.vx_var, self.vy_var, self.w_var):
+            try:
+                v.set(0.0)
+            except Exception:
+                pass
+        self.jog_dir = 0
+        self.single_jog = None
+        self.lift_target = [None, None]
+        self._bench_current = None
         self._bench_override = (int(idx), float(rad_s))
         mname = MOTOR_POS_NAMES[int(idx)] if 0 <= int(idx) < len(MOTOR_POS_NAMES) else str(idx)
         self.mode_text = f"单轴测试 {mname} {rad_s:+.2f} rad/s"
         self._log_event(f"单轴点动: {mname} v_des={rad_s:+.2f} rad/s")
         if not self.preview:
+            self._bench_last_tx_t = time.monotonic()
             self._send(f"chassis bench {int(idx)} {float(rad_s):.3f}")
 
     def _bench_single_stop(self):
@@ -1618,21 +1771,26 @@ class ChassisWindow:
                 self.mode_text = "行驶待机"
             else:
                 self._send("chassis bench -1 0")
+                self._bench_last_tx_t = time.monotonic()
 
     def _bench_ui_start(self):
         try:
             label = self.bench_axis_var.get().strip()
             idx = self._bench_axis_labels.index(label)
             rad = float(self.bench_speed_var.get())
+            if not math.isfinite(rad) or abs(rad) > 12.0:
+                raise ValueError("rad 超出 ±12")
         except Exception:
-            self._log_event("单轴点动参数非法")
+            self._log_event("单轴点动参数非法(角度需为 ±12 内有限数字)")
             return
-        # 单轴测试时暂停自测队列
+        # 单轴测试时清空自测队列
         self._bench_queue = []
         self._bench_current = None
         self._bench_single_start(idx, rad)
 
     def _bench_ui_stop(self):
+        self._bench_queue = []
+        self._bench_current = None
         self._bench_override = None
         self.mode_text = "行驶待机"
         if not self.preview:
@@ -1642,11 +1800,24 @@ class ChassisWindow:
         if self.estop:
             self._log_event("急停锁存中，不能开始台架自测")
             return
-        if self.preview and self._lift_active_sequence():
-            self._log_event("上台阶流程进行中，先停止")
+        if self._lift_active_sequence() or self.small_enabled:
+            self._log_event("台阶流程/小轮运行中，先停止再开始台架自测")
             return
+        if not self.preview and self._fw_stale:
+            self._log_event("固件状态过期/断线，不能开始台架自测")
+            return
+        # 清掉本地行驶/抬升等待动作, 避免保活继续发 drive 与 bench 抢轴
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        for v in (self.vx_var, self.vy_var, self.w_var):
+            try:
+                v.set(0.0)
+            except Exception:
+                pass
+        self.jog_dir = 0
+        self.single_jog = None
+        self.lift_target = [None, None]
         if not self.preview and self._hup() is not None:
-            self._log_event("开始一键台架自测：请确认车轮离地/抬升卸载")
+            self._log_event("开始一键台架自测：请确认车轮离地/抬升在H0并卸载")
         self._bench_queue = [
             (0, 1.0, 0.5, MOTOR_POS_NAMES[0]),
             (1, 1.0, 0.5, MOTOR_POS_NAMES[1]),
@@ -1670,6 +1841,7 @@ class ChassisWindow:
         self._bench_override = None
         if not self.preview:
             self._send("chassis bench -1 0")
+            self._bench_last_tx_t = time.monotonic()
         self.lbl_bench.configure(text="台架自测：已停止")
         self._log_event("台架自测已停止")
 
@@ -1682,12 +1854,20 @@ class ChassisWindow:
             idx, rad, _dur, label = self._bench_current
             self._bench_override = (idx, rad)
             self.mode_text = f"台架自测 {label}"
+            self._bench_base_vel = 0.0
             if not self.preview:
+                axes = self._axis_latest()
+                self._bench_base_vel = float(axes.get(4 + idx, {}).get("vel", 0.0))
+                self._bench_last_tx_t = time.monotonic()
                 self._send(f"chassis bench {idx} {rad:.3f}")
             self.lbl_bench.configure(text=f"台架自测：正在测 {label} ({rad:+.2f} rad/s)")
             return
-        self._bench_t += dt
         idx, rad, dur, label = self._bench_current
+        if not self.preview and time.monotonic() - self._bench_last_tx_t >= 0.3:
+            # bench 指令保活(固件 bench.timeout 未刷新会自动停)
+            self._bench_last_tx_t = time.monotonic()
+            self._send(f"chassis bench {idx} {rad:.3f}", log=False)
+        self._bench_t += dt
         if self._bench_t < dur:
             return
         # 结果判定
@@ -1696,14 +1876,19 @@ class ChassisWindow:
         if self.preview:
             detail = "模拟通过"
         else:
-            axes = self._axes_current or self._axis_latest()
-            a = axes.get(4 + idx, {})   # _axis_latest 的逻辑键固定为 4..11
-            online = bool(a.get("online"))
-            thr = 0.02 if idx < 4 else (0.1 if idx < 6 else 0.01)  # m/s 或 rad/s
-            moved = abs(a.get("vel", 0.0)) > thr
-            ok = online and moved
-            detail = ("在线/有转动" if ok else
-                      ("离线" if not online else "在线但未检测到转动"))
+            if self._fw_stale:
+                ok = False
+                detail = "固件状态过期/断线，无法判定"
+            else:
+                axes = self._axes_current or self._axis_latest()
+                a = axes.get(4 + idx, {})   # _axis_latest 的逻辑键固定为 4..11
+                online = bool(a.get("online"))
+                thr = 0.02 if idx < 4 else (0.1 if idx < 6 else 0.01)  # m/s 或 rad/s
+                moved = abs(float(a.get("vel", 0.0)) - self._bench_base_vel) > thr
+                # 只有在线、速度相对本步开始前有明显变化才判 PASS
+                ok = online and moved
+                detail = ("在线/有转动" if ok else
+                          ("离线" if not online else "在线但未检测到转动"))
             self._send("chassis bench -1 0")
         self._bench_results.append((label, ok, detail))
         self._log_event(f"台架自测 {label}: {'PASS' if ok else 'FAIL'} ({detail})")
@@ -1736,6 +1921,9 @@ class ChassisWindow:
             except (TypeError, ValueError):
                 messagebox.showerror("参数", f"「{label}」不是有效数字", parent=self.top)
                 return
+            if not math.isfinite(v):
+                messagebox.showerror("参数", f"「{label}」必须是有限数字(不能是 NaN/Inf)", parent=self.top)
+                return
             # 允许为负/零的参数: 自动回零方向(±1)、直线修正系数(可负)、前移 vx(可负)、回退圈数(可0)
             if (section, key) not in {("lift", "home_dir"), ("omni", "straight_trim"),
                                       ("stair", "creep_vx"), ("lift", "home_backoff")}:
@@ -1744,6 +1932,10 @@ class ChassisWindow:
                     return
             if (section, key) == ("lift", "home_dir"):
                 v = -1.0 if v < 0 else 1.0
+            elif (section, key) == ("omni", "straight_trim"):
+                v = max(-0.5, min(0.5, v))
+            elif (section, key) == ("stair", "creep_vx"):
+                v = max(-1.0, min(1.0, v))
             new_vals.setdefault(section, {})[key] = v
         for section, kv in new_vals.items():
             self.cfg.setdefault(section, {}).update(kv)
@@ -1760,6 +1952,9 @@ class ChassisWindow:
     def _push_params_to_firmware(self, log=True):
         """把参数页配置逐条下发到固件(chassis cfg set ... + save)，固件有范围钳位会回显。"""
         if self.preview:
+            return 0
+        if self._fw_stale:
+            self._log_event("参数未下发：固件状态过期/断线，未发送 cfg 命令")
             return 0
         sent = 0
         for section, key, _label in PARAM_SPECS:
@@ -1869,6 +2064,14 @@ class ChassisWindow:
         _save_chassis_cfg(self.cfg)
         self._refresh_preset_list()
         self._log_event(f"H_UP 已设为高度点「{p.get('name', '')}」")
+        if not self.preview:
+            if self._fw_stale or self._lift_active_sequence():
+                self._log_event("H_UP 已保存到APP，但当前无法下发固件(状态过期/流程中)")
+            else:
+                hup_now = self._hup()
+                if hup_now is not None:
+                    self._send(f"chassis lift teach {hup_now[0]:.3f} {hup_now[1]:.3f}")
+                    self._log_event("已下发固件 H_UP 示教值")
 
     def _preset_overwrite(self):
         i = self._preset_selected_index()
@@ -2167,12 +2370,33 @@ class ChassisWindow:
         if self.estop:
             self._log_event("急停锁存中，先解除急停")
             return
-        if self.preview and (self.seq_state in ("LIFTING", "ADVANCING", "LANDING")):
-            self._log_event("爬台阶流程进行中：全向轮被互锁禁止")
+        if self.preview:
+            if self.seq_state in ("LIFTING", "ADVANCING", "LANDING", "DOWN_LIFT",
+                                  "DOWN_BACK", "DOWN_LOWER", "DOWN_RELEASE"):
+                self._log_event("爬台阶流程进行中：全向轮被互锁禁止")
+                return
+            if self.seq_state in ("FRONT_STEP", "CREEP", "DOWN_CREEP",
+                                  "DOWN_RELEASE") or self.lift_turns[0] > 0.2 or self.lift_turns[1] > 0.2:
+                self._log_event("抬升未回 H0（悬空互锁）：先用抬升页回 H0 再驱车")
+                return
+        try:
+            vx = max(-1.0, min(1.0, float(vx)))
+            vy = max(-1.0, min(1.0, float(vy)))
+            w = max(-1.0, min(1.0, float(w)))
+        except (TypeError, ValueError):
+            self._log_event("全向轮指令非法")
             return
-        vx = max(-1.0, min(1.0, float(vx)))
-        vy = max(-1.0, min(1.0, float(vy)))
-        w = max(-1.0, min(1.0, float(w)))
+        if not self.preview:
+            if self._fw_stale:
+                self._log_event("固件状态过期/断线，不能发送行驶指令")
+                return
+            if self._bench_override is not None or self._bench_current is not None:
+                self._bench_ui_stop()
+            if self.jog_dir != 0 or self.single_jog is not None:
+                self.jog_dir = 0
+                self.single_jog = None
+                self._send("chassis lift jog 0 0")
+                self._log_event("切换行驶：已先停止手动抬升 jog")
         self.vx_var.set(vx)
         self.vy_var.set(vy)
         self.w_var.set(w)
@@ -2183,6 +2407,7 @@ class ChassisWindow:
 
     def _omni_stop(self):
         self.omni_cmd = [0.0, 0.0, 0.0]
+        self._straight_test_end = None
         try:
             self.vx_var.set(0.0)
             self.vy_var.set(0.0)
@@ -2214,9 +2439,24 @@ class ChassisWindow:
         if self.estop:
             self._log_event("急停锁存中，先解除急停")
             return
-        if self.preview and self._lift_active_sequence():
-            self._log_event("爬台阶流程进行中：先在爬台阶页暂停/停止")
+        if self._lift_active_sequence():
+            self._log_event("台阶流程进行中：先在爬台阶页暂停/停止")
             return
+        if not self.preview and self._fw_stale:
+            self._log_event("固件状态过期/断线，不能抬升 jog")
+            return
+        # 切到抬升前取消行驶/台架等待动作, 防止同时抢轴
+        if not self.preview and any(abs(v) > 1e-6 for v in self.omni_cmd):
+            self._send("chassis stop")
+            self._log_event("切换抬升：已先停止行驶")
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        for v in (self.vx_var, self.vy_var, self.w_var):
+            try:
+                v.set(0.0)
+            except Exception:
+                pass
+        if not self.preview and (self._bench_override is not None or self._bench_current is not None):
+            self._bench_ui_stop()
         self.jog_dir = int(direction)
         self.single_jog = None
         self.lift_target = [None, None]
@@ -2238,9 +2478,23 @@ class ChassisWindow:
         if self.estop:
             self._log_event("急停锁存中，先解除急停")
             return
-        if self.preview and self._lift_active_sequence():
-            self._log_event("爬台阶流程进行中：先暂停/停止")
+        if self._lift_active_sequence():
+            self._log_event("台阶流程进行中：先暂停/停止")
             return
+        if not self.preview and self._fw_stale:
+            self._log_event("固件状态过期/断线，不能单组点动")
+            return
+        if not self.preview and any(abs(v) > 1e-6 for v in self.omni_cmd):
+            self._send("chassis stop")
+            self._log_event("切换抬升：已先停止行驶")
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        for v in (self.vx_var, self.vy_var, self.w_var):
+            try:
+                v.set(0.0)
+            except Exception:
+                pass
+        if not self.preview and (self._bench_override is not None or self._bench_current is not None):
+            self._bench_ui_stop()
         self.jog_dir = 0
         self.single_jog = (idx, int(direction))
         self.lift_target = [None, None]
@@ -2273,10 +2527,28 @@ class ChassisWindow:
             name = "front" if idx == 0 else "rear"
             self._send(f"chassis lift trim {name} {delta:+.3f}")
 
+    def _fw_fresh_for_teach(self, what):
+        """实测示教/设零必须基于新鲜状态; 过期时拒绝并提示, 防止保存旧圈数/伪造零点。"""
+        if self.preview:
+            return True
+        if self._fw_stale or time.monotonic() - getattr(self, "_fw_status_rx_t", 0.0) > 1.0:
+            self._log_event(f"{what}：固件状态过期/断线，请等状态恢复后再操作")
+            return False
+        if self._lift_active_sequence() or self.paused:
+            self._log_event(f"{what}：台阶流程进行中(含暂停保持)不能操作")
+            return False
+        return True
+
     def _lift_teach(self):
+        if self.estop:
+            return
+        if not self._fw_fresh_for_teach("记 H_UP"):
+            return
         f = round(self.lift_turns[0], 2)
         r = round(self.lift_turns[1], 2)
-        if self.estop:
+        max_t = float(self.cfg["lift"]["max_turns"])
+        if f < 0 or r < 0 or f > max_t or r > max_t:
+            self._log_event(f"拒绝记 H_UP：圈数必须在 0~{max_t:g}")
             return
         src = time.strftime("%Y-%m-%d %H:%M:%S")
         self.cfg["h_up"] = {"front": f, "rear": r, "source": src}
@@ -2301,7 +2573,13 @@ class ChassisWindow:
         """阶段1示教：只记录前抬升电机把前杆抬上台阶的圈数（H_FSTEP）。"""
         if self.estop:
             return
+        if not self._fw_fresh_for_teach("记 H_FSTEP"):
+            return
         f = round(self.lift_turns[0], 2)
+        max_t = float(self.cfg["lift"]["max_turns"])
+        if f < 0 or f > max_t:
+            self._log_event(f"拒绝记 H_FSTEP：圈数必须在 0~{max_t:g}")
+            return
         self.cfg["h_fstep"] = f
         ok = _save_chassis_cfg(self.cfg)
         self._log_event(f"记下 H_FSTEP（前杆上台阶）：前 {f:+.2f} 圈"
@@ -2327,11 +2605,33 @@ class ChassisWindow:
         if self.estop:
             self._log_event("急停锁存中，先解除急停")
             return
-        if self.preview and self._lift_active_sequence():
-            self._log_event("爬台阶流程进行中：先在爬台阶页暂停/停止")
+        if self._lift_active_sequence():
+            self._log_event("台阶流程进行中：先在爬台阶页暂停/停止")
             return
+        if not self.preview and self._fw_stale:
+            self._log_event("固件状态过期/断线，不能发送抬升目标")
+            return
+        try:
+            max_t = float(self.cfg["lift"]["max_turns"])
+            front = max(0.0, min(max_t, float(front)))
+            rear = max(0.0, min(max_t, float(rear)))
+        except (TypeError, ValueError):
+            self._log_event("抬升目标非法")
+            return
+        if not self.preview and any(abs(v) > 1e-6 for v in self.omni_cmd):
+            self._send("chassis stop")
+            self._log_event("切换抬升：已先停止行驶")
+        self.omni_cmd = [0.0, 0.0, 0.0]
+        for v in (self.vx_var, self.vy_var, self.w_var):
+            try:
+                v.set(0.0)
+            except Exception:
+                pass
+        if not self.preview and (self._bench_override is not None or self._bench_current is not None):
+            self._bench_ui_stop()
         self.jog_dir = 0
-        self.lift_target = [float(front), float(rear)]
+        self.single_jog = None
+        self.lift_target = [front, rear]
         self.mode_text = why
         self._log_event(f"{why}：前 {front:+.2f} / 后 {rear:+.2f} 圈")
         if not self.preview:
@@ -2340,19 +2640,28 @@ class ChassisWindow:
     def _lift_set_zero(self):
         if self.estop:
             return
-        self.lift_turns = [0.0, 0.0]
+        if not self._fw_fresh_for_teach("设零点"):
+            return
+        if self.preview:
+            self.lift_turns = [0.0, 0.0]
+            self.lift_target = [None, None]
+            self._log_event("设当前为抬升零点（预览）")
+            return
+        # 实测不要先伪造 0/0; 只在固件确认后由 CHS 同步
         self.lift_target = [None, None]
-        self._log_event("设当前为抬升零点")
-        if not self.preview:
-            self._send("chassis lift zero")
+        self._log_event("已发送：设当前为抬升零点 chassis lift zero（等待固件确认）")
+        self._send("chassis lift zero")
 
     def _lift_auto_home(self):
         """抬升自动回零: 固件低速放到机械底端堵转判零 → 回退 home_backoff 圈 → 记新 0 点。"""
         if self.estop:
             self._log_event("急停锁存中，先解除急停")
             return
-        if self.preview and self._lift_active_sequence():
+        if self._lift_active_sequence() or self.paused:
             self._log_event("台阶流程进行中：先在爬台阶页停止")
+            return
+        if not self.preview and (self._fw_stale or self._fw_fault):
+            self._log_event("固件状态过期/断线或故障锁存中，不能自动回零")
             return
         self.jog_dir = 0
         self.single_jog = None
@@ -2383,7 +2692,7 @@ class ChassisWindow:
     def _static_selfcheck(self):
         """上电静态自检: 固件只读检查 8 台在线/量程/故障/发送/温度/急停/H0/示教值, 不使能不动。"""
         if self.preview:
-            h0 = self.lift_turns[0] <= 0.15 and self.lift_turns[1] <= 0.15
+            h0 = abs(self.lift_turns[0]) <= 0.15 and abs(self.lift_turns[1]) <= 0.15
             msg = ("上电静态自检(预览模拟) 通过：在线 8/8，量程 8/8，故障 0，发送异常 0，温度正常，"
                    f"急停{'正常' if not self.estop else '锁存'}，抬升在 H0={'是' if h0 else '否'}，"
                    f"H_UP={'已示教' if self._hup() is not None else '未示教'}，"
@@ -2526,10 +2835,17 @@ class ChassisWindow:
         reasons = []
         if self.estop:
             reasons.append("急停锁存中")
-        if self._hup() is None:
+        hup = self._hup()
+        fstep = self._fstep()
+        max_t = float(self.cfg.get("lift", {}).get("max_turns", 8.0))
+        if hup is None:
             reasons.append("尚未示教 H_UP（前后抬底盘圈数；请到抬升示教页）")
-        if self._fstep() is None:
+        elif hup[0] < 0 or hup[1] < 0 or hup[0] > max_t or hup[1] > max_t:
+            reasons.append(f"H_UP 超出当前最大圈数 0~{max_t:g}，请重新示教或调大 max_turns")
+        if fstep is None:
             reasons.append("尚未示教 H_FSTEP（前杆上台阶圈数；抬升页点“记下前杆为 H_FSTEP”）")
+        elif fstep < 0 or fstep > max_t:
+            reasons.append(f"H_FSTEP 超出当前最大圈数 0~{max_t:g}，请重新示教或调大 max_turns")
         # 自动检查项（最后一项人工确认不算阻塞）
         items = self._preflight_checklist()
         for ok, text in items[:-1]:
@@ -2731,51 +3047,69 @@ class ChassisWindow:
             self._log_event("停止流程：全向轮/小轮停；抬升保持当前高度（回 H0 请到抬升页）")
         self._update_sequence_buttons()
 
-    def _estop(self):
-        self.estop = True
-        self.jog_dir = 0
-        self.single_jog = None
-        self.paused = False
-        self.seq_state = "ESTOP"
-        self.lift_target = [None, None]
-        self.lift_vel = [0.0, 0.0]
-        self.small_enabled = False
-        self.small_target = [0.0, 0.0]
+    def _cancel_all_local(self):
+        """统一取消 APP 侧待执行动作(停止/失能/急停/断线都调用): 清命令、点动、自测队列、流程状态。"""
         self.omni_cmd = [0.0, 0.0, 0.0]
         for v in (self.vx_var, self.vy_var, self.w_var):
             try:
                 v.set(0.0)
             except Exception:
                 pass
+        self._bench_queue = []
+        self._bench_current = None
+        self._bench_override = None
+        self.jog_dir = 0
+        self.single_jog = None
+        self.lift_target = [None, None]
+        self.lift_vel = [0.0, 0.0]
+        self.small_enabled = False
+        self.small_target = [0.0, 0.0]
+        self.paused = False
+        self.stair_down = False
+        if hasattr(self, "step_labels"):
+            self._apply_step_names(False)
+        if self.seq_state in STAIR_RUN_STATES:
+            self.seq_state = "IDLE"
+        self._straight_test_end = None
+        self._test_state = "IDLE" if getattr(self, "_test_state", None) != "DONE" else self._test_state
+
+    def _estop(self):
+        self._cancel_all_local()
+        self.estop = True
+        self._estop_guard_until = time.monotonic() + 1.2
+        self._estop_clear_pending = False
+        self.seq_state = "ESTOP"
         self.mode_text = "急停锁存（全部失能）"
         self._log_event("急停：全部电机失能（悬空时会落下）；解除请在主界面/固件执行 estop clear")
         self._send("estop")
         self._update_sequence_buttons()
 
     def _clear_estop(self):
-        self.estop = False
-        self.seq_state = "IDLE"
-        self.mode_text = "行驶待机"
-        self._log_event("解除急停（预览）")
+        if self.preview:
+            self.estop = False
+            self.seq_state = "IDLE"
+            self.mode_text = "行驶待机"
+            self._log_event("解除急停（预览）")
+            self._update_sequence_buttons()
+            return
+        # 实测模式: 只发送解除命令, 等固件 CHS 回报 estop=0 才在界面解除(避免旧状态提前清掉)
+        self._estop_clear_pending = True
+        self._estop_guard_until = 0.0
+        self._log_event("已发送：解除急停 estop clear（等待固件确认）")
+        self._send("estop clear")
+        self._update_sequence_buttons()
 
     def _chassis_stop(self):
-        self._omni_stop()
-        if self.preview:
-            self.lift_target = [None, None]
-            self.lift_vel = [0.0, 0.0]
-            self.jog_dir = 0
-            self.small_enabled = False
-            self.small_target = [0.0, 0.0]
-            self.mode_text = "底盘停止"
+        self._cancel_all_local()
+        self.mode_text = "底盘停止"
         self._send("chassis stop")
-        self._log_event("底盘停止")
+        self._log_event("底盘停止（已取消本地点动/流程等待动作）")
 
     def _chassis_disable_all(self):
-        if self.preview:
-            self._chassis_stop()
-            self.lift_current = [0.0, 0.0]
-            self.mode_text = "底盘全部失能（预览）"
-        self._send("chassis disable all")
+        self._cancel_all_local()
+        self.lift_current = [0.0, 0.0]
+        self.mode_text = "底盘全部失能"
+        self._send("chassis disable")
         self._log_event("底盘全部失能")
 
     # ----------------------------------------------------------- simulation
@@ -3064,23 +3398,33 @@ class ChassisWindow:
             return out
         data = getattr(self.plot, "axis_data", {}) or {}
 
-        def has_data(a):
+        # 自动识别底盘轴起始编号(只认“新鲜”数据, 避免上次连接残留的旧轴数据误判):
+        #   最近 0.5s 内 8~11 轴有数据 → 混合布局 base=4(底盘 4~11);
+        #   否则最近 0.5s 内 0~3 轴有数据 → 纯底盘 CHASSIS_ONLY=1 base=0(底盘 0~7);
+        #   都没有新鲜数据(断线/刚启动) → 保持上一次布局.
+        tmax = 0.0
+        for d in data.values():
+            try:
+                tq = d.get("t")
+                if tq:
+                    tmax = max(tmax, float(tq[-1]))
+            except Exception:
+                continue
+
+        def fresh(a):
             d = data.get(a)
             try:
-                return bool(d and d.get("t"))
+                tq = d.get("t") if d else None
+                return bool(tq and float(tq[-1]) >= tmax - 0.5 and tmax > 0.0)
             except Exception:
                 return False
 
-        # 自动识别底盘轴起始编号：
-        #   有 8~11 轴数据 → 机械臂4轴 + 底盘8轴(4~11)；
-        #   否则有 0~3 轴数据 → 纯底盘固件 CHASSIS_ONLY=1（8 轴 0~7）；
-        #   否则默认 4。
-        if any(has_data(a) for a in range(8, 12)):
+        if any(fresh(a) for a in range(8, 12)):
             self.axis_base = 4
-        elif any(has_data(a) for a in range(0, 4)):
+        elif any(fresh(a) for a in range(0, 4)):
             self.axis_base = 0
         else:
-            self.axis_base = 4
+            self.axis_base = getattr(self, "axis_base", 4)
         for axis, _name in CHASSIS_AXES:
             actual_axis = axis if self.axis_base == 4 else axis - 4
             d = data.get(actual_axis)
@@ -3243,8 +3587,10 @@ class ChassisWindow:
             items = [
                 f"在线电机：{len(online)}/8" + ("（预览模拟全在线）" if self.preview else ""),
                 "H_UP 已示教" if hup is not None else "H_UP 未示教（抬升页记下当前高度）",
-                "抬升在 H0" if (self.lift_turns[0] <= 0.15 and self.lift_turns[1] <= 0.15)
-                else "抬升未回 H0（禁止全向轮驱车）",
+                "抬升在 H0" if (abs(self.lift_turns[0]) <= 0.15 and abs(self.lift_turns[1]) <= 0.15
+                                and (self.preview or self._fw_coord_valid))
+                else ("抬升坐标未回零（需自动回零/设零）" if not self.preview and not self._fw_coord_valid
+                      else "抬升未回 H0（禁止全向轮驱车）"),
                 f"前后圈数差 {diff:+.2f} 圈" + (
                     "（前杆上台阶段，属正常）" if self.seq_state in SINGLE_FRONT_OR_CREEP
                     else ("（超阈值）" if abs(diff) > sync_lim else "（正常）")),
@@ -3414,6 +3760,12 @@ class ChassisWindow:
         alerts = []
         if self.estop:
             alerts.append("急停锁存（全部失能）")
+        if not self.preview and self._fw_fault:
+            alerts.append("固件故障锁存（流程已中止，需排查后重新使能/回零）")
+        if not self.preview and not self._fw_coord_valid:
+            alerts.append("抬升坐标无效（上电/离线后需自动回零或确认H0后设零）")
+        if not self.preview and self._fw_stale:
+            alerts.append("固件状态过期/断线（已停止重发运动指令）")
         if not self.preview and self._fw_pause_reason:
             alerts.append(f"固件暂停：{self._fw_pause_reason}")
         if not self.preview and self._fw_alarm_mask:
@@ -3574,15 +3926,23 @@ class ChassisWindow:
             else:
                 self._sync_from_firmware(dt)
                 self._update_real_measurements()
-                # 行驶指令保活: 每 0.15s 重发 chassis drive(不刷日志)，固件 0.5s 失联自动停车
-                if (not self.estop and
-                        any(abs(v) > 1e-3 for v in self.omni_cmd) and
+                # 行驶指令保活: 每 0.15s 重发 chassis drive(不刷日志)，固件 0.5s 失联自动停车;
+                # 状态过期/断线时绝不重发
+                if (not self.estop and not self._fw_stale and
+                        any(abs(v) > 1e-6 for v in self.omni_cmd) and
                         not self._lift_active_sequence() and
                         self.seq_state not in STAIR_RUN_STATES and
                         now - self._last_drive_tx_t >= 0.15):
                     vx, vy, w = self.omni_cmd
                     self._send(f"chassis drive {vx:.2f} {vy:.2f} {w:.2f}", log=False)
                     self._last_drive_tx_t = now
+                # 单轴点动(按住)保活: 每 0.3s 重发 chassis bench, 固件 bench.timeout 未刷新会清零
+                if (not self._fw_stale and self._bench_override is not None and
+                        self._bench_current is None and
+                        now - getattr(self, "_bench_last_tx_t", 0.0) >= 0.3):
+                    bidx, brad = self._bench_override
+                    self._send(f"chassis bench {int(bidx)} {float(brad):.3f}", log=False)
+                    self._bench_last_tx_t = now
             # 直线测试自动停车
             if self._straight_test_end is not None and now >= self._straight_test_end:
                 self._straight_test_end = None
@@ -3597,7 +3957,9 @@ class ChassisWindow:
                 self._hover_t += dt
             elif not lifted:
                 self._hover_t = 0.0
-            self._record_history(dt)
+            # 实测状态过期时不把旧值重复记入曲线/报告(避免看起来曲线在动)
+            if self.preview or not self._fw_stale:
+                self._record_history(dt)
             self._refresh_ui()
             self._update_chart()
         except Exception as exc:  # noqa: BLE001
@@ -3609,7 +3971,17 @@ class ChassisWindow:
             self._schedule()
 
     def close(self):
+        # 关窗只销毁界面会丢掉松手回调: 实测模式下先主动发停止/取消单轴点动, 防止电机继续转
         self.closed = True
+        if not self.preview:
+            try:
+                if self._bench_override is not None or self._bench_current is not None:
+                    self.reader.send_cmd("chassis bench -1 0")
+                if any(abs(v) > 1e-6 for v in self.omni_cmd) or self._lift_active_sequence() \
+                        or self.jog_dir != 0 or self.single_jog is not None:
+                    self.reader.send_cmd("chassis stop")
+            except Exception:
+                pass
         try:
             self.top.destroy()
         except Exception:

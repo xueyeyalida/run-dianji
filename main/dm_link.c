@@ -60,6 +60,10 @@ static inline void estop_request_store(bool value)
 static volatile bool s_turns_all_cancel = false;
 
 static float s_spin_limit = 0.5f; // rad/s，默认安全上限，见 README
+// 按轴实际速度上限(rad/s): 0=沿用全局 s_spin_limit(调试单轴安全上限);
+// 底盘模块在 chassis_init() 里给 8 个底盘轴设置各自电机 VMAX, 否则全向轮正常轮速(>0.75rad/s)
+// 会被全局 0.5 上限误判超速而失能.
+static float s_axis_spin_limit[DM_LINK_MAX_AXES] = {0};
 
 // ctrl_task 里每个轴的 MIT 控制帧连续发送失败计数。用于 safespin 等安全测试
 // 判断"发送持续失败"并提前中止；不影响原有限频日志逻辑。
@@ -483,7 +487,10 @@ static void ctrl_task(void *arg)
             // 实际速度超限保护。spin 只钳制 v_des；这里用反馈速度约束真实
             // 运动，避免纯速度/力矩指令造成持续超速。短暂尖峰需要连续多个
             // 控制周期才触发，降低反馈量化噪声误停。
-            if (enabled && fabsf(vel) > s_spin_limit * ACTUAL_SPEED_LIMIT_FACTOR) {
+            // 按轴上限: 底盘轴用各自 VMAX(见 s_axis_spin_limit), 其它轴用全局安全上限.
+            float axis_spin_lim = (s_axis_spin_limit[axis] > 0.0f)
+                                      ? s_axis_spin_limit[axis] : s_spin_limit;
+            if (enabled && fabsf(vel) > axis_spin_lim * ACTUAL_SPEED_LIMIT_FACTOR) {
                 if (++s_overspeed_streak[axis] >= ACTUAL_SPEED_ABORT_CYCLES) {
                     xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
                     s_axes[axis].motor.enabled = false;
@@ -495,7 +502,7 @@ static void ctrl_task(void *arg)
                     need_disable[axis] = true;
                     ESP_LOGE(TAG, "轴%u: 实际速度超限(%.3f rad/s > %.3f rad/s)，将清除目标并发送失能帧",
                              (unsigned)axis, (double)vel,
-                             (double)(s_spin_limit * ACTUAL_SPEED_LIMIT_FACTOR));
+                             (double)(axis_spin_lim * ACTUAL_SPEED_LIMIT_FACTOR));
                 }
             } else {
                 s_overspeed_streak[axis] = 0;
@@ -2861,6 +2868,15 @@ bool dm_link_setid(uint32_t new_esc_id, uint32_t new_mst_id, char *msg, size_t m
 fail:
     axis_unlock();
     return false;
+}
+
+bool dm_link_set_axis_spin_limit(uint8_t axis, float max_abs_rad_s)
+{
+    if (axis >= DM_LINK_MAX_AXES || !isfinite(max_abs_rad_s) || max_abs_rad_s < 0.0f) {
+        return false;
+    }
+    s_axis_spin_limit[axis] = max_abs_rad_s;
+    return true;
 }
 
 void dm_link_set_spin_limit(float max_abs_rad_s)

@@ -110,6 +110,9 @@ bool dm_link_setid_restore_ids(uint32_t old_esc_id, uint32_t old_mst_id,
 // 速度安全限幅
 void dm_link_set_spin_limit(float max_abs_rad_s);
 float dm_link_get_spin_limit(void);
+// 按轴实际速度上限(rad/s): 0=沿用全局 spin_limit; 底盘轴在 chassis_init() 设成各自 VMAX,
+// 避免正常底盘轮速被调试用全局 0.5 rad/s 上限误判超速而失能. axis 越界/非有限返回 false.
+bool dm_link_set_axis_spin_limit(uint8_t axis, float max_abs_rad_s);
 
 // ---------------------------------------------------------------------
 // 安全低速转动测试（"safespin"）。
