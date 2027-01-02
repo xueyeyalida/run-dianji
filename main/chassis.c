@@ -127,6 +127,11 @@ static float s_creep_vx = CH_STAIR_CREEP_VX;
 static float s_creep_t = 0.0f;
 static ch_stair_state_t s_pause_state = CH_STAIR_IDLE;
 
+/* 单轴台架测试（chassis bench <motor 0..7> <rad_s>）：只在该轴输出小速度 */
+static bool s_bench_active = false;
+static int s_bench_idx = -1;
+static float s_bench_rad_s = 0.0f;
+
 /* 最近一次状态快照(避免在命令里重复读) */
 static bool s_axes_ok_cache = false;
 static bool s_lift_online[2] = {false, false};
@@ -450,6 +455,7 @@ static void chassis_tick(float dt)
         s_lift_jog_active = false;
         s_drive_enabled = false;
         s_small_active = false;
+        s_bench_active = false;
         s_paused = false;
         s_lift_target_valid[0] = s_lift_target_valid[1] = false;
         for (int i = 0; i < 4; i++) s_wheel_cmd_mps[i] = 0.0f;
@@ -545,6 +551,21 @@ static void chassis_tick(float dt)
 
     // 全向轮速度斜坡输出
     update_drive(dt);
+
+    // 单轴台架测试：只给选中的那个电机目标（全向轮速度模式 / 抬升小轮 MIT）
+    if (s_bench_active && s_bench_idx >= 0 && s_bench_idx < 8 && !s_paused) {
+        int idx = s_bench_idx;
+        if (idx < 4) {
+            (void)dm_link_set_target_axis((uint8_t)(CHASSIS_AXIS_OMNI_LF + idx),
+                                          0.0f, s_bench_rad_s, 0.0f, 0.0f, 0.0f);
+        } else if (idx < 6) {
+            (void)dm_link_set_target_axis((uint8_t)(CHASSIS_AXIS_LIFT_F + (idx - 4)),
+                                          0.0f, s_bench_rad_s, 0.0f, CH_LIFT_KD, 0.0f);
+        } else {
+            (void)dm_link_set_target_axis((uint8_t)(CHASSIS_AXIS_SMALL_L + (idx - 6)),
+                                          0.0f, s_bench_rad_s, 0.0f, CH_SMALL_KD, 0.0f);
+        }
+    }
 
     // 抬升到位日志
     for (int i = 0; i < 2; i++) {
@@ -709,6 +730,7 @@ static int chassis_stair_start(float creep_time, float creep_vx, float advance_t
         printf("拒绝: 一个上台阶流程正在进行(%s)\n", stair_state_name(s_stair_state));
         return 1;
     }
+    s_bench_active = false;
     // 阶段1/2 需要全向轮, 因此这里使能全部底盘轴: 全向轮先在 FRONT_STEP 停住,
     // CREEP 才给速度; 小轮目标 0 无力矩自由随动, 到 ADVANCING 才给速度。
     if (!ensure_mask_enabled(CHASSIS_ALL_MASK, msg, sizeof(msg))) {
@@ -868,6 +890,7 @@ static void print_help(void)
            "  lift zero                      设当前为抬升零点\n"
            "  lift status                    查看抬升状态\n"
            "  trim <left> <right>            小轮微调(m/s)\n"
+           "  bench <motor 0..7> <rad_s>    单轴台架点动(-1 0 停止; 台架空载)\n"
            "  stair start <creep_s> <creep_vx> <advance_s>  全自动上台阶新流程\n"
            "  stair pause|resume|stop|confirm 暂停/继续/停止保持/立即落地\n"
            "  help                           本帮助\n");
@@ -938,6 +961,7 @@ void chassis_console(int argc, char **argv)
         s_drive_enabled = false;
         s_lift_servo_active = false;
         s_lift_jog_active = false;
+        s_bench_active = false;
         s_lift_target_valid[0] = s_lift_target_valid[1] = false;
         s_small_active = false;
         if (s_mode == CH_MODE_STAIR) {
@@ -974,6 +998,65 @@ void chassis_console(int argc, char **argv)
             s_lift_target_valid[0] = s_lift_target_valid[1] = true;
         }
         printf("底盘已停止: 全向轮零速, 抬升保持当前\n");
+        return;
+    }
+    if (strcmp(sub, "bench") == 0) {
+        long idx = -1;
+        float rad = 0.0f;
+        char *endp = NULL;
+        if (argc != 4) {
+            printf("用法: chassis bench <motor 0..7> <rad_s>（-1 0 停止；单轴小速度台架空载）\n");
+            return;
+        }
+        idx = strtol(argv[2], &endp, 10);
+        if (endp == argv[2] || *endp != '\0' || idx < -1 || idx > 7 ||
+            !parse_float(argv[3], &rad) || !isfinite(rad)) {
+            printf("参数非法: motor 0..7 或 -1, rad_s 必须有限\n");
+            return;
+        }
+        if (s_mode == CH_MODE_STAIR) {
+            printf("拒绝: 上台阶流程进行中，先 chassis stair stop\n");
+            return;
+        }
+        if (idx < 0 || fabsf(rad) < 1e-4f) {
+            s_bench_active = false;
+            s_bench_idx = -1;
+            s_bench_rad_s = 0.0f;
+            printf("单轴台架点动已停止\n");
+            return;
+        }
+        if (fabsf(rad) > 12.0f) {
+            printf("拒绝: 单轴点动 |rad_s| 不能超过 12.0\n");
+            return;
+        }
+        // 停止其他输出，只保留这台电机小速度
+        s_drive_enabled = false;
+        for (int k = 0; k < 3; k++) s_drive_cmd[k] = 0.0f;
+        for (int k = 0; k < 4; k++) s_wheel_cmd_mps[k] = 0.0f;
+        s_lift_servo_active = false;
+        s_lift_jog_active = false;
+        s_lift_target_valid[0] = s_lift_target_valid[1] = false;
+        s_small_active = false;
+        uint8_t axis;
+        uint16_t mask;
+        if (idx < 4) {
+            axis = (uint8_t)(CHASSIS_AXIS_OMNI_LF + idx);
+        } else if (idx < 6) {
+            axis = (uint8_t)(CHASSIS_AXIS_LIFT_F + (idx - 4));
+        } else {
+            axis = (uint8_t)(CHASSIS_AXIS_SMALL_L + (idx - 6));
+        }
+        mask = (uint16_t)(1u << axis);
+        if (!ensure_mask_enabled(mask, msg, sizeof(msg))) {
+            printf("单轴使能失败: %s\n", msg);
+            return;
+        }
+        s_bench_idx = (int)idx;
+        s_bench_rad_s = rad;
+        s_bench_active = true;
+        s_mode = CH_MODE_IDLE;
+        printf("单轴台架点动: 电机%ld (轴%u) v_des=%+.2f rad/s；停止用 chassis bench -1 0\n",
+               idx, (unsigned)axis, (double)rad);
         return;
     }
     if (strcmp(sub, "drive") == 0) {
