@@ -37,10 +37,16 @@
       "sync_warn": 0.15,
       "kp": 3.0,
       "ki": 1.0,
-      "kd": 1.5
+      "kd": 1.5,
+      "home_speed": 0.15,
+      "home_torque": 1.0,
+      "home_backoff": 0.2,
+      "home_timeout": 25.0,
+      "home_dir": -1.0
     },
     "omni": {
       "radius": 0.076,
+      "straight_trim": 0.0,
       "max_vx": 0.6,
       "max_vy": 0.6,
       "max_w": 1.2,

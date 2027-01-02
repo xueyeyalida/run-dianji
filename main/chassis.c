@@ -157,6 +157,15 @@ static const float s_omni_dir_default[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 // 抬升力矩换算等效电流系数(仅用于告警显示/CHS; 实车标定)
 #define CH_LIFT_TORQUE_PER_A     0.35f
 #define CH_SMALL_TORQUE_PER_A    0.08f
+// 抬升自动回零默认值: 低速放绳(默认 -1 方向)到机械底端, 力矩超阈值+几乎不转判堵转,
+// 然后反方向回退 backoff 圈释放张力, 并把回退后位置作为新的 0 点(方便后续 H0 检查).
+#define CH_LIFT_HOME_SPEED       0.15f
+#define CH_LIFT_HOME_TORQUE      1.0f
+#define CH_LIFT_HOME_BACKOFF     0.20f
+#define CH_LIFT_HOME_TIMEOUT     25.0f
+#define CH_LIFT_HOME_DIR         (-1.0f)
+// 全向轮直线修正系数: 直行(vy≈0)时自动叠加 vy += straight_trim * vx, 补偿跑偏
+#define CH_OMNI_STRAIGHT_TRIM    0.0f
 
 // 抬升
 #define CH_LIFT_MAX_TURNS       8.0f     // 最大累计圈数(软限位)
@@ -230,11 +239,14 @@ typedef struct {
     float omni_radius, omni_half_l, omni_half_w;
     float omni_max_vx, omni_max_vy, omni_max_w, omni_max_wheel, omni_accel;
     float omni_dir[4];
+    float omni_straight_trim;   // 直行 vy 修正系数(vy += trim*vx, 仅 |vy|<0.05 生效)
     // 抬升
     float lift_max_turns, lift_speed, lift_jog_speed, lift_kp, lift_ki, lift_kd;
     float lift_arrive_tol, lift_settle_s, lift_sync_warn;
     float lift_progress_diff, lift_load_diff, lift_load_frac, lift_temp_limit;
     float lift_hold_timeout, lift_stall_timeout, lift_phase_timeout;
+    float lift_home_speed, lift_home_torque, lift_home_backoff, lift_home_timeout;
+    float lift_home_dir;        // ±1: 自动回零寻底方向(默认 -1 = 放绳下降找底)
     // 小轮
     float small_radius, small_speed, small_max_rads, small_kd;
     float small_diff_warn, small_cur_warn;
@@ -245,7 +257,7 @@ typedef struct {
 } ch_cfg_t;
 
 #define CH_CFG_MAGIC   0x43484731u   /* "CHG1" */
-#define CH_CFG_VERSION 1u
+#define CH_CFG_VERSION 2u            /* v2: 加入 omni.straight_trim 与 lift.home_* 自动回零参数 */
 
 static ch_cfg_t s_cfg = {
     .magic = CH_CFG_MAGIC, .version = CH_CFG_VERSION, .size = (uint16_t)sizeof(ch_cfg_t),
@@ -254,6 +266,7 @@ static ch_cfg_t s_cfg = {
     .omni_max_vy = CH_MAX_VY_MPS, .omni_max_w = CH_MAX_W_RADS,
     .omni_max_wheel = CH_OMNI_MAX_WHEEL_MPS, .omni_accel = CH_OMNI_ACCEL_MPS2,
     .omni_dir = {1.0f, 1.0f, 1.0f, 1.0f},
+    .omni_straight_trim = CH_OMNI_STRAIGHT_TRIM,
     .lift_max_turns = CH_LIFT_MAX_TURNS, .lift_speed = CH_LIFT_MAX_TURNS_S,
     .lift_jog_speed = CH_LIFT_JOG_TURNS_S, .lift_kp = CH_LIFT_KP,
     .lift_ki = CH_LIFT_KI, .lift_kd = CH_LIFT_KD,
@@ -263,6 +276,9 @@ static ch_cfg_t s_cfg = {
     .lift_temp_limit = CH_LIFT_TEMP_LIMIT, .lift_hold_timeout = CH_LIFT_HOLD_TIMEOUT,
     .lift_stall_timeout = CH_LIFT_STALL_TIMEOUT,
     .lift_phase_timeout = CH_LIFT_PHASE_TIMEOUT,
+    .lift_home_speed = CH_LIFT_HOME_SPEED, .lift_home_torque = CH_LIFT_HOME_TORQUE,
+    .lift_home_backoff = CH_LIFT_HOME_BACKOFF, .lift_home_timeout = CH_LIFT_HOME_TIMEOUT,
+    .lift_home_dir = CH_LIFT_HOME_DIR,
     .small_radius = CH_SMALL_RADIUS_M, .small_speed = CH_SMALL_SPEED_MPS,
     .small_max_rads = CH_SMALL_MAX_RADS, .small_kd = CH_SMALL_KD,
     .small_diff_warn = CH_SMALL_DIFF_WARN, .small_cur_warn = CH_SMALL_CUR_WARN,
@@ -287,10 +303,27 @@ typedef enum {
     CH_STAIR_CREEP,        // 阶段2: 四全向轮以 creep_vx 前移 creep_time 秒, 把车体靠到台阶
     CH_STAIR_LIFTING,      // 阶段3: 四全向轮失能悬空, 前后抬升同时收线到各自 H_UP, 到位稳定 settle_s
     CH_STAIR_ADVANCING,    // 阶段4: 后置小轮使能前进 advance_time 秒, 抬升保持 H_UP
-    CH_STAIR_LANDING,      // 阶段5: 前后抬升同时放绳回 H0(0,0), 落地后抬升/小轮失能
+    CH_STAIR_LANDING,      // 上台阶阶段5: 前后抬升同时放绳回 H0(0,0), 落地后抬升/小轮失能
+    // ---- 下台阶全自动流程(把上台阶流程完全倒过来, 由 chassis stair down 启动) ----
+    CH_STAIR_DOWN_LIFT,    // 下1: 前后同时收绳到 H_UP(抬底盘, 对应上台阶 LANDING 的逆动作)
+    CH_STAIR_DOWN_BACK,    // 下2: 后置小轮反转 advance_time 秒(把车体从台阶上退回, 对应 ADVANCING 逆动作)
+    CH_STAIR_DOWN_LOWER,   // 下3: 前后放绳到 [前=H_FSTEP, 后=0](前杆仍搭台阶, 对应 LIFTING 逆动作)
+    CH_STAIR_DOWN_CREEP,   // 下4: 全向轮以 -creep_vx 后退 creep_time 秒(对应 CREEP 逆动作)
+    CH_STAIR_DOWN_RELEASE, // 下5: 前抬升单独放绳到 0(前杆离开台阶), 后保持 0(对应 FRONT_STEP 逆动作)
     CH_STAIR_DONE,         // 流程正常完成(等待下一次 start)
     CH_STAIR_ESTOP,        // 急停锁存或流程中抬升离线/失能/故障强制中止
 } ch_stair_state_t;
+
+/* 抬升自动回零状态机:
+ *   IDLE    : 未在回零;
+ *   SEEK    : 两轴以 lift.home_dir*home_speed 低速放绳, 检测到“力矩超阈值且几乎不转”判到底;
+ *   BACKOFF : 到底后反方向收绳 lift.home_backoff 圈释放张力, 到位后把当前位置记为新 0 点并回 IDLE.
+ *   任何阶段被急停/disable/stair/bench/手动 lift 命令打断都会立即退出回 IDLE. */
+typedef enum {
+    CH_HOME_IDLE = 0,
+    CH_HOME_SEEK,
+    CH_HOME_BACKOFF,
+} ch_home_state_t;
 
 static bool s_task_started = false;
 static ch_mode_t s_mode = CH_MODE_IDLE;
@@ -344,6 +377,14 @@ static float s_creep_time = CH_STAIR_CREEP_TIME;
 static float s_creep_vx = CH_STAIR_CREEP_VX;
 static float s_creep_t = 0.0f;
 static ch_stair_state_t s_pause_state = CH_STAIR_IDLE; // 暂停前所处阶段(resume 用)
+static bool s_stair_down = false;      // false=上台阶流程, true=下台阶流程(CHS dir=UP/DOWN)
+
+/* 抬升自动回零 */
+static ch_home_state_t s_home_state = CH_HOME_IDLE;
+static float s_home_t = 0.0f;          // 回零总耗时(s)
+static float s_home_stall_t[2] = {0.0f, 0.0f}; // 单轴堵转判定计时(s)
+static bool s_home_bottom[2] = {false, false}; // 单轴已到底
+static float s_home_bottom_raw[2] = {0.0f, 0.0f}; // 到底时的 raw_turns(零点基准)
 
 /* 单轴台架测试(chassis bench <motor 0..7> <rad_s>):
  *   idx 用 APP 习惯的 0..7 编号(0-3 全向轮, 4-5 抬升, 6-7 小轮), 内部经 bench_axis_of() 映射到轴号;
@@ -364,6 +405,13 @@ static float s_lift_vel_turns_s[2] = {0.0f, 0.0f};
 static float s_lift_torque[2] = {0.0f, 0.0f};
 static float s_lift_temp[2] = {0.0f, 0.0f};
 static uint8_t s_lift_fb_err[2] = {0, 0};
+// 小轮反馈快照(update_small_feedback 每 tick 刷新, 供小轮保护判断)
+static bool s_small_online[2] = {false, false};
+static bool s_small_fault[2] = {false, false};
+static float s_small_vel_rads[2] = {0.0f, 0.0f};
+static float s_small_torque[2] = {0.0f, 0.0f};
+static float s_small_temp[2] = {0.0f, 0.0f};
+static float s_small_alert_t = 0.0f;
 
 /* 安全保护/监测状态:
  *   s_alarm_mask 是“实时告警位图”, 每 tick 由 chassis_safety_monitor() 重新计算并写入 CHS 的 alarm=;
@@ -513,6 +561,7 @@ static void chassis_reset_defaults(void)
         .omni_max_wheel = CH_OMNI_MAX_WHEEL_MPS, .omni_accel = CH_OMNI_ACCEL_MPS2,
         .omni_dir = {s_omni_dir_default[0], s_omni_dir_default[1],
                      s_omni_dir_default[2], s_omni_dir_default[3]},
+        .omni_straight_trim = CH_OMNI_STRAIGHT_TRIM,
         .lift_max_turns = CH_LIFT_MAX_TURNS, .lift_speed = CH_LIFT_MAX_TURNS_S,
         .lift_jog_speed = CH_LIFT_JOG_TURNS_S, .lift_kp = CH_LIFT_KP,
         .lift_ki = CH_LIFT_KI, .lift_kd = CH_LIFT_KD,
@@ -522,6 +571,9 @@ static void chassis_reset_defaults(void)
         .lift_temp_limit = CH_LIFT_TEMP_LIMIT, .lift_hold_timeout = CH_LIFT_HOLD_TIMEOUT,
         .lift_stall_timeout = CH_LIFT_STALL_TIMEOUT,
         .lift_phase_timeout = CH_LIFT_PHASE_TIMEOUT,
+        .lift_home_speed = CH_LIFT_HOME_SPEED, .lift_home_torque = CH_LIFT_HOME_TORQUE,
+        .lift_home_backoff = CH_LIFT_HOME_BACKOFF, .lift_home_timeout = CH_LIFT_HOME_TIMEOUT,
+        .lift_home_dir = CH_LIFT_HOME_DIR,
         .small_radius = CH_SMALL_RADIUS_M, .small_speed = CH_SMALL_SPEED_MPS,
         .small_max_rads = CH_SMALL_MAX_RADS, .small_kd = CH_SMALL_KD,
         .small_diff_warn = CH_SMALL_DIFF_WARN, .small_cur_warn = CH_SMALL_CUR_WARN,
@@ -547,6 +599,7 @@ static void chassis_cfg_sanitize(void)
     for (int i = 0; i < 4; i++) {
         s_cfg.omni_dir[i] = (s_cfg.omni_dir[i] < 0.0f) ? -1.0f : 1.0f;
     }
+    s_cfg.omni_straight_trim = clampf(s_cfg.omni_straight_trim, -0.5f, 0.5f);
     s_cfg.lift_max_turns = clampf(s_cfg.lift_max_turns, 0.5f, 50.0f);
     s_cfg.lift_speed = clampf(s_cfg.lift_speed, 0.05f, 5.0f);
     s_cfg.lift_jog_speed = clampf(s_cfg.lift_jog_speed, 0.02f, 2.0f);
@@ -563,6 +616,11 @@ static void chassis_cfg_sanitize(void)
     s_cfg.lift_hold_timeout = clampf(s_cfg.lift_hold_timeout, 5.0f, 3600.0f);
     s_cfg.lift_stall_timeout = clampf(s_cfg.lift_stall_timeout, 0.3f, 30.0f);
     s_cfg.lift_phase_timeout = clampf(s_cfg.lift_phase_timeout, 1.0f, 120.0f);
+    s_cfg.lift_home_speed = clampf(s_cfg.lift_home_speed, 0.02f, 1.0f);
+    s_cfg.lift_home_torque = clampf(s_cfg.lift_home_torque, 0.05f, 20.0f);
+    s_cfg.lift_home_backoff = clampf(s_cfg.lift_home_backoff, 0.0f, 2.0f);
+    s_cfg.lift_home_timeout = clampf(s_cfg.lift_home_timeout, 2.0f, 300.0f);
+    s_cfg.lift_home_dir = (s_cfg.lift_home_dir >= 0.0f) ? 1.0f : -1.0f;
     s_cfg.small_radius = clampf(s_cfg.small_radius, 0.005f, 0.20f);
     s_cfg.small_speed = clampf(s_cfg.small_speed, 0.01f, 2.0f);
     s_cfg.small_max_rads = clampf(s_cfg.small_max_rads, 0.5f, 100.0f);
@@ -632,6 +690,7 @@ static bool cfg_get_float(const char *key, float *out)
         {"omni.half_w", &s_cfg.omni_half_w}, {"omni.max_vx", &s_cfg.omni_max_vx},
         {"omni.max_vy", &s_cfg.omni_max_vy}, {"omni.max_w", &s_cfg.omni_max_w},
         {"omni.max_wheel", &s_cfg.omni_max_wheel}, {"omni.accel", &s_cfg.omni_accel},
+        {"omni.straight_trim", &s_cfg.omni_straight_trim},
         {"lift.max_turns", &s_cfg.lift_max_turns}, {"lift.speed", &s_cfg.lift_speed},
         {"lift.jog_speed", &s_cfg.lift_jog_speed}, {"lift.kp", &s_cfg.lift_kp},
         {"lift.ki", &s_cfg.lift_ki}, {"lift.kd", &s_cfg.lift_kd},
@@ -644,6 +703,11 @@ static bool cfg_get_float(const char *key, float *out)
         {"alarms.hold_timeout", &s_cfg.lift_hold_timeout},
         {"lift.stall_timeout", &s_cfg.lift_stall_timeout},
         {"lift.phase_timeout", &s_cfg.lift_phase_timeout},
+        {"lift.home_speed", &s_cfg.lift_home_speed},
+        {"lift.home_torque", &s_cfg.lift_home_torque},
+        {"lift.home_backoff", &s_cfg.lift_home_backoff},
+        {"lift.home_timeout", &s_cfg.lift_home_timeout},
+        {"lift.home_dir", &s_cfg.lift_home_dir},
         {"small.radius", &s_cfg.small_radius}, {"stair.speed", &s_cfg.small_speed},
         {"small.max_rads", &s_cfg.small_max_rads}, {"small.kd", &s_cfg.small_kd},
         {"alarms.small_diff", &s_cfg.small_diff_warn},
@@ -668,6 +732,7 @@ static bool cfg_set_float(const char *key, float v)
         {"omni.half_w", &s_cfg.omni_half_w}, {"omni.max_vx", &s_cfg.omni_max_vx},
         {"omni.max_vy", &s_cfg.omni_max_vy}, {"omni.max_w", &s_cfg.omni_max_w},
         {"omni.max_wheel", &s_cfg.omni_max_wheel}, {"omni.accel", &s_cfg.omni_accel},
+        {"omni.straight_trim", &s_cfg.omni_straight_trim},
         {"lift.max_turns", &s_cfg.lift_max_turns}, {"lift.speed", &s_cfg.lift_speed},
         {"lift.jog_speed", &s_cfg.lift_jog_speed}, {"lift.kp", &s_cfg.lift_kp},
         {"lift.ki", &s_cfg.lift_ki}, {"lift.kd", &s_cfg.lift_kd},
@@ -680,6 +745,11 @@ static bool cfg_set_float(const char *key, float v)
         {"alarms.hold_timeout", &s_cfg.lift_hold_timeout},
         {"lift.stall_timeout", &s_cfg.lift_stall_timeout},
         {"lift.phase_timeout", &s_cfg.lift_phase_timeout},
+        {"lift.home_speed", &s_cfg.lift_home_speed},
+        {"lift.home_torque", &s_cfg.lift_home_torque},
+        {"lift.home_backoff", &s_cfg.lift_home_backoff},
+        {"lift.home_timeout", &s_cfg.lift_home_timeout},
+        {"lift.home_dir", &s_cfg.lift_home_dir},
         {"small.radius", &s_cfg.small_radius}, {"stair.speed", &s_cfg.small_speed},
         {"small.max_rads", &s_cfg.small_max_rads}, {"small.kd", &s_cfg.small_kd},
         {"alarms.small_diff", &s_cfg.small_diff_warn},
@@ -710,6 +780,7 @@ static void chassis_print_cfg(void)
     printf("CFG,omni.dir,%.0f,%.0f,%.0f,%.0f\n",
            (double)s_cfg.omni_dir[0], (double)s_cfg.omni_dir[1],
            (double)s_cfg.omni_dir[2], (double)s_cfg.omni_dir[3]);
+    printf("CFG,omni.straight_trim,%.4f\n", (double)s_cfg.omni_straight_trim);
     printf("CFG,lift.max_turns,%.3f\n", (double)s_cfg.lift_max_turns);
     printf("CFG,lift.speed,%.3f\n", (double)s_cfg.lift_speed);
     printf("CFG,lift.jog_speed,%.3f\n", (double)s_cfg.lift_jog_speed);
@@ -726,6 +797,11 @@ static void chassis_print_cfg(void)
     printf("CFG,alarms.hold_timeout,%.1f\n", (double)s_cfg.lift_hold_timeout);
     printf("CFG,lift.stall_timeout,%.2f\n", (double)s_cfg.lift_stall_timeout);
     printf("CFG,lift.phase_timeout,%.2f\n", (double)s_cfg.lift_phase_timeout);
+    printf("CFG,lift.home_speed,%.3f\n", (double)s_cfg.lift_home_speed);
+    printf("CFG,lift.home_torque,%.3f\n", (double)s_cfg.lift_home_torque);
+    printf("CFG,lift.home_backoff,%.3f\n", (double)s_cfg.lift_home_backoff);
+    printf("CFG,lift.home_timeout,%.2f\n", (double)s_cfg.lift_home_timeout);
+    printf("CFG,lift.home_dir,%.0f\n", (double)s_cfg.lift_home_dir);
     printf("CFG,small.radius,%.4f\n", (double)s_cfg.small_radius);
     printf("CFG,stair.speed,%.3f\n", (double)s_cfg.small_speed);
     printf("CFG,small.max_rads,%.3f\n", (double)s_cfg.small_max_rads);
@@ -780,6 +856,21 @@ static void update_lift_feedback(void)
     }
 }
 
+/* 小轮反馈快照: 与 update_lift_feedback 同理, 每 tick 读两轴 online/fault/vel/torque/温度,
+ * 给小轮保护判断(ADVANCING 速度差/过流/离线)以及状态输出使用. */
+static void update_small_feedback(void)
+{
+    for (int i = 0; i < 2; i++) {
+        dm_motor_t m;
+        dm_link_get_status_axis((uint8_t)(CHASSIS_AXIS_SMALL_L + i), &m);
+        s_small_online[i] = m.online;
+        s_small_fault[i] = (m.fb_err >= 5);
+        s_small_vel_rads[i] = m.vel;
+        s_small_torque[i] = m.torque;
+        s_small_temp[i] = (float)(m.t_mos > m.t_rotor ? m.t_mos : m.t_rotor);
+    }
+}
+
 /* ============================== 全向轮 ================================
  * 指令链: chassis drive 归一化 vx/vy/w → s_drive_cmd → omni_inverse() 得四轮线速度目标
  *         → update_drive() 逐轮按 omni.accel 做斜坡 + 单轮限幅 → 速度模式 v_des(rad/s).
@@ -790,8 +881,15 @@ static void update_lift_feedback(void)
  * ====================================================================== */
 static void omni_inverse(float vx_n, float vy_n, float w_n, float out_mps[4])
 {
-    float vx = clampf(vx_n, -1.0f, 1.0f) * s_cfg.omni_max_vx;
-    float vy = clampf(vy_n, -1.0f, 1.0f) * s_cfg.omni_max_vy;
+    float vxn = clampf(vx_n, -1.0f, 1.0f);
+    float vyn = clampf(vy_n, -1.0f, 1.0f);
+    // 直线修正: 只在“直行”(vy 指令接近 0)时叠加 omni.straight_trim * vx,
+    // 用来补偿直线标定测出的横向跑偏; 用户主动给 vy 横移时不干预.
+    if (fabsf(vyn) < 0.05f && fabsf(s_cfg.omni_straight_trim) > 1e-5f) {
+        vyn = clampf(vyn + s_cfg.omni_straight_trim * vxn, -1.0f, 1.0f);
+    }
+    float vx = vxn * s_cfg.omni_max_vx;
+    float vy = vyn * s_cfg.omni_max_vy;
     float wz = clampf(w_n, -1.0f, 1.0f) * s_cfg.omni_max_w;
     // 占位逆解: 按四角全向轮常规布局(左前/右前/左后/右后).
     // 上实车必须按真实安装角, 滚子方向与正反装向重新标定!
@@ -850,16 +948,25 @@ static void update_lift_servo(float dt)
     if (!s_lift_servo_active) return;
     if (!lift_both_enabled()) {
         // 离线/失能/故障: 停止输出(ctrl_task 对失能轴本来也不发非零目标)
-        if (s_stair_state == CH_STAIR_LIFTING || s_stair_state == CH_STAIR_ADVANCING ||
-            s_stair_state == CH_STAIR_LANDING) {
+        if (s_mode == CH_MODE_STAIR) {
             s_stair_state = CH_STAIR_ESTOP;
             s_lift_servo_active = false;
+            s_stair_down = false;
             ESP_LOGE(TAG, "抬升轴离线/失能/故障, 流程中止");
         }
         return;
     }
     for (int i = 0; i < 2; i++) {
         float v_turns_s = 0.0f;
+        if (s_home_state == CH_HOME_SEEK) {
+            // 自动回零寻底: 忽略软限位(允许越过当前零点往下找机械底),
+            // 已到底的轴给 v=0、kd=0(卸力), 未到底的轴按 home_dir*home_speed 低速走.
+            v_turns_s = s_home_bottom[i] ? 0.0f : (s_cfg.lift_home_dir * s_cfg.lift_home_speed);
+            (void)dm_link_set_target_axis((uint8_t)(CHASSIS_AXIS_LIFT_F + i),
+                                          0.0f, v_turns_s * TWO_PI, 0.0f,
+                                          s_home_bottom[i] ? 0.0f : s_cfg.lift_kd, 0.0f);
+            continue;
+        }
         if (s_lift_jog_active) {
             if (fabsf(s_lift_jog_speed[i]) > 1e-4f) {
                 v_turns_s = clampf(s_lift_jog_speed[i],
@@ -889,8 +996,10 @@ static void update_lift_servo(float dt)
             v_turns_s = s_cfg.lift_kp * err + s_cfg.lift_ki * s_lift_integral[i];
             v_turns_s = clampf(v_turns_s, -s_cfg.lift_speed, s_cfg.lift_speed);
             // 软限位: 不允许目标或运动方向把累计圈数推出 [0, max]
-            if ((s_lift_turns[i] <= 0.0f && v_turns_s < 0.0f) ||
-                (s_lift_turns[i] >= s_cfg.lift_max_turns && v_turns_s > 0.0f)) {
+            // (自动回零 BACKOFF 阶段要允许反向离开底端/顶端, 由回零状态机自己限时)
+            if (s_home_state != CH_HOME_BACKOFF &&
+                ((s_lift_turns[i] <= 0.0f && v_turns_s < 0.0f) ||
+                 (s_lift_turns[i] >= s_cfg.lift_max_turns && v_turns_s > 0.0f))) {
                 v_turns_s = 0.0f;
             }
         }
@@ -996,6 +1105,21 @@ static void bench_clear(void)
     s_bench_rad_s = 0.0f;
 }
 
+/* 取消抬升自动回零并原地保持: 任何手动抬升/台架/流程命令打断回零时调用,
+ * 避免回零状态机还在后台偷偷输出速度. */
+static void lift_home_cancel_hold(void)
+{
+    if (s_home_state == CH_HOME_IDLE) return;
+    s_home_state = CH_HOME_IDLE;
+    s_home_t = 0.0f;
+    s_home_bottom[0] = s_home_bottom[1] = false;
+    for (int i = 0; i < 2; i++) {
+        s_lift_target[i] = s_lift_turns[i];
+        s_lift_target_valid[i] = true;
+        s_lift_integral[i] = 0.0f;
+    }
+}
+
 /* ---- 阶段起点快照(进度差/卡住/超时检测用) ----
  * 在每次进入 FRONT_STEP / LIFTING / LANDING 以及从暂停恢复这三个阶段时调用:
  *   seg_start[]  = 当前圈数, 用于进度 = (当前-起点)/(目标-起点), 归一化到 0..1;
@@ -1041,24 +1165,28 @@ static bool stair_do_pause(const char *reason)
     if (s_paused) return true;
     if (s_stair_state != CH_STAIR_FRONT_STEP && s_stair_state != CH_STAIR_CREEP &&
         s_stair_state != CH_STAIR_LIFTING && s_stair_state != CH_STAIR_ADVANCING &&
-        s_stair_state != CH_STAIR_LANDING) {
+        s_stair_state != CH_STAIR_LANDING &&
+        s_stair_state != CH_STAIR_DOWN_LIFT && s_stair_state != CH_STAIR_DOWN_BACK &&
+        s_stair_state != CH_STAIR_DOWN_LOWER && s_stair_state != CH_STAIR_DOWN_CREEP &&
+        s_stair_state != CH_STAIR_DOWN_RELEASE) {
         return false;
     }
     s_paused = true;
     s_pause_state = s_stair_state;
     snprintf(s_pause_reason, sizeof(s_pause_reason), "%s",
              (reason && *reason) ? reason : "手动");
-    if (s_stair_state == CH_STAIR_ADVANCING) {
+    if (s_stair_state == CH_STAIR_ADVANCING || s_stair_state == CH_STAIR_DOWN_BACK) {
         // 停小轮, 保持抬升(目标=当前)
         for (int i = 0; i < 2; i++) {
             dm_link_set_target_axis((uint8_t)(CHASSIS_AXIS_SMALL_L + i),
                                     0.0f, 0.0f, 0.0f, s_cfg.small_kd, 0.0f);
         }
         s_small_active = false;
-    } else if (s_stair_state == CH_STAIR_CREEP) {
+    } else if (s_stair_state == CH_STAIR_CREEP || s_stair_state == CH_STAIR_DOWN_CREEP) {
         // 全向轮停车(斜坡到 0), 抬升保持当前(前杆还搭在台阶上)
         s_drive_cmd[0] = s_drive_cmd[1] = s_drive_cmd[2] = 0.0f;
     }
+    lift_home_cancel_hold();
     stair_hold_current();
     ESP_LOGW(TAG, "台阶流程已暂停(原状态 %s, 原因: %s)",
              stair_state_name(s_pause_state), s_pause_reason);
@@ -1107,9 +1235,98 @@ static void stair_reset_to_idle(void)
 {
     s_stair_state = CH_STAIR_IDLE;
     s_paused = false;
+    s_stair_down = false;
     s_advance_t = 0.0f;
     s_settle_t = 0.0f;
     s_creep_t = 0.0f;
+}
+
+/* 抬升自动回零流程(每 tick 推进, 与 update_lift_servo 配合):
+ *   SEEK:   两轴低速朝 home_dir 方向走; 单轴“|力矩|>=home_torque 且 |速度|<0.02 圈/s”持续 0.3s
+ *           判到底并卸力(v=0,kd=0); 到底时的 raw_turns 记入 home_bottom_raw.
+ *   两轴都到底: zero_turns=home_bottom_raw → 当前 turns=0; 反方向抬 home_backoff 圈(释放张力) → BACKOFF.
+ *   BACKOFF: 位置伺服到回退目标; 到位后把 zero_turns 更新为当前 raw_turns(回退后位置作为新 0 点),
+ *           目标=0 → IDLE, 抬升停在 H0 附近, 后续 stair start 的 H0 检查能直接通过.
+ *   超时(home_timeout)或电机离线/故障 → 取消并保持当前圈数, 打印失败原因. */
+static void chassis_home_tick(float dt)
+{
+    if (s_home_state == CH_HOME_IDLE) return;
+    if (!s_lift_servo_active || dm_link_is_estopped()) {
+        s_home_state = CH_HOME_IDLE;
+        s_home_bottom[0] = s_home_bottom[1] = false;
+        return;
+    }
+    s_home_t += dt;
+    if (s_home_state == CH_HOME_SEEK) {
+        for (int i = 0; i < 2; i++) {
+            if (!s_lift_online[i] || s_lift_fault[i]) {
+                ESP_LOGE(TAG, "自动回零中止: 第%d个抬升轴离线/故障", i + 1);
+                lift_home_cancel_hold();
+                return;
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            if (s_home_bottom[i]) continue;
+            bool stall = fabsf(s_lift_torque[i]) >= s_cfg.lift_home_torque &&
+                         fabsf(s_lift_vel_turns_s[i]) < 0.02f;
+            if (stall) {
+                s_home_stall_t[i] += dt;
+                if (s_home_stall_t[i] >= 0.3f) {
+                    s_home_bottom[i] = true;
+                    s_home_bottom_raw[i] = s_lift_raw_turns[i];
+                    ESP_LOGI(TAG, "%s抬升到底(堵转): 力矩 %.2f N·m, raw %.2f 圈",
+                             i == 0 ? "前" : "后", (double)s_lift_torque[i],
+                             (double)s_lift_raw_turns[i]);
+                }
+            } else {
+                s_home_stall_t[i] = 0.0f;
+            }
+        }
+        if (s_home_bottom[0] && s_home_bottom[1]) {
+            float backoff = s_cfg.lift_home_backoff;
+            for (int i = 0; i < 2; i++) {
+                s_lift_zero_turns[i] = s_home_bottom_raw[i]; // 先把底端当临时零点
+                s_lift_turns[i] = 0.0f;
+                s_lift_target[i] = -s_cfg.lift_home_dir * backoff;
+                s_lift_target_valid[i] = true;
+                s_lift_integral[i] = 0.0f;
+            }
+            if (backoff < 0.01f) {
+                // 不需要回退: 直接把底端作为零点保持
+                s_lift_target[0] = s_lift_target[1] = 0.0f;
+                s_home_state = CH_HOME_IDLE;
+                ESP_LOGI(TAG, "自动回零完成(不回退): 当前底端记为 0 点");
+                return;
+            }
+            lift_mark_phase_start();
+            s_home_t = 0.0f;
+            s_home_state = CH_HOME_BACKOFF;
+            ESP_LOGI(TAG, "自动回零: 两轴到底, 反方向回退 %.2f 圈释放张力", (double)backoff);
+            return;
+        }
+        if (s_home_t >= s_cfg.lift_home_timeout) {
+            ESP_LOGE(TAG, "自动回零超时(%.1fs): 未检测到堵转, 保持当前圈数",
+                     (double)s_cfg.lift_home_timeout);
+            lift_home_cancel_hold();
+        }
+    } else if (s_home_state == CH_HOME_BACKOFF) {
+        if (lift_at_target()) {
+            for (int i = 0; i < 2; i++) {
+                // 回退后位置作为新的零点: 以后 turns=0 就是“离开机械止挡一点”的安全起点
+                s_lift_zero_turns[i] = s_lift_raw_turns[i];
+                s_lift_turns[i] = 0.0f;
+                s_lift_target[i] = 0.0f;
+                s_lift_target_valid[i] = true;
+                s_lift_integral[i] = 0.0f;
+            }
+            s_home_state = CH_HOME_IDLE;
+            ESP_LOGI(TAG, "自动回零完成: 回退到位并记为 0 点(前/后已归零)");
+        } else if (s_home_t >= s_cfg.lift_home_timeout) {
+            ESP_LOGE(TAG, "自动回零回退超时(%.1fs): 保持当前圈数",
+                     (double)s_cfg.lift_home_timeout);
+            lift_home_cancel_hold();
+        }
+    }
 }
 
 /* ============================ 安全监测 =================================
@@ -1142,7 +1359,8 @@ static void chassis_safety_monitor(float dt)
     uint32_t alarms = 0;
     bool active_stair = (s_mode == CH_MODE_STAIR) && !s_paused;
     bool in_lift_phase = active_stair &&
-        (s_stair_state == CH_STAIR_LIFTING || s_stair_state == CH_STAIR_LANDING);
+        (s_stair_state == CH_STAIR_LIFTING || s_stair_state == CH_STAIR_LANDING ||
+         s_stair_state == CH_STAIR_DOWN_LIFT || s_stair_state == CH_STAIR_DOWN_LOWER);
 
     // 1) 抬升温度: 超阈值直接告警; 流程中触发暂停保持
     if (s_lift_temp[0] >= s_cfg.lift_temp_limit ||
@@ -1185,12 +1403,58 @@ static void chassis_safety_monitor(float dt)
         }
     }
 
+    // 3b) 小轮保护(仅 ADVANCING / DOWN_BACK 小轮主动出力时):
+    //     离线/故障立即告警并暂停; 左右实际速度差(换算 m/s)或单轴等效电流超限持续 0.3s 暂停.
+    if (active_stair &&
+        (s_stair_state == CH_STAIR_ADVANCING || s_stair_state == CH_STAIR_DOWN_BACK)) {
+        bool small_bad = false;
+        bool small_fault = false;
+        const char *small_reason = "小轮保护触发";
+        for (int i = 0; i < 2; i++) {
+            if (!s_small_online[i] || s_small_fault[i]) {
+                small_fault = true;
+                small_reason = "小轮离线/故障";
+            }
+        }
+        float diff_mps = fabsf(s_small_vel_rads[0] - s_small_vel_rads[1]) * s_cfg.small_radius;
+        float cur0 = fabsf(s_small_torque[0]) / CH_SMALL_TORQUE_PER_A;
+        float cur1 = fabsf(s_small_torque[1]) / CH_SMALL_TORQUE_PER_A;
+        if (diff_mps > s_cfg.small_diff_warn) {
+            small_bad = true;
+            small_reason = "小轮左右速度差过大";
+        }
+        if (cur0 > s_cfg.small_cur_warn || cur1 > s_cfg.small_cur_warn) {
+            small_bad = true;
+            small_reason = "小轮电流过大";
+        }
+        if (small_fault) alarms |= CH_ALARM_SMALL;
+        if (small_bad) {
+            alarms |= CH_ALARM_SMALL;
+            s_small_alert_t += dt;
+            if (s_small_alert_t >= 0.3f) {
+                chassis_fault_pause(small_reason);
+                active_stair = false;
+                in_lift_phase = false;
+            }
+        } else if (small_fault) {
+            chassis_fault_pause(small_reason);
+            active_stair = false;
+            in_lift_phase = false;
+        } else {
+            s_small_alert_t = 0.0f;
+        }
+    } else {
+        s_small_alert_t = 0.0f;
+    }
+
     // 4) 前后进度差 + 5) 抬升卡住 + 6) 阶段超时
     if (active_stair &&
         (s_stair_state == CH_STAIR_FRONT_STEP || s_stair_state == CH_STAIR_LIFTING ||
-         s_stair_state == CH_STAIR_LANDING)) {
+         s_stair_state == CH_STAIR_LANDING || s_stair_state == CH_STAIR_DOWN_LIFT ||
+         s_stair_state == CH_STAIR_DOWN_LOWER || s_stair_state == CH_STAIR_DOWN_RELEASE)) {
         s_stair_phase_t += dt;
-        if (s_stair_state == CH_STAIR_LIFTING || s_stair_state == CH_STAIR_LANDING) {
+        if (s_stair_state == CH_STAIR_LIFTING || s_stair_state == CH_STAIR_LANDING ||
+            s_stair_state == CH_STAIR_DOWN_LIFT || s_stair_state == CH_STAIR_DOWN_LOWER) {
             float prog[2];
             for (int i = 0; i < 2; i++) {
                 float den = s_lift_target[i] - s_lift_seg_start[i];
@@ -1217,7 +1481,9 @@ static void chassis_safety_monitor(float dt)
         }
         // 卡住检测: 未到位且误差长时间不减小
         int i0 = 0, i1 = 1;
-        if (s_stair_state == CH_STAIR_FRONT_STEP) i1 = 0;
+        if (s_stair_state == CH_STAIR_FRONT_STEP || s_stair_state == CH_STAIR_DOWN_RELEASE) {
+            i1 = 0; // 这两阶段只有前抬升在动, 后轴保持在 0 不用查卡住
+        }
         for (int i = i0; i <= i1; i++) {
             if (!s_lift_target_valid[i]) continue;
             float err = fabsf(s_lift_target[i] - s_lift_turns[i]);
@@ -1246,8 +1512,8 @@ static void chassis_safety_monitor(float dt)
         }
     }
 
-    // 7) 手动/暂停悬空保持超时(仅告警, 不自动落地)
-    if (s_lift_servo_active && !s_lift_jog_active &&
+    // 7) 手动/暂停悬空保持超时(仅告警, 不自动落地; 自动回零过程中不计)
+    if (s_lift_servo_active && !s_lift_jog_active && s_home_state == CH_HOME_IDLE &&
         (s_lift_turns[0] > 0.2f || s_lift_turns[1] > 0.2f)) {
         s_lift_hold_t += dt;
         if (s_lift_hold_t >= s_cfg.lift_hold_timeout) alarms |= CH_ALARM_HOLD;
@@ -1259,7 +1525,7 @@ static void chassis_safety_monitor(float dt)
     s_alarm_mask = alarms;
     if (newly) {
         ESP_LOGW(TAG, "底盘告警: mask=0x%02lx (温度=%s 保持超时=%s 负载差=%s 进度差=%s "
-                 "卡住=%s 阶段超时=%s 力矩饱和=%s)",
+                 "卡住=%s 阶段超时=%s 小轮=%s 力矩饱和=%s)",
                  (unsigned long)alarms,
                  (alarms & CH_ALARM_TEMP) ? "YES" : "-",
                  (alarms & CH_ALARM_HOLD) ? "YES" : "-",
@@ -1267,6 +1533,7 @@ static void chassis_safety_monitor(float dt)
                  (alarms & CH_ALARM_PROGRESS) ? "YES" : "-",
                  (alarms & CH_ALARM_STALL) ? "YES" : "-",
                  (alarms & CH_ALARM_PHASE_TO) ? "YES" : "-",
+                 (alarms & CH_ALARM_SMALL) ? "YES" : "-",
                  (alarms & CH_ALARM_SAT) ? "YES" : "-");
     }
     s_last_printed_alarm = alarms;
@@ -1293,6 +1560,7 @@ static void chassis_tick(float dt)
     if (!chassis_axes_ready(NULL, 0)) return;
 
     update_lift_feedback();
+    update_small_feedback();
 
     // 急停: 只清本模块状态; dm_link 已经断电/锁存, 需 estop clear.
     if (dm_link_is_estopped()) {
@@ -1307,6 +1575,9 @@ static void chassis_tick(float dt)
         s_bench_active = false;
         s_bench_idx = -1;
         s_paused = false;
+        s_stair_down = false;
+        s_home_state = CH_HOME_IDLE;
+        s_home_bottom[0] = s_home_bottom[1] = false;
         s_lift_target_valid[0] = s_lift_target_valid[1] = false;
         s_alarm_mask = 0;
         s_lift_hold_t = 0.0f;
@@ -1329,6 +1600,9 @@ static void chassis_tick(float dt)
         }
     }
 
+    // 抬升自动回零状态机(先推进状态/零点, 再让下面的 servo 按新状态输出)
+    chassis_home_tick(dt);
+
     // 抬升伺服(无论在哪个模式, 只要抬升轴由本模块伺服就运行)
     update_lift_servo(dt);
 
@@ -1350,6 +1624,11 @@ static void chassis_tick(float dt)
             break;
         case CH_STAIR_CREEP:
             // 阶段2: 全向轮缓慢前移一小段(update_drive 在下面执行斜坡输出)
+            // 每 tick 重写目标: 暂停时 pause 会把 drive_cmd 清 0, resume 后下一 tick 这里自动恢复前移
+            s_drive_cmd[0] = s_creep_vx;
+            s_drive_cmd[1] = 0.0f;
+            s_drive_cmd[2] = 0.0f;
+            s_drive_enabled = true;
             s_creep_t += dt;
             if (s_creep_t >= s_creep_time) {
                 s_drive_cmd[0] = s_drive_cmd[1] = s_drive_cmd[2] = 0.0f;
@@ -1410,6 +1689,88 @@ static void chassis_tick(float dt)
                 s_stair_state = CH_STAIR_DONE;
                 s_mode = CH_MODE_IDLE;
                 ESP_LOGI(TAG, "落地完成(回 H0), 抬升/小轮已失能, 流程结束");
+            }
+            break;
+        /* ---------------- 下台阶全自动流程(上台阶完全倒序) ---------------- */
+        case CH_STAIR_DOWN_LIFT:
+            // 下1: 前后同时收绳到 H_UP(把底盘顶起), 到位后让小轮反转
+            if (lift_at_target()) {
+                s_advance_t = 0.0f;
+                (void)small_set_speed(-(s_cfg.small_speed + s_small_trim[0]),
+                                      -(s_cfg.small_speed + s_small_trim[1]));
+                s_stair_state = CH_STAIR_DOWN_BACK;
+                ESP_LOGI(TAG, "下台阶1到位(H_UP): 小轮反转 %.2fs 把车体从台阶退回",
+                         (double)s_advance_time);
+            }
+            break;
+        case CH_STAIR_DOWN_BACK:
+            // 下2: 小轮反转计时, 到点停小轮并失能, 前后放到 [前=H_FSTEP, 后=0]
+            s_advance_t += dt;
+            (void)small_set_speed(-(s_cfg.small_speed + s_small_trim[0]),
+                                  -(s_cfg.small_speed + s_small_trim[1]));
+            if (s_advance_t >= s_advance_time) {
+                small_stop_and_disable();
+                s_lift_target[0] = s_h_fstep;
+                s_lift_target[1] = 0.0f;
+                s_lift_target_valid[0] = s_lift_target_valid[1] = true;
+                s_lift_integral[0] = s_lift_integral[1] = 0.0f;
+                s_stair_state = CH_STAIR_DOWN_LOWER;
+                lift_mark_phase_start();
+                ESP_LOGI(TAG, "小轮后退到位(%.2fs): 前后放绳到 前 H_FSTEP=%.2f / 后 0 圈",
+                         (double)s_advance_t, (double)s_h_fstep);
+            }
+            break;
+        case CH_STAIR_DOWN_LOWER:
+            // 下3: 前后放绳到 [H_FSTEP, 0], 到位后全向轮以 -creep_vx 后退
+            if (lift_at_target()) {
+                s_creep_t = 0.0f;
+                s_drive_cmd[0] = -s_creep_vx;
+                s_drive_cmd[1] = 0.0f;
+                s_drive_cmd[2] = 0.0f;
+                s_drive_enabled = true;
+                s_stair_state = CH_STAIR_DOWN_CREEP;
+                ESP_LOGI(TAG, "下台阶3到位(前%.2f/后0): 全向轮后退 %.2fs (vx=%+.2f)",
+                         (double)s_h_fstep, (double)s_creep_time, (double)(-s_creep_vx));
+            }
+            break;
+        case CH_STAIR_DOWN_CREEP:
+            // 下4: 全向轮后退计时, 到点失能全向轮, 前组单独放到 0
+            // 同样每 tick 重写目标, 保证暂停/继续后能恢复后退
+            s_drive_cmd[0] = -s_creep_vx;
+            s_drive_cmd[1] = 0.0f;
+            s_drive_cmd[2] = 0.0f;
+            s_drive_enabled = true;
+            s_creep_t += dt;
+            if (s_creep_t >= s_creep_time) {
+                s_drive_cmd[0] = s_drive_cmd[1] = s_drive_cmd[2] = 0.0f;
+                for (int i = 0; i < 4; i++) dm_link_set_target_axis(
+                        (uint8_t)(CHASSIS_AXIS_OMNI_LF + i), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                s_drive_enabled = false;
+                char dmsg[96];
+                (void)dm_link_disable_mask(CHASSIS_OMNI_MASK, dmsg, sizeof(dmsg));
+                s_lift_target[0] = 0.0f;
+                s_lift_target[1] = 0.0f;
+                s_lift_target_valid[0] = s_lift_target_valid[1] = true;
+                s_lift_integral[0] = s_lift_integral[1] = 0.0f;
+                s_stair_state = CH_STAIR_DOWN_RELEASE;
+                lift_mark_phase_start();
+                ESP_LOGI(TAG, "全向轮后退到位(%.2fs): 前抬升单独放绳到 0, 前杆离开台阶",
+                         (double)s_creep_t);
+            }
+            break;
+        case CH_STAIR_DOWN_RELEASE:
+            // 下5: 前抬升回到 0, 落地完成失能
+            if (lift_at_target()) {
+                char msg[160];
+                (void)dm_link_disable_mask((uint16_t)(CHASSIS_LIFT_MASK | CHASSIS_SMALL_MASK),
+                                           msg, sizeof(msg));
+                s_lift_servo_active = false;
+                s_small_active = false;
+                s_lift_target_valid[0] = s_lift_target_valid[1] = false;
+                s_stair_state = CH_STAIR_DONE;
+                s_mode = CH_MODE_IDLE;
+                s_stair_down = false;
+                ESP_LOGI(TAG, "下台阶完成(前杆离台阶并回 H0), 抬升/小轮已失能, 流程结束");
             }
             break;
         default:
@@ -1592,17 +1953,19 @@ static void print_chs_line(void)
 {
     const char *mode = s_mode == CH_MODE_IDLE ? "IDLE" :
                        (s_mode == CH_MODE_DRIVE ? "DRIVE" : "STAIR");
-    printf("CHS,mode=%s,stair=%s,paused=%d,reason=%s,drive=%d,small=%d,estop=%d,"
-           "bench=%d,bench_v=%.3f,servo=%d,jog=%d,alarm=%lu,"
+    printf("CHS,mode=%s,stair=%s,dir=%s,paused=%d,reason=%s,drive=%d,small=%d,estop=%d,"
+           "bench=%d,bench_v=%.3f,servo=%d,jog=%d,home=%d,alarm=%lu,"
            "front=%.3f,rear=%.3f,tf=%d,tr=%d,target_f=%.3f,target_r=%.3f,"
            "hup=%d,hup_f=%.3f,hup_r=%.3f,fstep=%d,fstep_v=%.3f,"
            "hold_t=%.1f,t0=%.1f,t1=%.1f,tq0=%.3f,tq1=%.3f\n",
-           mode, stair_state_name(s_stair_state), s_paused ? 1 : 0,
+           mode, stair_state_name(s_stair_state), s_stair_down ? "DOWN" : "UP",
+           s_paused ? 1 : 0,
            (s_paused && s_pause_reason[0]) ? s_pause_reason : "-",
            s_drive_enabled ? 1 : 0, s_small_active ? 1 : 0,
            dm_link_is_estopped() ? 1 : 0,
            s_bench_active ? s_bench_idx : -1, (double)s_bench_rad_s,
            s_lift_servo_active ? 1 : 0, s_lift_jog_active ? 1 : 0,
+           (int)s_home_state,
            (unsigned long)s_alarm_mask,
            (double)s_lift_turns[0], (double)s_lift_turns[1],
            s_lift_target_valid[0] ? 1 : 0, s_lift_target_valid[1] ? 1 : 0,
@@ -1623,6 +1986,11 @@ static const char *stair_state_name(ch_stair_state_t s)
     case CH_STAIR_LIFTING: return "LIFTING";
     case CH_STAIR_ADVANCING: return "ADVANCING";
     case CH_STAIR_LANDING: return "LANDING";
+    case CH_STAIR_DOWN_LIFT: return "DOWN_LIFT";
+    case CH_STAIR_DOWN_BACK: return "DOWN_BACK";
+    case CH_STAIR_DOWN_LOWER: return "DOWN_LOWER";
+    case CH_STAIR_DOWN_CREEP: return "DOWN_CREEP";
+    case CH_STAIR_DOWN_RELEASE: return "DOWN_RELEASE";
     case CH_STAIR_DONE: return "DONE";
     case CH_STAIR_ESTOP: return "ESTOP";
     default: return "?";
@@ -1691,7 +2059,12 @@ static bool chassis_stair_preflight(char *msg, size_t msg_len)
  *            小轮先 kd=0 无力矩; 全向轮目标清零并失能; 抬升 servo_active=true,
  *            目标[前=H_FSTEP, 后=0]; mode=STAIR; state=FRONT_STEP; 各类计时/分段清零.
  *   成功返回 0, 拒绝返回 1; 失败路径不会留下半启动的运动输出(只有使能/小轮随动状态). */
-static int chassis_stair_start(float creep_time, float creep_vx, float advance_time)
+/* 启动全自动上台阶/下台阶(down=false 上台阶, true 下台阶倒序流程):
+ *   下台阶阶段: DOWN_LIFT(前后收绳到 H_UP) → DOWN_BACK(小轮反转 advance_time) →
+ *               DOWN_LOWER(放绳到 前=H_FSTEP/后=0) → DOWN_CREEP(全向轮 -creep_vx 后退) →
+ *               DOWN_RELEASE(前抬升单独放到 0) → DONE.
+ *   参数校验/前置检查/使能与上台阶共用, 区别只在初始状态和目标. */
+static int chassis_stair_start(bool down, float creep_time, float creep_vx, float advance_time)
 {
     char msg[192];
     if (!chassis_axes_ready(msg, sizeof(msg))) {
@@ -1715,23 +2088,24 @@ static int chassis_stair_start(float creep_time, float creep_vx, float advance_t
         return 1;
     }
     if (creep_time < 0.0f || creep_time > 10.0f) {
-        printf("拒绝: 全向轮前移时长必须在 0~10 秒\n");
+        printf("拒绝: 全向轮前移/后退时长必须在 0~10 秒\n");
         return 1;
     }
     if (creep_vx < -1.0f || creep_vx > 1.0f) {
-        printf("拒绝: 前移 vx 必须在 -1~1\n");
+        printf("拒绝: 前移/后退 vx 必须在 -1~1\n");
         return 1;
     }
     if (advance_time < 0.1f || advance_time > 30.0f) {
-        printf("拒绝: 小轮自动前进时长必须在 0.1~30 秒\n");
+        printf("拒绝: 小轮自动前进/后退时长必须在 0.1~30 秒\n");
         return 1;
     }
-    if (s_stair_state == CH_STAIR_FRONT_STEP || s_stair_state == CH_STAIR_CREEP ||
-        s_stair_state == CH_STAIR_LIFTING || s_stair_state == CH_STAIR_ADVANCING ||
-        s_stair_state == CH_STAIR_LANDING) {
-        printf("拒绝: 一个上台阶流程正在进行(%s)\n", stair_state_name(s_stair_state));
+    if (s_mode == CH_MODE_STAIR &&
+        s_stair_state != CH_STAIR_IDLE && s_stair_state != CH_STAIR_DONE &&
+        s_stair_state != CH_STAIR_ESTOP) {
+        printf("拒绝: 已有台阶流程正在进行(%s)\n", stair_state_name(s_stair_state));
         return 1;
     }
+    lift_home_cancel_hold();
     bench_clear();
     // 阶段1/2 需要全向轮, 因此这里使能全部底盘轴: 全向轮先在 FRONT_STEP 停住,
     // CREEP 才给速度; 小轮目标 0 无力矩自由随动, 到 ADVANCING 才给速度。
@@ -1758,14 +2132,22 @@ static int chassis_stair_start(float creep_time, float creep_vx, float advance_t
     s_drive_enabled = false;
     s_lift_servo_active = true;
     s_lift_jog_active = false;
-    // 阶段1: 前组到 H_FSTEP, 后组保持 0
-    s_lift_target[0] = s_h_fstep;
-    s_lift_target[1] = 0.0f;
+    s_stair_down = down;
+    if (!down) {
+        // 上台阶阶段1: 前组到 H_FSTEP, 后组保持 0
+        s_lift_target[0] = s_h_fstep;
+        s_lift_target[1] = 0.0f;
+        s_stair_state = CH_STAIR_FRONT_STEP;
+    } else {
+        // 下台阶阶段1: 前后同时收绳到 H_UP(把底盘顶起)
+        s_lift_target[0] = s_hup_turns[0];
+        s_lift_target[1] = s_hup_turns[1];
+        s_stair_state = CH_STAIR_DOWN_LIFT;
+    }
     s_lift_target_valid[0] = s_lift_target_valid[1] = true;
     s_lift_integral[0] = s_lift_integral[1] = 0.0f;
     s_lift_arrived_logged[0] = s_lift_arrived_logged[1] = false;
     s_mode = CH_MODE_STAIR;
-    s_stair_state = CH_STAIR_FRONT_STEP;
     s_paused = false;
     s_pause_reason[0] = '\0';
     s_advance_time = advance_time;
@@ -1776,18 +2158,26 @@ static int chassis_stair_start(float creep_time, float creep_vx, float advance_t
     s_settle_t = 0.0f;
     lift_mark_phase_start();
     s_prog_diff_t = 0.0f;
-    ESP_LOGW(TAG, "一键上台阶开始(新流程全自动): 前杆到 H_FSTEP(%.2f) -> 全向轮前移 %.2fs(vx=%+.2f)"
-             " -> 前后同时抬到 H_UP(前%.2f/后%.2f) -> 小轮前进 %.2fs -> 前后同时收杆落地",
-             (double)s_h_fstep, (double)creep_time, (double)creep_vx,
-             (double)s_hup_turns[0], (double)s_hup_turns[1], (double)advance_time);
-    printf("已开始全自动上台阶(新流程); 可 chassis stair pause/resume/stop/confirm\n");
+    if (!down) {
+        ESP_LOGW(TAG, "一键上台阶开始(新流程全自动): 前杆到 H_FSTEP(%.2f) -> 全向轮前移 %.2fs(vx=%+.2f)"
+                 " -> 前后同时抬到 H_UP(前%.2f/后%.2f) -> 小轮前进 %.2fs -> 前后同时收杆落地",
+                 (double)s_h_fstep, (double)creep_time, (double)creep_vx,
+                 (double)s_hup_turns[0], (double)s_hup_turns[1], (double)advance_time);
+        printf("已开始全自动上台阶(新流程); 可 chassis stair pause/resume/stop/confirm\n");
+    } else {
+        ESP_LOGW(TAG, "一键下台阶开始(倒序流程): 前后收绳到 H_UP(%.2f/%.2f) -> 小轮反转 %.2fs"
+                 " -> 放绳到 前%.2f/后0 -> 全向轮后退 %.2fs(vx=%+.2f) -> 前组回 0 落地",
+                 (double)s_hup_turns[0], (double)s_hup_turns[1], (double)advance_time,
+                 (double)s_h_fstep, (double)creep_time, (double)(-creep_vx));
+        printf("已开始全自动下台阶(倒序流程); 可 chassis stair pause/resume/stop/confirm\n");
+    }
     return 0;
 }
 
 static int chassis_stair_pause(bool pause)
 {
     if (s_mode != CH_MODE_STAIR) {
-        printf("当前不在上台阶流程中\n");
+        printf("当前不在台阶流程中\n");
         return 1;
     }
     if (pause) {
@@ -1830,6 +2220,25 @@ static int chassis_stair_pause(bool pause)
         s_lift_target[0] = 0.0f;
         s_lift_target[1] = 0.0f;
         lift_mark_phase_start();
+    } else if (s_pause_state == CH_STAIR_DOWN_LIFT) {
+        s_lift_target[0] = s_hup_turns[0];
+        s_lift_target[1] = s_hup_turns[1];
+        lift_mark_phase_start();
+    } else if (s_pause_state == CH_STAIR_DOWN_BACK) {
+        if (!small_set_speed(-(s_cfg.small_speed + s_small_trim[0]),
+                             -(s_cfg.small_speed + s_small_trim[1]))) {
+            printf("恢复小轮反转速度失败\n");
+        }
+    } else if (s_pause_state == CH_STAIR_DOWN_LOWER) {
+        s_lift_target[0] = s_h_fstep;
+        s_lift_target[1] = 0.0f;
+        lift_mark_phase_start();
+    } else if (s_pause_state == CH_STAIR_DOWN_CREEP) {
+        // DOWN_CREEP 每 tick 会重写 drive_cmd(-creep_vx)
+    } else if (s_pause_state == CH_STAIR_DOWN_RELEASE) {
+        s_lift_target[0] = 0.0f;
+        s_lift_target[1] = 0.0f;
+        lift_mark_phase_start();
     }
     s_lift_integral[0] = s_lift_integral[1] = 0.0f;
     ESP_LOGW(TAG, "台阶流程继续(%s)", stair_state_name(s_pause_state));
@@ -1840,7 +2249,7 @@ static int chassis_stair_pause(bool pause)
 static int chassis_stair_stop(void)
 {
     if (s_mode != CH_MODE_STAIR) {
-        printf("当前不在上台阶流程中\n");
+        printf("当前不在台阶流程中\n");
         return 0;
     }
     s_paused = false;
@@ -1859,9 +2268,46 @@ static int chassis_stair_stop(void)
     s_lift_jog_active = false;
     stair_reset_to_idle();
     s_mode = CH_MODE_IDLE;
-    ESP_LOGW(TAG, "上台阶流程已停止: 小轮停/失能, 抬升保持当前高度");
+    ESP_LOGW(TAG, "台阶流程已停止: 小轮停/失能, 抬升保持当前高度");
     printf("已停止: 抬升保持当前高度(回 H0: chassis lift goto 0 0)\n");
     return 0;
+}
+
+/* 上电静态自检(不使能、不运动): 检查 8 台电机在线/量程/故障/发送健康/温度/急停/H0/示教值,
+ * 输出一行机器可读结果 CHK,ok=... 给 APP 解析并写入日志/报告; 需要动态验证转动请用 bench/台架自测.
+ * 返回 0 表示静态检查全部通过(注意: 不代表 H_UP/H_FSTEP 已示教, 那两项单独列出). */
+static int chassis_selftest(void)
+{
+    char msg[192];
+    if (!chassis_axes_ready(msg, sizeof(msg))) {
+        printf("CHK,ok=0,reason=axes\n%s\n", msg);
+        return 1;
+    }
+    update_lift_feedback();
+    update_small_feedback();
+    int online = 0, ranges = 0, faults = 0, tx_bad = 0;
+    for (uint8_t axis = 0; axis < dm_link_get_axis_count(); axis++) {
+        if (!(CHASSIS_ALL_MASK & (1u << axis))) continue;
+        dm_motor_t m;
+        dm_link_get_status_axis(axis, &m);
+        if (m.online) online++;
+        if (m.ranges_ok) ranges++;
+        if (m.fb_err >= 5) faults++;
+        if (!dm_link_tx_healthy(axis)) tx_bad++;
+    }
+    bool temp_ok = s_lift_temp[0] < s_cfg.lift_temp_limit &&
+                   s_lift_temp[1] < s_cfg.lift_temp_limit;
+    bool estop_ok = !dm_link_is_estopped();
+    bool h0_ok = fabsf(s_lift_turns[0]) <= 0.15f && fabsf(s_lift_turns[1]) <= 0.15f;
+    bool ok = (online == 8) && (ranges == 8) && (faults == 0) && (tx_bad == 0) &&
+              temp_ok && estop_ok;
+    printf("CHK,ok=%d,online=%d/8,ranges=%d/8,faults=%d,tx_bad=%d,temp=%d,estop=%d,"
+           "h0=%d,hup=%d,fstep=%d,hup_f=%.2f,hup_r=%.2f,fstep_v=%.2f,t0=%.0f,t1=%.0f\n",
+           ok ? 1 : 0, online, ranges, faults, tx_bad, temp_ok ? 1 : 0,
+           estop_ok ? 1 : 0, h0_ok ? 1 : 0, s_hup_valid ? 1 : 0,
+           s_h_fstep_valid ? 1 : 0, (double)s_hup_turns[0], (double)s_hup_turns[1],
+           (double)s_h_fstep, (double)s_lift_temp[0], (double)s_lift_temp[1]);
+    return ok ? 0 : 1;
 }
 
 static void print_help(void)
@@ -1881,13 +2327,16 @@ static void print_help(void)
            "  lift teach <f> <r>             示教 H_UP(前后抬底盘圈数, 存 NVS)\n"
            "  lift teachfront <f>            示教 H_FSTEP(阶段1前杆上台阶圈数, 存 NVS)\n"
            "  lift zero                      设当前为抬升零点\n"
+           "  lift home [abort]              自动回零(低速到底堵转判零→回退 home_backoff 圈)\n"
            "  lift status                    查看抬升状态\n"
            "  trim <left> <right>            小轮微调(m/s)\n"
            "  bench <motor 0..7> <rad_s>    单轴台架点动(-1 0 停止; 台架空载)\n"
+           "  selftest                       上电静态自检(不使能/不运动; 输出 CHK 行)\n"
            "  cfg [list]                     查看运行时可配参数(CFG,key,value)\n"
            "  cfg set <key> <value>          改参数(如 omni.max_vx 0.5 / omni.dir 1,1,-1,1)\n"
            "  cfg save | reset [save]        保存 NVS / 恢复默认(可选保存)\n"
            "  stair start <creep_s> <creep_vx> <advance_s>  全自动上台阶新流程\n"
+           "  stair down <creep_s> <creep_vx> <advance_s>   全自动下台阶(上台阶流程倒序)\n"
            "  stair pause|resume|stop|confirm 暂停/继续/停止保持/立即落地\n"
            "  help                           本帮助\n");
 }
@@ -1918,7 +2367,8 @@ void chassis_console(int argc, char **argv)
     bool arm_busy = dm_link_get_group_mask() != 0 ||
                     dm_link_get_group_state() == DM_GROUP_RUNNING;
     bool is_status = (strcmp(sub, "status") == 0 || strcmp(sub, "help") == 0 ||
-                      strcmp(sub, "lift") == 0 || strcmp(sub, "cfg") == 0);
+                      strcmp(sub, "lift") == 0 || strcmp(sub, "cfg") == 0 ||
+                      strcmp(sub, "selftest") == 0);
 
     if (strcmp(sub, "status") == 0) {
         if (!chassis_axes_ready(msg, sizeof(msg))) {
@@ -1965,6 +2415,10 @@ void chassis_console(int argc, char **argv)
      * 防止在运动/伺服中改 kp/限幅/半径导致输出突变.
      * omni.dir 特殊处理为 4 个逗号分隔 ±1; 其它 key 走 cfg_set_float 的数值映射表,
      * 修改后统一 sanitize+apply defaults, 再读回打印实际生效值(经过钳位后的值). */
+    if (strcmp(sub, "selftest") == 0) {
+        (void)chassis_selftest();
+        return;
+    }
     if (strcmp(sub, "cfg") == 0) {
         if (argc < 3 || strcmp(argv[2], "list") == 0) {
             chassis_print_cfg();
@@ -2056,6 +2510,8 @@ void chassis_console(int argc, char **argv)
     }
     if (strcmp(sub, "disable") == 0) {
         bench_clear();
+        s_home_state = CH_HOME_IDLE;
+        s_home_bottom[0] = s_home_bottom[1] = false;
         s_drive_enabled = false;
         s_lift_servo_active = false;
         s_lift_jog_active = false;
@@ -2088,7 +2544,8 @@ void chassis_console(int argc, char **argv)
             (void)chassis_stair_stop();
             return;
         }
-        // 抬升保持当前
+        // 抬升保持当前(如果在自动回零也一并取消, 原地保持)
+        lift_home_cancel_hold();
         if (s_lift_servo_active) {
             s_lift_jog_active = false;
             s_lift_target[0] = s_lift_turns[0];
@@ -2119,7 +2576,11 @@ void chassis_console(int argc, char **argv)
             return;
         }
         if (s_mode == CH_MODE_STAIR) {
-            printf("拒绝: 上台阶流程进行中，先 chassis stair stop\n");
+            printf("拒绝: 台阶流程进行中，先 chassis stair stop\n");
+            return;
+        }
+        if (s_home_state != CH_HOME_IDLE) {
+            printf("拒绝: 抬升自动回零进行中，先 chassis lift home abort 或 chassis stop\n");
             return;
         }
         if (idx < 0 || fabsf(rad) < 1e-4f) {
@@ -2176,7 +2637,11 @@ void chassis_console(int argc, char **argv)
             return;
         }
         if (s_mode == CH_MODE_STAIR) {
-            printf("拒绝: 上台阶流程进行中(全向轮悬空互锁)\n");
+            printf("拒绝: 台阶流程进行中(全向轮悬空互锁)\n");
+            return;
+        }
+        if (s_home_state != CH_HOME_IDLE) {
+            printf("拒绝: 抬升自动回零进行中，先 chassis lift home abort 或 chassis stop\n");
             return;
         }
         bench_clear();
@@ -2220,7 +2685,55 @@ void chassis_console(int argc, char **argv)
             print_lift_status();
             return;
         }
+        if (strcmp(op, "home") == 0) {
+            // 自动回零: 可带 abort 取消; 需要底盘无流程/无 bench/无驱动
+            if (argc >= 4 && strcmp(argv[3], "abort") == 0) {
+                if (s_home_state == CH_HOME_IDLE) {
+                    printf("当前没有自动回零在进行\n");
+                } else {
+                    lift_home_cancel_hold();
+                    printf("抬升自动回零已取消, 保持当前圈数\n");
+                }
+                return;
+            }
+            if (s_mode == CH_MODE_STAIR) {
+                printf("拒绝: 台阶流程进行中，先 chassis stair stop\n");
+                return;
+            }
+            if (s_mode == CH_MODE_DRIVE || s_drive_enabled) {
+                printf("拒绝: 全向轮行驶中，先 chassis stop\n");
+                return;
+            }
+            if (s_bench_active) {
+                printf("拒绝: 台架单轴点动进行中，先 chassis bench -1 0\n");
+                return;
+            }
+            if (dm_link_is_estopped()) {
+                printf("拒绝: 急停锁存中, 先 estop clear\n");
+                return;
+            }
+            if (!s_lift_servo_active && !ensure_mask_enabled(CHASSIS_LIFT_MASK, msg, sizeof(msg))) {
+                printf("抬升使能失败: %s\n", msg);
+                return;
+            }
+            update_lift_feedback();
+            s_lift_servo_active = true;
+            s_mode = CH_MODE_IDLE;
+            s_lift_jog_active = false;
+            s_lift_target_valid[0] = s_lift_target_valid[1] = false;
+            s_home_state = CH_HOME_SEEK;
+            s_home_t = 0.0f;
+            s_home_bottom[0] = s_home_bottom[1] = false;
+            s_home_stall_t[0] = s_home_stall_t[1] = 0.0f;
+            printf("抬升自动回零开始: 方向 %+.0f × %.2f 圈/s, 堵转力矩 %.2f N·m, 回退 %.2f 圈, 超时 %.0fs\n",
+                   (double)s_cfg.lift_home_dir, (double)s_cfg.lift_home_speed,
+                   (double)s_cfg.lift_home_torque, (double)s_cfg.lift_home_backoff,
+                   (double)s_cfg.lift_home_timeout);
+            printf("期间可用 chassis lift home abort 或 chassis stop 取消\n");
+            return;
+        }
         if (strcmp(op, "zero") == 0) {
+            lift_home_cancel_hold();
             update_lift_feedback();
             s_lift_zero_turns[0] = s_lift_raw_turns[0];
             s_lift_zero_turns[1] = s_lift_raw_turns[1];
@@ -2272,8 +2785,12 @@ void chassis_console(int argc, char **argv)
                 return;
             }
             if (s_mode == CH_MODE_STAIR) {
-                printf("拒绝: 上台阶流程进行中\n");
+                printf("拒绝: 台阶流程进行中\n");
                 return;
+            }
+            if (s_home_state != CH_HOME_IDLE) {
+                lift_home_cancel_hold();
+                printf("抬升 jog 接管: 已取消自动回零\n");
             }
             if (fabsf(f) < 1e-4f && fabsf(r) < 1e-4f) {
                 if (s_lift_jog_active) {
@@ -2304,6 +2821,7 @@ void chassis_console(int argc, char **argv)
             if (fabsf(jf) < 1e-4f && fabsf(jr) < 1e-4f && !s_lift_jog_active) {
                 return;
             }
+            lift_home_cancel_hold();
             bench_clear();
             if (!s_lift_servo_active && !ensure_mask_enabled(CHASSIS_LIFT_MASK, msg, sizeof(msg))) {
                 printf("抬升使能失败: %s\n", msg);
@@ -2337,6 +2855,7 @@ void chassis_console(int argc, char **argv)
                 printf("拒绝: 目标圈数必须在 0~%.1f\n", (double)s_cfg.lift_max_turns);
                 return;
             }
+            lift_home_cancel_hold();
             bench_clear();
             if (!s_lift_servo_active && !ensure_mask_enabled(CHASSIS_LIFT_MASK, msg, sizeof(msg))) {
                 printf("抬升使能失败: %s\n", msg);
@@ -2371,9 +2890,10 @@ void chassis_console(int argc, char **argv)
                 return;
             }
             if (s_mode == CH_MODE_STAIR) {
-                printf("拒绝: 上台阶流程进行中\n");
+                printf("拒绝: 台阶流程进行中\n");
                 return;
             }
+            lift_home_cancel_hold();
             bench_clear();
             if (!s_lift_servo_active && !ensure_mask_enabled(CHASSIS_LIFT_MASK, msg, sizeof(msg))) {
                 printf("抬升使能失败: %s\n", msg);
@@ -2396,26 +2916,27 @@ void chassis_console(int argc, char **argv)
     }
     if (strcmp(sub, "stair") == 0) {
         if (argc < 3) {
-            printf("用法: chassis stair start <advance_time>|pause|resume|stop|confirm\n");
+            printf("用法: chassis stair start|down <creep_s> <creep_vx> <advance_s> | pause|resume|stop|confirm\n");
             return;
         }
         const char *op = argv[2];
-        if (strcmp(op, "start") == 0) {
-            float ctime = CH_STAIR_CREEP_TIME;
-            float cvx = CH_STAIR_CREEP_VX;
-            float adv = CH_STAIR_ADVANCE_TIME;
+        if (strcmp(op, "start") == 0 || strcmp(op, "down") == 0) {
+            bool down = (strcmp(op, "down") == 0);
+            float ctime = s_cfg.creep_time;
+            float cvx = s_cfg.creep_vx;
+            float adv = s_cfg.advance_time;
             if (argc == 4 && parse_float(argv[3], &adv)) {
-                // 旧式: stair start <advance_time>, creep 用默认
+                // 旧式: stair start <advance_time>, creep 用当前配置默认
             } else if (argc == 6 &&
                        parse_float(argv[3], &ctime) &&
                        parse_float(argv[4], &cvx) &&
                        parse_float(argv[5], &adv)) {
-                // 新式: stair start <creep_s> <creep_vx> <advance_s>
+                // 新式: stair start|down <creep_s> <creep_vx> <advance_s>
             } else {
-                printf("用法: chassis stair start [<creep_s> <creep_vx>] <advance_s>\n");
+                printf("用法: chassis stair %s [<creep_s> <creep_vx>] <advance_s>\n", op);
                 return;
             }
-            (void)chassis_stair_start(ctime, cvx, adv);
+            (void)chassis_stair_start(down, ctime, cvx, adv);
             return;
         }
         if (strcmp(op, "pause") == 0) {
@@ -2431,17 +2952,30 @@ void chassis_console(int argc, char **argv)
             return;
         }
         if (strcmp(op, "confirm") == 0) {
-            if (s_mode != CH_MODE_STAIR || s_stair_state != CH_STAIR_ADVANCING) {
-                printf("当前不在 ADVANCING 阶段, 无需 confirm\n");
-                return;
-            }
             if (s_paused) {
                 printf("已暂停, 先 resume\n");
                 return;
             }
-            ESP_LOGW(TAG, "人工提前落地确认");
-            stair_enter_landing("人工提前落地");
-            printf("已触发提前落地\n");
+            if (s_mode == CH_MODE_STAIR && s_stair_state == CH_STAIR_ADVANCING) {
+                ESP_LOGW(TAG, "人工提前落地确认");
+                stair_enter_landing("人工提前落地");
+                printf("已触发提前落地\n");
+                return;
+            }
+            if (s_mode == CH_MODE_STAIR && s_stair_state == CH_STAIR_DOWN_BACK) {
+                // 下台阶倒序: 小轮后退可人工提前结束 → 直接进入 DOWN_LOWER(放绳到 H_FSTEP/0)
+                ESP_LOGW(TAG, "人工提前结束小轮后退");
+                small_stop_and_disable();
+                s_lift_target[0] = s_h_fstep;
+                s_lift_target[1] = 0.0f;
+                s_lift_target_valid[0] = s_lift_target_valid[1] = true;
+                s_lift_integral[0] = s_lift_integral[1] = 0.0f;
+                s_stair_state = CH_STAIR_DOWN_LOWER;
+                lift_mark_phase_start();
+                printf("已结束小轮后退, 进入 DOWN_LOWER\n");
+                return;
+            }
+            printf("当前阶段无需 confirm(仅 ADVANCING / DOWN_BACK 可用)\n");
             return;
         }
         printf("未知 stair 子命令: %s\n", op);
