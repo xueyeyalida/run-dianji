@@ -1,3 +1,9 @@
+/*
+ * telemetry.c — TEL2 遥测任务(默认关闭, log on/off 控制)
+ * 编写/修改日期:
+ *   2026-12-23 首版 200Hz 单轴/多轴遥测; 2026-12-26 多轴 TEL2(f59ec36)
+ *   2027-01-02 频率可配 telemetry_set_rate_hz + 临界区保护 + 底盘默认 30Hz(0b17db0)
+ */
 #include "telemetry.h"
 #include "dm_link.h"
 

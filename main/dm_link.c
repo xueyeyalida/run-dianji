@@ -1,3 +1,10 @@
+/*
+ * dm_link.c — CAN 多轴链路(达妙 MIT/速度模式)
+ * 编写/修改日期:
+ *   2026-12-22 首版; 2026-12-24~2026-12-28 多轴/组控制/安全/重探测/回滚迭代;
+ *   2027-01-02 底盘适配: 按轴 ctrl_mode(速度模式3)、12 轴、掩码使能/失能、单轴目标、
+ *              按轴实际速度上限 dm_link_set_axis_spin_limit()(b0d32ee / decc498)
+ */
 #include "dm_link.h"
 #include "twai_bus.h"
 

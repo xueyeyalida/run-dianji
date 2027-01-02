@@ -1,3 +1,7 @@
+/*
+ * main.c — T-0008 主程序入口
+ * 编写/修改日期: 2026-12-22 首版; 2027-01-02 CHASSIS_ONLY 纯底盘初始化与底盘遥测 30Hz(0b17db0)
+ */
 #include <stdio.h>
 #include "esp_log.h"
 #include "esp_console.h"
