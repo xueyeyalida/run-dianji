@@ -1,16 +1,60 @@
 /*
  * 底盘控制模块(占位参数版, 安全优先).
  *
- * 控制模式:
- *   - 4 个全向轮: 达妙原生速度模式 (CTRL_MODE=3, 控制帧 0x200+ESC_ID, float v_des rad/s);
- *   - 2 个抬升 + 2 个后置小轮: MIT 模式 (CTRL_MODE=1, kp=0 + kd 速度型; 抬升位置环由
- *     本模块外环 P+I 算 v_des, 小轮直接给 v_des).
+ * ============================== 一、轴分配 ==============================
+ * CHASSIS_ONLY=1(默认, 只做底盘)时共 8 轴, 轴号固定:
+ *   0 全向轮·左前(LF)   1 全向轮·右前(RF)
+ *   2 全向轮·左后(LR)   3 全向轮·右后(RR)
+ *   4 前抬升            5 后抬升
+ *   6 左后小轮          7 右后小轮
+ * CHASSIS_ONLY=0 时机械臂占 0-3, 上述 8 轴整体平移到 4-11(宏 CHASSIS_AXIS_* 已处理).
+ * 本模块的所有轴操作都通过 CHASSIS_*_MASK 掩码, 只动底盘轴, 不碰机械臂轴.
  *
- * 机械/电气参数全部集中在下面的宏里; 当前值是讨论阶段的占位默认值, 
- * 上实车前必须按实物测量和台架测试逐项标定, 尤其是: 
- *   - 全向轮运动学系数(轮半径, 轮心位置, 安装角, 方向); 
- *   - 抬升/小轮最大速度, 增益, 力矩/温度限制; 
- *   - 小轮前进速度与自动前进时长.
+ * ============================== 二、控制模式 ============================
+ *   - 全向轮(0-3): 达妙原生速度模式 CTRL_MODE=3, 控制帧 0x200+ESC_ID,
+ *     D[0..3] = float v_des(rad/s). 本模块给的是“轮线速度(m/s) → /半径 → ×方向符号”.
+ *   - 抬升(4-5) + 小轮(6-7): MIT 模式 CTRL_MODE=1, 固定 kp=0 + kd 速度型:
+ *       · 抬升: 位置环不在电机里做, 而是本模块 100Hz 外环 P+I 算 v_des(圈/s),
+ *         再 ×2π 交给 MIT 速度伺服; kd 只负责速度环阻尼, 不用 t_ff 前馈.
+ *       · 小轮: 平时使能但目标 0/kd=0(输出力矩 0, 自由随动), 只在 ADVANCING 给 v_des;
+ *         停轮后立即失能(断使能)让滚轮真正随动.
+ *
+ * ============================== 三、上台阶流程 ==========================
+ * 阶段顺序: FRONT_STEP → CREEP → LIFTING → ADVANCING → LANDING → DONE
+ *   1. FRONT_STEP: 只前抬升收绳到 H_FSTEP(前杆搭上台阶), 后抬升保持 0, 全向轮停止,
+ *                  车体仍停在全向轮上.
+ *   2. CREEP:      全向轮以 creep_vx 缓慢前移 creep_time 秒, 把车体送到台阶边.
+ *   3. LIFTING:    全向轮失能悬空, 前后抬升同时收绳到示教的 H_UP(前/后各自圈数),
+ *                  到位后稳定 lift.settle_s 秒.
+ *   4. ADVANCING:  后置小轮使能, 以 stair.speed(+trim) 前进 advance_time 秒, 到点停轮失能.
+ *   5. LANDING:    前后抬升同时放绳回 H0(0,0), 到位后抬升/小轮失能, DONE.
+ * 中途支持 pause(保持当前高度)/resume/stop(停止保持)/confirm(立即落地)/急停.
+ *
+ * ============================== 四、安全保护 ============================
+ *   - 上台阶前置检查: H_UP/H_FSTEP 已示教, 抬升实际在 H0, 8 轴在线/量程已确认/无故障/
+ *     发送健康, 抬升温度正常; 全部通过才允许 stair start.
+ *   - 阶段中 100Hz 安全监测: 前后进度差、前后力矩差、单轴力矩饱和、抬升卡住无进展、
+ *     阶段超时、抬升过温; 触发后自动“暂停并保持当前高度”, 在 CHS 的 paused/reason/
+ *     alarm 中给出原因, 排查后可 resume 或 stop, 不会继续硬顶.
+ *   - 手动 jog / bench 抬升轴受 [0, lift.max_turns] 软限位; 伺服输出也做同样钳位.
+ *   - 行驶指令超时: chassis drive 超过 drive.timeout 未刷新 → 目标清 0 自动减速停车
+ *     (APP 实测模式每 0.15s 重发保活).
+ *   - 急停: dm_link 锁存后本模块清空所有输出/目标/bench 状态, 只能 estop clear 后恢复.
+ *
+ * ============================== 五、参数与状态 ==========================
+ *   - 顶部宏是“出厂占位默认值”; 运行参数集中在 ch_cfg_t s_cfg, 可用 chassis cfg 在线改,
+ *     chassis cfg save 存到 NVS 命名空间 "chassis" 的 "cfg" 键(带 magic/version/size 校验),
+ *     H_UP/H_FSTEP 仍分别存 "hup"/"fstep" 键(向后兼容). 上电加载后做范围钳位.
+ *   - chassis status 末尾输出一行机器可读 CHS: CHS,key=value,... 给 APP 解析;
+ *     中文行仅保留给人工看, 改格式不影响 APP 的结构化解析.
+ *   - 控制台命令见 print_help(); 指令在 console 任务里改状态, 实际输出在 100Hz 底盘任务.
+ *
+ * 注意: 当前默认几何/速度/增益/阈值都是讨论阶段的占位值, 上实车前必须按实物测量和
+ * 台架测试逐项标定, 尤其是:
+ *   - 全向轮运动学(半径, 轮心半距, 安装角/方向 omni.dir, 单轮限速);
+ *   - 抬升外环 P/I 与 MIT kd、最大速度/圈数、软限位;
+ *   - 小轮半径/速度/kd 与自动前进时长;
+ *   - 保护阈值: 过温/负载差/进度差/卡住超时/阶段超时/行驶超时.
  */
 #include "chassis.h"
 #include "dm_link.h"
@@ -33,8 +77,14 @@
 
 static const char *TAG = "chassis";
 
-/* ======================= 占位参数(上实车前标定) ======================= */
-// 全向轮
+/* ======================= 占位参数(上实车前标定) =======================
+ * 这些宏只在两处使用:
+ *   1) 初始化 s_cfg / chassis_reset_defaults() 的默认值;
+ *   2) 作为 cfg key 无 NVS 记录时的兜底.
+ * 运行时逻辑一律读 s_cfg.<字段>, 不再直接引用这里的宏, 所以可以在线改参.
+ * 单位约定: 长度 m, 速度 m/s, 角速度 rad/s, 圈/秒 turns/s, 增益见各注释.
+ * ====================================================================== */
+// 全向轮(速度模式)
 #define CH_OMNI_RADIUS_M        0.076f   // 轮半径 m
 #define CH_OMNI_HALF_L          0.25f    // 轮心到几何中心纵向半距 m
 #define CH_OMNI_HALF_W          0.22f    // 轮心到几何中心横向半距 m
@@ -84,11 +134,54 @@ static const float s_omni_dir_default[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 #define CH_STAIR_CREEP_TIME     1.0f     // 默认前杆上台后全向轮前移时长 s
 #define CH_STAIR_CREEP_VX       0.35f    // 默认前移 vx (归一化 -1..1)
 
-/* ====================== 运行时可配参数(NVS 保存) ====================== */
+/* ====================== 运行时可配参数(NVS 保存) ======================
+ * 设计目的:
+ *   - APP 参数页 / 标定向导 / 台架调试可实时下发参数, 不用每次改宏重新编译烧录;
+ *   - 整块结构体一次写入 NVS("chassis"/"cfg"), 带 magic/version/size 校验;
+ *   - 字段增删必须升 CH_CFG_VERSION, 旧版本 NVS 会被忽略并回退默认值;
+ *   - 每个字段都对应一个 chassis cfg key(见 cfg_get_float/cfg_set_float), 也对应下面范围钳位.
+ *
+ * 字段含义/单位:
+ *   全向轮:
+ *     omni_radius     轮半径(m), 轮线速度 m/s ↔ 电机 rad/s 的换算系数
+ *     omni_half_l/w   轮心到几何中心的纵/横半距(m), 只影响自转项 k=(half_l+half_w)*0.7071
+ *     omni_max_vx/vy  车体最大前后/左右速度(m/s), 归一化指令 ±1 映射到该值
+ *     omni_max_w      车体最大自转角速度(rad/s), 归一化 w ±1 映射到该值
+ *     omni_max_wheel  单轮最大线速度(m/s), 逆解叠加后逐轮再做一次限幅
+ *     omni_accel      轮速斜坡加速度(m/s^2), 防止指令突变打滑/过流
+ *     omni_dir[4]     四轮方向符号 ±1(左前/右前/左后/右后), 不改接线只改符号即可纠向
+ *   抬升:
+ *     lift_max_turns  最大累计圈数(软限位 [0, max]); 由 H_UP/H_FSTEP 示教决定, 留余量
+ *     lift_speed      正常伺服/回放最大速度(turns/s), 同时限制 P+I 输出
+ *     lift_jog_speed  手动 jog 最大速度(turns/s)
+ *     lift_kp/ki      位置外环 P( (turns/s)/turn )、I( (turns/s^2)/turn ); 积分限幅 ±4
+ *     lift_kd         MIT 速度环阻尼 kd(kp=0), 越大越硬/电流越大
+ *     lift_arrive_tol 到位容差(turn), 两轴都进入容差才算 lift_at_target()
+ *     lift_settle_s   LIFTING 到位后保持稳定时间(s), 防止还在晃就放小轮
+ *     lift_sync_warn  前后圈数差提示阈值(turn), 仅用于状态/APP 提示
+ *     lift_progress_diff  同时抬升/落地时前后进度差阈值(0~1), 超过则暂停保持
+ *     lift_load_diff  前后抬升力矩差阈值(N·m), 超过 0.4s 暂停保持
+ *     lift_load_frac  单轴 |torque| > frac * t_max 判为饱和(0~1), 持续 0.25s 暂停
+ *     lift_temp_limit 抬升 MOS/线圈温度保护阈值(°C), 流程中触发暂停保持
+ *     lift_hold_timeout 手动/暂停悬空保持超时(s), 超时只告警不自动落地
+ *     lift_stall_timeout 未到位且误差长时间不减小(turn 不降 0.01)判卡住(s)
+ *     lift_phase_timeout FRONT_STEP/LIFTING/LANDING 单阶段最长允许时间(s)
+ *   小轮:
+ *     small_radius    小轮半径(m), m/s ↔ rad/s
+ *     small_speed     ADVANCING 默认前进速度(m/s); 同一 key 在 APP 叫 stair.speed
+ *     small_max_rads  小轮角速度限幅(rad/s)
+ *     small_kd        小轮 MIT 速度环 kd(kp=0)
+ *     small_diff_warn 小轮左右速度差告警阈值(m/s), 仅保存/回显
+ *     small_cur_warn  小轮等效电流告警阈值(A), 仅保存/回显
+ *   上台阶默认值(可被 stair start 三个参数覆盖):
+ *     creep_time / creep_vx / advance_time
+ *   行驶:
+ *     drive_timeout   drive 指令失联超时(s), 0.5s 未刷新自动清目标减速停车
+ * ====================================================================== */
 typedef struct {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t size;
+    uint32_t magic;       // CH_CFG_MAGIC, 判断 NVS 里是否为本模块参数结构
+    uint16_t version;     // CH_CFG_VERSION, 结构布局版本
+    uint16_t size;        // sizeof(ch_cfg_t), 防止结构体大小变化读到旧数据
     // 全向轮
     float omni_radius, omni_half_l, omni_half_w;
     float omni_max_vx, omni_max_vy, omni_max_w, omni_max_wheel, omni_accel;
@@ -133,56 +226,71 @@ static ch_cfg_t s_cfg = {
     .advance_time = CH_STAIR_ADVANCE_TIME, .drive_timeout = CH_DRIVE_TIMEOUT_S,
 };
 
-/* ============================== 内部状态 =============================== */
+/* ============================== 内部状态 ===============================
+ * 状态全部是 chassis.c 内的文件级 static 变量, 只有 chassis 任务(100Hz)、console 命令任务、
+ * 以及机械臂互斥查询 chassis_is_active() 访问; 不加锁(与工程现有 dm_link 用法一致),
+ * 设计原则: 命令只写“期望状态/标志”, 电机目标统一在 chassis_tick 里每 10ms 重发.
+ * ====================================================================== */
 typedef enum {
-    CH_MODE_IDLE = 0,
-    CH_MODE_DRIVE,
-    CH_MODE_STAIR,
+    CH_MODE_IDLE = 0,   // 空闲/纯抬升伺服/台架点动(互不干扰, 看各自 active 标志)
+    CH_MODE_DRIVE,      // 全向轮行驶: 允许 drive, 受驱动超时保护, 拒绝 stair start
+    CH_MODE_STAIR,      // 上台阶状态机运行中: 全向轮互锁, 只由状态机写目标
 } ch_mode_t;
 
 typedef enum {
-    CH_STAIR_IDLE = 0,
-    CH_STAIR_FRONT_STEP,   // 阶段1: 前电机单独收线, 前杆上台阶 (车体仍在全向轮上)
-    CH_STAIR_CREEP,        // 阶段2: 全向轮缓慢前移一小段
-    CH_STAIR_LIFTING,      // 阶段3: 前后电机同时收线抬底盘到 H_UP
-    CH_STAIR_ADVANCING,    // 阶段4: 后置小轮前进
-    CH_STAIR_LANDING,      // 阶段5: 前后同时收杆落地(回 H0)
-    CH_STAIR_DONE,
-    CH_STAIR_ESTOP,
+    CH_STAIR_IDLE = 0,     // 未开始, 也没有暂停保持
+    CH_STAIR_FRONT_STEP,   // 阶段1: 前抬升单独收线到 H_FSTEP(前杆上台阶), 后抬升保持 0, 车体仍在地面
+    CH_STAIR_CREEP,        // 阶段2: 四全向轮以 creep_vx 前移 creep_time 秒, 把车体靠到台阶
+    CH_STAIR_LIFTING,      // 阶段3: 四全向轮失能悬空, 前后抬升同时收线到各自 H_UP, 到位稳定 settle_s
+    CH_STAIR_ADVANCING,    // 阶段4: 后置小轮使能前进 advance_time 秒, 抬升保持 H_UP
+    CH_STAIR_LANDING,      // 阶段5: 前后抬升同时放绳回 H0(0,0), 落地后抬升/小轮失能
+    CH_STAIR_DONE,         // 流程正常完成(等待下一次 start)
+    CH_STAIR_ESTOP,        // 急停锁存或流程中抬升离线/失能/故障强制中止
 } ch_stair_state_t;
 
 static bool s_task_started = false;
 static ch_mode_t s_mode = CH_MODE_IDLE;
 
-/* 全向轮 */
-static float s_drive_cmd[3] = {0.0f, 0.0f, 0.0f};  // 归一化 vx, vy, w
+/* 全向轮: 命令层只保存归一化矢量 s_drive_cmd, 任务层每 tick 逆解+斜坡得到 s_wheel_cmd_mps */
+static float s_drive_cmd[3] = {0.0f, 0.0f, 0.0f};  // 归一化 vx, vy, w (-1..1)
 static float s_wheel_cmd_mps[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // 斜坡后的轮线速度目标 m/s
-static bool s_drive_enabled = false;
+static bool s_drive_enabled = false;               // 全向轮是否由本模块输出(速度模式使能)
 
-/* 抬升 */
+/* 抬升:
+ *   raw_turns = 上电以来按 p_max 回绕展开的绝对累计圈数, 只增/减不跳变;
+ *   turns     = raw_turns - zero_turns, 所有示教、目标、软限位都用它;
+ *   target    + target_valid 决定是否走外环位置伺服; jog 时对应轴 target_valid=false;
+ *   integral  = 位置外环积分项, 限幅 ±4 防积分饱和; 到位或 jog/pause 时清零/衰减;
+ *   servo_active = 抬升轴已使能并由本模块每 tick 下发目标(无论伺服还是 jog 都要为 true).
+ */
 static float s_lift_raw_turns[2] = {0.0f, 0.0f};   // 上电以来累计的未偏移圈数
 static float s_lift_zero_turns[2] = {0.0f, 0.0f};  // 设零时的 raw 基准
-static float s_lift_last_pos[2] = {0.0f, 0.0f};
-static bool s_lift_has_last[2] = {false, false};
+static float s_lift_last_pos[2] = {0.0f, 0.0f};    // 上次单圈反馈 pos(rad), 用于算回绕差
+static bool s_lift_has_last[2] = {false, false};   // 是否已有上次反馈(首帧只记录不计增量)
 static float s_lift_turns[2] = {0.0f, 0.0f};       // 相对零点的当前圈数
 static float s_lift_target[2] = {0.0f, 0.0f};      // 相对零点的目标圈数
 static bool s_lift_target_valid[2] = {false, false};
 static float s_lift_integral[2] = {0.0f, 0.0f};
-static bool s_lift_jog_active = false;
-static float s_lift_jog_speed[2] = {0.0f, 0.0f};   // 圈/s
+static bool s_lift_jog_active = false;             // 手动 jog 模式(速度直通, 不走位置环)
+static float s_lift_jog_speed[2] = {0.0f, 0.0f};   // jog 速度 圈/s, 正=收绳抬升
 static bool s_lift_servo_active = false;           // 抬升轴使能且由本模块伺服
-static bool s_lift_arrived_logged[2] = {false, false};
-static float s_hup_turns[2] = {0.0f, 0.0f};
+static bool s_lift_arrived_logged[2] = {false, false}; // 到位日志只打一次
+static float s_hup_turns[2] = {0.0f, 0.0f};        // 示教 H_UP: 前后抬底盘到位圈数(存 NVS)
 static bool s_hup_valid = false;
-static float s_h_fstep = 0.0f;          // 阶段1: 前杆上台阶(只前抬升)圈数
+static float s_h_fstep = 0.0f;          // 阶段1: 前杆上台阶(只前抬升)圈数(存 NVS)
 static bool s_h_fstep_valid = false;
 
-/* 小轮 */
-static float s_small_trim[2] = {0.0f, 0.0f};       // m/s 微调
-static float s_small_speed_mps[2] = {0.0f, 0.0f};
-static bool s_small_active = false;
+/* 小轮: trim 是用户在爬台阶页 +/- 的左右微调(m/s), 叠加到 stair.speed 上 */
+static float s_small_trim[2] = {0.0f, 0.0f};       // m/s 微调(左, 右)
+static float s_small_speed_mps[2] = {0.0f, 0.0f};  // 最近一次下发给小轮的目标 m/s
+static bool s_small_active = false;                // ADVANCING 阶段 true; 使能但零力矩时为 false
 
-/* 上台阶状态机 */
+/* 上台阶状态机:
+ *   s_mode==CH_MODE_STAIR 表示流程占用中(含暂停); s_stair_state 给出当前阶段;
+ *   s_paused 时保存 s_pause_state 以便 resume 恢复原阶段;
+ *   s_advance_t/s_creep_t/s_settle_t 分别是 ADVANCING/CREEP/LIFTING 到位稳定的计时器.
+ *   三个时长默认取 s_cfg, stair start 的参数会覆盖本次运行的 s_creep_time/s_creep_vx/s_advance_time.
+ */
 static ch_stair_state_t s_stair_state = CH_STAIR_IDLE;
 static bool s_paused = false;
 static float s_advance_time = CH_STAIR_ADVANCE_TIME;
@@ -191,14 +299,20 @@ static float s_settle_t = 0.0f;
 static float s_creep_time = CH_STAIR_CREEP_TIME;
 static float s_creep_vx = CH_STAIR_CREEP_VX;
 static float s_creep_t = 0.0f;
-static ch_stair_state_t s_pause_state = CH_STAIR_IDLE;
+static ch_stair_state_t s_pause_state = CH_STAIR_IDLE; // 暂停前所处阶段(resume 用)
 
-/* 单轴台架测试（chassis bench <motor 0..7> <rad_s>）：只在该轴输出小速度 */
+/* 单轴台架测试(chassis bench <motor 0..7> <rad_s>):
+ *   idx 用 APP 习惯的 0..7 编号(0-3 全向轮, 4-5 抬升, 6-7 小轮), 内部经 bench_axis_of() 映射到轴号;
+ *   bench_active 时 chassis_tick 每 10ms 只给该轴下发目标, 其它运动输出在命令入口已停止;
+ *   bench_clear() 会先把该轴目标清零再清标志, 防止停止后还保持上一次速度.
+ */
 static bool s_bench_active = false;
 static int s_bench_idx = -1;
 static float s_bench_rad_s = 0.0f;
 
-/* 最近一次状态快照(避免在命令里重复读) */
+/* 最近一次状态快照(update_lift_feedback 每 tick 刷新, 命令/打印/安全监测直接读):
+ *   s_lift_torque = 反馈力矩(N·m), s_lift_temp = MOS/线圈较高温度(°C),
+ *   s_lift_online/fault = 在线与 fb_err>=5 故障快照. */
 static bool s_axes_ok_cache = false;
 static bool s_lift_online[2] = {false, false};
 static bool s_lift_fault[2] = {false, false};
@@ -207,29 +321,34 @@ static float s_lift_torque[2] = {0.0f, 0.0f};
 static float s_lift_temp[2] = {0.0f, 0.0f};
 static uint8_t s_lift_fb_err[2] = {0, 0};
 
-/* 安全保护/监测状态 */
-#define CH_ALARM_TEMP      (1u << 0)
-#define CH_ALARM_HOLD      (1u << 1)
-#define CH_ALARM_LOAD_DIFF (1u << 2)
-#define CH_ALARM_PROGRESS  (1u << 3)
-#define CH_ALARM_STALL     (1u << 4)
-#define CH_ALARM_PHASE_TO  (1u << 5)
-#define CH_ALARM_SMALL     (1u << 6)
-#define CH_ALARM_SAT       (1u << 7)
+/* 安全保护/监测状态:
+ *   s_alarm_mask 是“实时告警位图”, 每 tick 由 chassis_safety_monitor() 重新计算并写入 CHS 的 alarm=;
+ *   各 *_t 是持续时间计时器(消抖: 条件需持续一小段才触发保护, 避免瞬时噪声误停);
+ *   s_pause_reason 是最近一次暂停原因(手动或保护触发), 暂停时随 CHS 的 reason= 上报.
+ *   告警位定义与 APP _chassis_alerts() 中的 bits 表一一对应(新增位只追加不改旧位).
+ */
+#define CH_ALARM_TEMP      (1u << 0)   // 抬升 MOS/线圈温度 >= alarms.lift_temp
+#define CH_ALARM_HOLD      (1u << 1)   // 悬空保持时间 >= alarms.hold_timeout(只告警)
+#define CH_ALARM_LOAD_DIFF (1u << 2)   // 前后抬升力矩差 > alarms.lift_load_diff
+#define CH_ALARM_PROGRESS  (1u << 3)   // LIFTING/LANDING 前后进度差 > alarms.progress_diff
+#define CH_ALARM_STALL     (1u << 4)   // 抬升未到位且 lift.stall_timeout 内无进展
+#define CH_ALARM_PHASE_TO  (1u << 5)   // 抬升/落地阶段耗时 >= lift.phase_timeout
+#define CH_ALARM_SMALL     (1u << 6)   // 小轮告警(预留, 当前固件未置位)
+#define CH_ALARM_SAT       (1u << 7)   // 单轴 |torque| > lift.load_frac * t_max 且持续 0.25s
 static uint32_t s_alarm_mask = 0;
-static int64_t s_drive_last_us = 0;      // 最近一次收到 chassis drive 的时间
-static bool s_drive_timeout_warned = false;
-static float s_lift_hold_t = 0.0f;       // 手动/保持状态悬空累计时间
-static float s_stair_phase_t = 0.0f;     // 当前抬升/落地阶段已耗时
-static float s_lift_seg_start[2] = {0.0f, 0.0f}; // 进入 LIFTING/LANDING 时的起始圈数
-static float s_lift_stall_t[2] = {0.0f, 0.0f};
-static float s_lift_err_ref[2] = {0.0f, 0.0f};
-static float s_load_diff_t = 0.0f;
-static float s_sat_t[2] = {0.0f, 0.0f};
-static char s_pause_reason[48] = "";
-static bool s_prev_paused = false;
-static uint32_t s_last_printed_alarm = 0;
-static float s_prog_diff_t = 0.0f;
+static int64_t s_drive_last_us = 0;      // 最近一次收到 chassis drive 的 esp_timer 微秒时间
+static bool s_drive_timeout_warned = false; // 同一次失联只报一次日志
+static float s_lift_hold_t = 0.0f;       // 非 jog 伺服且抬升>0.2 圈时的累计悬空时间(s)
+static float s_stair_phase_t = 0.0f;     // FRONT_STEP/LIFTING/LANDING 当前阶段已耗时(s)
+static float s_lift_seg_start[2] = {0.0f, 0.0f}; // 进入 LIFTING/LANDING 时的起始圈数(算进度)
+static float s_lift_stall_t[2] = {0.0f, 0.0f};   // 单轴误差长时间不减小计时(s)
+static float s_lift_err_ref[2] = {0.0f, 0.0f};   // 单轴参考误差(上次显著减小后的误差)
+static float s_load_diff_t = 0.0f;       // 力矩差超限持续时间(s)
+static float s_sat_t[2] = {0.0f, 0.0f};  // 单轴力矩饱和持续时间(s)
+static char s_pause_reason[48] = "";     // 暂停原因(UTF-8 中文, 无逗号, 直接进 CHS)
+static bool s_prev_paused = false;       // 预留
+static uint32_t s_last_printed_alarm = 0; // 预留/调试
+static float s_prog_diff_t = 0.0f;       // 进度差超限持续时间(s)
 
 static const char *stair_state_name(ch_stair_state_t s);
 static void bench_clear(void);
@@ -260,7 +379,13 @@ static bool chassis_axes_ready(char *msg, size_t msg_len)
     return ok;
 }
 
-/* ============================ NVS: H_UP ================================ */
+/* ============================ NVS: H_UP ================================
+ * NVS 命名空间 "chassis"(和 APP 的设置文件无关, 存在 ESP32 flash 里):
+ *   "hup"   : float[2] {前圈数, 后圈数}, lift teach 写入; 上电加载为 H_UP.
+ *   "fstep" : float    前杆上台阶圈数, lift teachfront 写入; 上电加载为 H_FSTEP.
+ *   "cfg"   : ch_cfg_t 运行时参数, chassis cfg save 写入, 见下面参数管理.
+ * 读取时校验 blob 长度和 isfinite; 数据缺失/损坏时不置 valid 标志, 对应流程会被拒绝.
+ * ====================================================================== */
 static void chassis_load_hup(void)
 {
     nvs_handle_t h;
@@ -323,7 +448,17 @@ static void chassis_save_hup(void)
     }
 }
 
-/* ========================= 运行时可配参数管理 ========================== */
+/* ========================= 运行时可配参数管理 ==========================
+ * 参数生命周期:
+ *   1) 上电 chassis_init() → chassis_load_cfg(): 读 NVS "cfg", 校验后 sanitize 并应用;
+ *      没读到/校验失败则用静态初始化 s_cfg(= 顶部宏默认值);
+ *   2) chassis cfg set <key> <value>: 只改 RAM 里的 s_cfg, 立刻生效(下次 tick 用新值);
+ *      set 前检查 busy(上台阶/驱动/抬升伺服/bench 进行中一律拒绝, 防止运行中改增益/限幅);
+ *   3) chassis cfg save: 把 s_cfg 整块写入 NVS 并 commit;
+ *   4) chassis cfg reset [save]: 恢复宏默认, 可选同时写 NVS;
+ *   5) chassis cfg list(默认): 按 CFG,key,value 行逐条打印当前 RAM 值.
+ * cfg_get_float/cfg_set_float 是 key ↔ 字段的映射表; 新增字段时这三处(表/print/结构体)要同步.
+ * ====================================================================== */
 static void chassis_reset_defaults(void)
 {
     ch_cfg_t d = {
@@ -559,7 +694,17 @@ static void chassis_print_cfg(void)
     printf("CFG,drive.timeout,%.3f\n", (double)s_cfg.drive_timeout);
 }
 
-/* ========================= 抬升反馈展开计数 ============================ */
+/* ========================= 抬升反馈展开计数 ============================
+ * 达妙 MIT 反馈的 pos 是 [-p_max, +p_max] rad 的单圈值, 而抬升绳要累计多圈示教/回放.
+ * 这里每 tick 对前/后抬升轴做“回绕展开”:
+ *   delta = 本次 pos - 上次 pos;
+ *   delta > +p_max 说明正向跨过 +p_max 回绕到 -p_max → delta -= 2*p_max;
+ *   delta < -p_max 说明反向跨过 -p_max 回绕到 +p_max → delta += 2*p_max;
+ *   raw_turns += delta / 2π; turns = raw_turns - zero_turns.
+ * 首帧/离线/故障时不累加, 只重置 has_last, 重新在线后从新位置继续计数(不会产生假跳变).
+ * 同时刷新 s_lift_online/fault/torque/temp/vel 快照给安全监测和状态输出使用.
+ * 注意: 设零(lift zero)只改 zero_turns, 不改 raw_turns.
+ * ====================================================================== */
 static void update_lift_feedback(void)
 {
     for (int i = 0; i < 2; i++) {
@@ -591,7 +736,14 @@ static void update_lift_feedback(void)
     }
 }
 
-/* ============================== 全向轮 ================================ */
+/* ============================== 全向轮 ================================
+ * 指令链: chassis drive 归一化 vx/vy/w → s_drive_cmd → omni_inverse() 得四轮线速度目标
+ *         → update_drive() 逐轮按 omni.accel 做斜坡 + 单轮限幅 → 速度模式 v_des(rad/s).
+ * 逆解目前是四角全向轮 X 型占位公式(不是实车标定公式):
+ *   输出各含 vx/vy 贡献和自转贡献 k*w, k=(half_l+half_w)*0.7071;
+ *   如果实车装向不同, 优先不改公式, 用 omni.dir 的 ±1 纠正单轮方向/布局.
+ * 抬底盘(LIFTING/ADVANCING/LANDING)前会失能全向轮(悬空互锁), 避免车体被顶起后轮子空转/打架.
+ * ====================================================================== */
 static void omni_inverse(float vx_n, float vy_n, float w_n, float out_mps[4])
 {
     float vx = clampf(vx_n, -1.0f, 1.0f) * s_cfg.omni_max_vx;
@@ -624,7 +776,21 @@ static void update_drive(float dt)
     }
 }
 
-/* ============================== 抬升伺服 =============================== */
+/* ============================== 抬升伺服 ================================
+ * 外环(本模块) + 内环(驱动器 MIT 速度环 kp=0, kd=lift.kd):
+ *   位置环: err = target - turns(相对零点圈数);
+ *           integral += err*dt(限幅 ±4, 接近目标 0.01 圈内 ×0.98 衰减);
+ *           v_turns_s = kp*err + ki*integral, 再限制在 ±lift.speed;
+ *           向 0 以下或 max_turns 以上继续运动的方向强制置 0(软限位, 与 jog/命令层限位一致).
+ *   输出: v_des = v_turns_s*2π rad/s, kp=0, kd=lift.kd, t_ff=0.
+ * 三种工作子态:
+ *   - jog: 有 jog_speed 的轴直接走速度(不走位置环), 无 jog_speed 的轴用 target 保持当前位置;
+ *          方向向外且已到软限位时速度钳 0(命令层会清 jog_speed, 这里兜底).
+ *   - 位置伺服(target_valid): 手动 goto/trim、上台阶 FRONT_STEP/LIFTING/LANDING、暂停保持.
+ *   - 没目标也没 jog: 下发 v_des=0,kp=0,kd=lift.kd(turns_s=0) → 保持零速(带阻尼保持).
+ * lift_both_enabled() 检查两轴 online/enabled/fb_err<5; 任一异常时若在流程阶段直接转 ESTOP,
+ * 避免单侧继续收/放绳造成翻车; 天气/超时等其他保护由 chassis_safety_monitor 负责暂停.
+ * ====================================================================== */
 static bool lift_both_enabled(void)
 {
     for (int i = 0; i < 2; i++) {
@@ -697,7 +863,15 @@ static bool lift_at_target(void)
            fabsf(s_lift_turns[1] - s_lift_target[1]) <= s_cfg.lift_arrive_tol;
 }
 
-/* ============================== 小轮 ================================= */
+/* ============================== 小轮 =================================
+ * 小轮只在 ADVANCING 阶段主动出力; 其它时候应保持失能(自由随动), 避免拖阻车体.
+ *   small_set_speed(L,R): m/s 目标 / small.radius → rad/s, 限幅 ±small.max_rads,
+ *                         MIT kp=0, kd=small.kd, t_ff=0; 把 s_small_active 置 true.
+ *   small_enable_and_stop(): stair start 时先使能小轮但给 v=0,kd=0 → 输出力矩 0, 等效随动,
+ *                            同时确认两轴 online/enabled/fb_err<5, 任一没就绪返回 false.
+ *   small_stop_and_disable(): 停轮时先把目标清零, 再整组失能(不保持力矩).
+ * 左右微调 s_small_trim[] 由 chassis trim 命令修改, 在 ADVANCING 每 tick 叠加到 stair.speed.
+ * ====================================================================== */
 static bool small_set_speed(float left_mps, float right_mps)
 {
     float mps[2] = {left_mps, right_mps};
@@ -752,7 +926,13 @@ static void small_stop_and_disable(void)
     }
 }
 
-/* ---- 台架单轴点动收尾: 目标清零 + 清状态(停止/其它运动命令入口都要调用) ---- */
+/* ---- 台架单轴点动收尾: 目标清零 + 清状态(停止/其它运动命令入口都要调用) ----
+ * 为什么不能只清 s_bench_active: dm_link 会一直重发“上一次下发的目标”, 如果停止时
+ * 不发零目标, 电机保持原速度继续转. 所以 bench_clear() 必须先向该轴下发
+ * kp=0/kd=0/v_des=0/t_ff=0(速度模式也是 v_des=0)的零目标, 再清编号/速度/active.
+ * 调用点: bench -1 0、bench 切到新轴、chassis stop/disable/drive、lift jog/goto/trim、
+ *         stair start、暂停/急停等(凡是可能接管输出的入口).
+ * ---- */
 static uint8_t bench_axis_of(int idx)
 {
     if (idx < 4) return (uint8_t)(CHASSIS_AXIS_OMNI_LF + idx);
@@ -772,7 +952,12 @@ static void bench_clear(void)
     s_bench_rad_s = 0.0f;
 }
 
-/* ---- 阶段起点快照(进度差/卡住/超时检测用) ---- */
+/* ---- 阶段起点快照(进度差/卡住/超时检测用) ----
+ * 在每次进入 FRONT_STEP / LIFTING / LANDING 以及从暂停恢复这三个阶段时调用:
+ *   seg_start[]  = 当前圈数, 用于进度 = (当前-起点)/(目标-起点), 归一化到 0..1;
+ *   err_ref[]    = 当前 |目标-当前|, 卡住检测以它为参考, 误差再降 0.01 圈才刷新;
+ *   stall_t/sat_t = 清零, phase_t 清零, load_diff_t 清零; 避免把上一阶段的计时带进来误触发.
+ * ---- */
 static void lift_mark_phase_start(void)
 {
     for (int i = 0; i < 2; i++) {
@@ -797,6 +982,15 @@ static void stair_hold_current(void)
     s_lift_integral[1] = 0.0f;
 }
 
+/* 统一的“暂停并保持”实现: 手动 stair pause 和安全保护触发都走这里.
+ * 只对进行中的阶段生效; 若已暂停返回 true(保留第一次的原因, 不被后续触发覆盖).
+ * 动作:
+ *   - 记录暂停前阶段 s_pause_state 和原因 s_pause_reason;
+ *   - ADVANCING: 小轮给 v=0、kd=small.kd 主动刹停(注意不是失能, 避免坡上溜车), small_active=false;
+ *   - CREEP: 全向轮目标清 0, update_drive 斜坡减速到 0;
+ *   - 所有阶段: lift_target=当前圈数并保持伺服(收/放绳都停在原地, 不靠刹车片, 靠电机出力保持);
+ *   - 清 jog/integral, 保证 resume 后从静止平滑重新开始.
+ * 返回 true 表示确实处于暂停状态(可能是本次触发或之前已暂停). */
 static bool stair_do_pause(const char *reason)
 {
     if (s_mode != CH_MODE_STAIR) return false;
@@ -827,7 +1021,24 @@ static bool stair_do_pause(const char *reason)
     return true;
 }
 
-/* ============================ 上台阶状态机 ============================ */
+/* ============================ 上台阶状态机 ============================
+ * 状态迁移总览(正常流程, 每步都可由 stair pause 暂停/stop 中断):
+ *
+ *   IDLE/DONE --stair start--> FRONT_STEP --前轴到位--> CREEP --计满 creep_time-->
+ *   LIFTING --到 H_UP 且稳定 settle_s--> ADVANCING --计满 advance_time 或 confirm-->
+ *   LANDING --到 H0--> DONE(抬升/小轮失能, mode=IDLE)
+ *
+ * 任何阶段: 急停/抬升离线失能故障 → ESTOP; 安全监测触发 → 暂停保持; stop → 停止保持(回 IDLE).
+ * FRONT_STEP: 目标[前=H_FSTEP, 后=0], 后轴其实是在 0 做位置伺服保持(不是失能), 防止前杆上台阶时
+ *             后组被带动松弛; 此时全向轮在 start 时已给零目标并失能.
+ * CREEP:      设 drive_cmd=(creep_vx,0,0) 且 s_drive_enabled=true, 由 update_drive 斜坡输出;
+ *             到时把全向轮目标清零并整组失能(悬空互锁), 转入 LIFTING.
+ * LIFTING:    目标[前=H_UP[0], 后=H_UP[1]], 两轴同时收绳抬底盘; 到目标后先稳定 settle_s,
+ *             再让小轮给速度进入 ADVANCING; 若小轮目标下发失败则直接转 LANDING 落地.
+ * ADVANCING:  每 tick 重发小轮速度(让 trim 运行中修改立即生效); 到时 stair_enter_landing().
+ * LANDING:    目标[0,0], 两轴同时放绳; 到目标后先失能抬升+小轮, 置 DONE 与 IDLE.
+ * 注意: 到位判定 lift_at_target() 要求两个轴 target_valid 且都在 lift.arrive_tol 内.
+ * ====================================================================== */
 static void stair_enter_landing(const char *why)
 {
     s_stair_state = CH_STAIR_LANDING;
@@ -857,7 +1068,24 @@ static void stair_reset_to_idle(void)
     s_creep_t = 0.0f;
 }
 
-/* ============================ 安全监测 ================================= */
+/* ============================ 安全监测 =================================
+ * 每 tick 调用一次(100Hz), 只做“监测→告警位→必要时暂停保持”, 不直接改电机目标.
+ * 触发原则: 瞬时超限只置告警位; 持续超过消抖时间才暂停(避免 CAN 抖动误停);
+ *           暂停后不会自动恢复, 必须人工确认后 stair resume(原阶段继续)或 stop(保持当前高度).
+ * 监测项与阈值:
+ *   1) 温度: 任一抬升轴 MOS/线圈 >= alarms.lift_temp → 告警; 流程中立即暂停.
+ *   2) 力矩饱和: |torque| > lift.load_frac*t_max 持续 0.25s → 告警; LIFTING/LANDING 中暂停.
+ *   3) 前后负载差: |tq0-tq1| > alarms.lift_load_diff → 告警; LIFTING/LANDING 持续 0.4s 暂停.
+ *      适用场景: 前后重力不同/机械臂重心偏移时, 一侧明显吃力会先报警并停, 不继续硬顶.
+ *   4) 进度差: LIFTING/LANDING 中 prog_i=(turns_i-seg_start_i)/(target_i-seg_start_i);
+ *      |prog0-prog1| > alarms.progress_diff 且阶段已过 0.3s → 告警, 持续 0.2s 暂停.
+ *   5) 卡住: 未到位轴误差连续 lift.stall_timeout 秒没有下降 0.01 圈 → 告警 + 暂停.
+ *      FRONT_STEP 只检查前轴; LIFTING/LANDING 两轴都检查.
+ *   6) 阶段超时: FRONT_STEP/LIFTING/LANDING 耗时 >= lift.phase_timeout → 告警 + 暂停.
+ *   7) 悬空保持: 非 jog 伺服且任一抬升 >0.2 圈时累计 hold_t; >= alarms.hold_timeout 只告警
+ *      (CHS hold_t/告警位), 不自动落地, 避免手动示教/调试时被强制放绳.
+ * 告警位只在“新出现”时打一条 ESP_LOGW, 避免 100Hz 刷屏.
+ * ====================================================================== */
 static void chassis_fault_pause(const char *reason)
 {
     if (stair_do_pause(reason)) {
@@ -1000,7 +1228,22 @@ static void chassis_safety_monitor(float dt)
     s_last_printed_alarm = alarms;
 }
 
-/* ============================== 主任务 ================================= */
+/* ============================== 主任务 =================================
+ * chassis_tick 每 10ms 执行一次, 固定顺序(顺序有依赖, 不要随意调换):
+ *   1) chassis_axes_ready: 轴数不够直接返回(没配置底盘轴时什么都不做);
+ *   2) update_lift_feedback: 刷新抬升圈数/速度/力矩/温度快照;
+ *   3) 急停检测: dm_link 锁存后清空所有 active/目标/告警计时, 等待 estop clear;
+ *   4) 行驶失联保护: DRIVE 模式下 drive_cmd 非零且超过 drive.timeout 未刷新 → 清 0;
+ *      之后 update_drive 会按 omni.accel 斜坡减速, 不直接断使能, 避免急刹失稳;
+ *   5) update_lift_servo: 只要抬升伺服 active 就每 tick 重发 v_des(无论 IDLE/DRIVE/STAIR);
+ *   6) 上台阶状态机: 仅 mode==STAIR 且未暂停时推进, 只改目标/标志;
+ *   7) update_drive: 全向轮逆解+斜坡输出(FRONT_STEP 时 drive_enabled=false, 不输出);
+ *   8) bench 输出: 台架单轴点动目标重发(抬升轴做软限位);
+ *   9) chassis_safety_monitor: 安全监测, 可能触发暂停;
+ *  10) 抬升到位日志: 每轴到位只打一次日志.
+ * 注意: 保护暂停是在本 tick 末尾才置位, 下一 tick 状态机看到 s_paused 就不再推进,
+ * 所以同一 tick 内最多只多走一个 10ms 周期, 不会继续大幅运动.
+ * ====================================================================== */
 static void chassis_tick(float dt)
 {
     if (!chassis_axes_ready(NULL, 0)) return;
@@ -1176,6 +1419,10 @@ static void chassis_tick(float dt)
     }
 }
 
+/* 底盘任务: vTaskDelayUntil 固定 10ms 周期(100Hz), 优先级 8(低于/接近 dm_link 控制任务).
+ * dt 由 esp_timer 实际经过时间算; 首次或异常(dt<=0 / >0.25s)回退 0.01s,
+ * 防止任务被长时间阻塞后一次积分/计时跳变过大(如抬升积分/creep 计时).
+ * 本任务只调用 dm_link_set_target_axis / get_status_axis 等线程安全接口, 不碰寄存器读写. */
 static void chassis_task(void *arg)
 {
     (void)arg;
@@ -1192,6 +1439,12 @@ static void chassis_task(void *arg)
     }
 }
 
+/* 初始化(在 dm_link_start 之后由 main.c 调用):
+ *   1) 清运行模式;
+ *   2) 读 NVS "cfg" 运行时参数并应用默认的 creep/advance 时长;
+ *   3) 读 NVS "hup"/"fstep" 示教值;
+ *   4) 创建 100Hz 底盘任务(只创建一次; 重复调用只打日志).
+ * 初始化阶段不使能任何电机, 不上报力矩; 所有运动必须由后面命令显式触发. */
 void chassis_init(void)
 {
     s_mode = CH_MODE_IDLE;
@@ -1225,6 +1478,11 @@ static bool parse_float(const char *s, float *out)
     return true;
 }
 
+/* 确保 mask 中所有轴都处于“已使能且无故障”: 已全部使能直接返回; 有未使能的轴时只对
+ * 这些轴调 dm_link_enable_mask(dm_link 会拒绝已使能轴重复使能). 如果组内一部分使能一部分
+ * 没使能且不在上面的分支(比如有故障/离线), dm_link_enable_mask 会给出原因, 原样返回给命令.
+ * 注意: 这里不处理“已使能但有 fb_err>=5”的轴, 上层会把 all_enabled 判 false 并尝试 enable,
+ * dm_link 会因故障拒绝并报错 —— 宁可拒绝也不自动乱切使能. */
 static bool ensure_mask_enabled(uint16_t mask, char *msg, size_t msg_len)
 {
     // 已经全部使能则直接返回 true
@@ -1274,7 +1532,18 @@ static void print_lift_status(void)
            s_small_active ? "ON" : "OFF");
 }
 
-/* 机器可读状态行(APP 解析用; 逗号分隔 key=value, 新字段只追加) */
+/* 机器可读状态行(APP 解析用; 逗号分隔 key=value, 新字段只追加, 不改旧 key 含义):
+ *   mode=IDLE/DRIVE/STAIR     当前大模式
+ *   stair=IDLE/FRONT_STEP/... 上台阶阶段
+ *   paused=0/1, reason=...    是否暂停及原因(手动/保护触发; 无则 "-")
+ *   drive/small/servo/jog/estop = 0/1 各输出状态
+ *   bench=idx, bench_v=rad/s  台架单轴点动编号(-1=无)与速度
+ *   alarm=位图(见 CH_ALARM_*)
+ *   front/rear=当前圈数; tf/tr=目标是否有效; target_f/target_r=目标圈数
+ *   hup=0/1, hup_f/hup_r; fstep=0/1, fstep_v
+ *   hold_t=悬空累计秒; t0/t1=抬升温度°C; tq0/tq1=抬升力矩N·m
+ * 中文行里的格式可读性调整不影响 APP, 因为 APP 优先解析 CHS.
+ * 注意: 行内不出现逗号(原因字符串只含中文/字母), 所以直接按逗号切分安全. */
 static void print_chs_line(void)
 {
     const char *mode = s_mode == CH_MODE_IDLE ? "IDLE" :
@@ -1317,6 +1586,16 @@ static const char *stair_state_name(ch_stair_state_t s)
 }
 
 /* 固件侧上台阶前置检查(不能只靠 APP): 在 H0 / 8 轴在线+量程+无故障+发送健康 / 温度正常 */
+/* 前置检查逐项说明(和 APP 的爬台阶检查清单基本对应, 但固件侧必须独立再验一遍):
+ *   1) 抬升实际在 H0: |turns[0]|、|turns[1]| <= 0.15 圈(防止半空/前杆没放平就起步);
+ *   2) 遍历 CHASSIS_ALL_MASK 中的每个轴(mask 按 CHASSIS_ONLY 平移):
+ *        online      = 最近 500ms 收到过反馈(否则视为离线/TIMEOUT/未上电);
+ *        ranges_ok   = PMAX/VMAX/TMAX/CTRL_MODE 已读回确认(否则 dm_link 拒绝使能);
+ *        fb_err < 5  = 无驱动器故障码(>=5 为故障); 0=失能, 1=使能均正常;
+ *        dm_link_tx_healthy = ctrl_task 连续发送失败未超限(CAN 发送健康);
+ *   3) 抬升温度: 前/后均 < alarms.lift_temp.
+ * 返回 false 时 msg 写明第一个失败原因, 由 stair start 打印并拒绝.
+ * 注意: 本函数只读状态, 不使能电机; 后面的 ensure_mask_enabled 才真正使能. */
 static bool chassis_stair_preflight(char *msg, size_t msg_len)
 {
     update_lift_feedback();
@@ -1359,6 +1638,15 @@ static bool chassis_stair_preflight(char *msg, size_t msg_len)
     return true;
 }
 
+/* 启动全自动上台阶(新流程):
+ *   参数: creep_time(0~10s) / creep_vx(-1~1 归一化) / advance_time(0.1~30s);
+ *   校验顺序: 轴数 → 急停 → H_UP/H_FSTEP 是否示教 → 参数范围 → 是否已有流程进行中
+ *            → 固件前置检查(在 H0/在线/无故障/发送健康/温度) → 使能全部底盘轴
+ *            → 小轮零力矩随动初始化 → 全向轮清零 → 设置 FRONT_STEP 目标.
+ *   启动动作: 清 bench; 使能全部底盘轴(失败则按全向轮/抬升/小轮三组分别尝试, 给出具体原因);
+ *            小轮先 kd=0 无力矩; 全向轮目标清零并失能; 抬升 servo_active=true,
+ *            目标[前=H_FSTEP, 后=0]; mode=STAIR; state=FRONT_STEP; 各类计时/分段清零.
+ *   成功返回 0, 拒绝返回 1; 失败路径不会留下半启动的运动输出(只有使能/小轮随动状态). */
 static int chassis_stair_start(float creep_time, float creep_vx, float advance_time)
 {
     char msg[192];
@@ -1560,7 +1848,19 @@ static void print_help(void)
            "  help                           本帮助\n");
 }
 
-/* ================================ 命令入口 ============================= */
+/* ================================ 命令入口 =============================
+ * 控制台命令由 console_cmds.c 注册为 `chassis <sub> ...`, 在 console 任务上下文中执行
+ * (非中断, 可调 dm_link 阻塞接口). 代码组织:
+ *   - 先处理只读命令 status/help/cfg list(不需要底盘轴就绪/不受机械臂互斥限制);
+ *   - 再检查轴数就绪、机械臂组目标是否占用(arm_busy 时拒绝所有运动命令);
+ *   - enable/disable/stop/bench/drive/trim/lift/stair/cfg 各分支只修改状态和目标,
+ *     实际电机输出由 chassis_tick 下个周期生效;
+ *   - 所有命令失败路径都打印中文原因并 return, 不返回 C 错误码(给串口人看).
+ * 典型安全互锁:
+ *   - STAIR 进行中: 拒绝 drive/lift jog/goto/trim/bench/stair start;
+ *   - cfg set/save/reset: 任何输出(STAIR/DRIVE/抬升伺服/bench)进行中都拒绝;
+ *   - 急停锁存: dm_link 拒绝所有使能/目标, 本模块 tick 清输出.
+ * ====================================================================== */
 void chassis_console(int argc, char **argv)
 {
     if (argc < 2) {
@@ -1617,6 +1917,10 @@ void chassis_console(int argc, char **argv)
         return;
     }
 
+    /* cfg: 运行时参数查看/修改/保存. list 只读随时可用; set/save/reset 要求底盘无输出,
+     * 防止在运动/伺服中改 kp/限幅/半径导致输出突变.
+     * omni.dir 特殊处理为 4 个逗号分隔 ±1; 其它 key 走 cfg_set_float 的数值映射表,
+     * 修改后统一 sanitize+apply defaults, 再读回打印实际生效值(经过钳位后的值). */
     if (strcmp(sub, "cfg") == 0) {
         if (argc < 3 || strcmp(argv[2], "list") == 0) {
             chassis_print_cfg();
@@ -1750,6 +2054,12 @@ void chassis_console(int argc, char **argv)
         printf("底盘已停止: 全向轮零速, 抬升保持当前\n");
         return;
     }
+    /* bench: 单轴台架点动(APP 标定/台架自测用), idx 0..7 按 APP 底盘电机编号.
+     *   停止: `bench -1 0` 或任意 axis 且 |rad|<1e-4 → bench_clear() 发零目标并清状态;
+     *   启动: 拒绝 STAIR 中; |rad|<=12 rad/s; 先 bench_clear 清上一台, 停掉 drive/抬升/小轮
+     *         输出, 只对目标轴 ensure_mask_enabled(单轴), 再置 active; 实际目标在 tick 重发.
+     *   抬升轴(4/5)在 tick 中按 s_lift_turns 做 [0,max] 软限位; 小轮(6/7)给 MIT kd=small.kd,
+     *   全向轮(0-3)走速度模式 v_des. 台架测试请先架空/卸载. */
     if (strcmp(sub, "bench") == 0) {
         long idx = -1;
         float rad = 0.0f;
@@ -1809,6 +2119,9 @@ void chassis_console(int argc, char **argv)
                idx, (unsigned)axis, (double)rad);
         return;
     }
+    /* drive: 全向轮行驶矢量(归一化 -1..1). 拒绝 STAIR 中(悬空互锁); 清 bench; 记录时间戳
+     * s_drive_last_us 给失联保护(超过 drive.timeout 没新 drive 自动停车); 首次使能全向轮组;
+     * mode=DRIVE. 输出目标不在此直接发, 由 update_drive 斜坡产生. 0 0 0 也会使能并斜坡到 0. */
     if (strcmp(sub, "drive") == 0) {
         float dv[3];
         if (argc != 5 ||

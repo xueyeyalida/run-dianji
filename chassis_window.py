@@ -2,34 +2,68 @@
 # -*- coding: utf-8 -*-
 """底盘调试窗口（T-0008 小车底盘）。
 
-四个页面：
-  1. 底盘总览：8 台电机状态、预检、停止/失能/急停
-  2. 全向轮：车体矢量控制、四轮目标/实际、俯视示意、里程计（预览模拟）
-  3. 抬升示教：前后抬升圈数、按住收放绳、微调、记 H_UP / 前往 H_UP / 回 H0
-  4. 爬台阶：一键上台阶 + 到位确认 + 暂停/继续/停止/急停 + 事件日志
+============================== 页面结构 ==============================
+共 7 个页签（tk.Notebook）：
+  1. 底盘总览：8 台电机在线/使能/故障/速度/力矩/温度，抬升/小轮/全向轮摘要，
+               底盘专属告警横幅、开窗预检、停止/失能/急停。
+  2. 全向轮：  vx/vy/w 滑条与按住移动按钮、四轮目标/实际、俯视示意、里程计（预览）。
+  3. 抬升示教：前后累计圈数/速度/电流/温度，按住收放绳、单组/单侧点动与微调，
+               记 H_UP / H_FSTEP、前往 H_UP、回 H0、设零点、循环测试。
+  4. 爬台阶：  一键上台阶新流程（FRONT_STEP→CREEP→LIFTING→ADVANCING→LANDING→DONE），
+               步骤进度条、开始前检查清单、暂停/继续/停止保持/立即落地/急停、
+               小轮 trim、流程事件日志。
+  5. 底盘曲线：抬升圈数、抬升等效电流、全向轮速度、小轮速度 4 张实时曲线；
+               CSV 导出、清空。
+  6. 参数/高度点/报告：参数编辑（保存时同步下发固件）、高度预设、台阶/载荷方案预设、
+               预览循环测试、HTML 测试报告。
+  7. 标定 / 单轴测试：全向轮方向点动+取反、直线测试/偏差记录、抬升引导示教、
+               8 轴单轴点动（按住才动）、一键台架自测。
 
-预览模式（reader.port_name == "DEMO"）下全部数据由本窗口模拟，不连主控也能
-把界面和流程点一遍。真实串口模式下，控件会发送下面这套“约定指令”（固件尚未
-实现，仅写入日志/串口；等固件补上对应命令即可对接）：
+============================== 两种运行模式 ============================
+预览模式（reader.port_name == "DEMO"）：
+    所有状态都在本窗口内模拟（全向轮运动学为占位示意、抬升一阶惯性、小轮一阶惯性），
+    不发送串口命令，用于无硬件时把界面/流程/保护提示完整点一遍。
+串口实测模式（其他端口名）：
+    - 周期任务 _tick() 每 100ms 跑一次：
+        a) _sync_from_firmware(): 每 0.5s 发 `chassis status`，优先解析末尾 CHS 结构化行，
+           同步模式/阶段/暂停原因/圈数/目标/H_UP/H_FSTEP/告警位；旧固件退回中文解析；
+        b) _update_real_measurements(): 把主曲线 TEL2 的轴反馈换算成曲线/告警变量
+           （全向轮/小轮速度 m/s、抬升等效电流、温度等）；
+        c) 行驶保活：omni_cmd 非零时每 0.15s 重发 chassis drive（固件 0.5s 失联自动停车）；
+        d) 记录曲线历史、刷新界面/画图；单轴台架自测也在这里推进计时和判定。
 
-    chassis drive <vx> <vy> <w>         归一化 -1..1
-    chassis stop
-    chassis disable all
-    chassis lift jog <front> <rear>     圈/秒，带符号
-    chassis lift trim <front|rear> <d>  圈
-    chassis lift goto <front> <rear>    目标累计圈数
-    chassis lift teachfront <turns>     示教 H_FSTEP（前杆上台阶圈数）
-    chassis lift zero                   设当前为零点
-    chassis trim <left> <right>         小轮微调（m/s）
-    chassis stair start <creep_time> <creep_vx> <advance_time>
-                                        全自动上台阶：前杆上台阶→全向轮前移→
-                                        前后同时抬底盘→小轮前进→前后同时收杆落地
-    chassis stair confirm|pause|resume|stop
-    estop                               全局急停
+============================== 轴号约定 ================================
+主曲线数据的物理轴号有两种布局，启动后由 _axis_latest() 根据收到的 TEL2 自动识别：
+    axis_base=4：机械臂 4 轴(0-3) + 底盘 8 轴(4-11)
+                 4 左前全向轮 5 右前 6 左后 7 右后 8 前抬升 9 后抬升 10 左小轮 11 右小轮
+    axis_base=0：纯底盘固件 CHASSIS_ONLY=1，底盘 8 轴就是 0-7
+                 0 左前 1 右前 2 左后 3 右后 4 前抬升 5 后抬升 6 左小轮 7 右小轮
+窗口内部统一用“逻辑轴” CHASSIS_AXES=[4..11] 作字典键，读取时再按 axis_base 映射到实际轴；
+_axis_latest() 返回的 vel：全向轮/小轮已乘半径变成 m/s，抬升仍是 rad/s。
 
-轴号约定（与讨论一致）：
-    0-3 机械臂；4 左前全向轮 5 右前全向轮 6 左后全向轮 7 右后全向轮
-    8 前抬升；9 后抬升；10 左后小轮；11 右后小轮
+============================== 固件命令协议 ============================
+    chassis status                     查询状态（回复末尾 CHS,key=value,... 行）
+    chassis cfg list|set|save|reset    运行时参数下发/保存（APP 保存参数/方向标定时发）
+    chassis drive <vx> <vy> <w>        归一化 -1..1；实测每 0.15s 保活重发
+    chassis stop                       全向轮零速 + 抬升保持 + 清 bench
+    chassis bench <motor 0..7> <rad_s> 单轴台架点动（-1 0 停止并清零目标）
+    chassis trim <left> <right>        小轮微调 m/s
+    chassis lift jog <front> <rear>    圈/秒（正=收绳抬升；0 0 停止保持）
+    chassis lift trim <front|rear> <d> 圈
+    chassis lift goto <front> <rear>   目标累计圈数
+    chassis lift teach <front> <rear>  示教 H_UP（存固件 NVS）
+    chassis lift teachfront <turns>    示教 H_FSTEP（前杆上台阶圈数）
+    chassis lift zero                  设当前为零点
+    chassis stair start <creep_s> <creep_vx> <advance_s>  全自动上台阶新流程
+    chassis stair confirm|pause|resume|stop               立即落地/暂停/继续/停止保持
+    estop                              全局急停
+
+============================== 配置与数据 ==============================
+设置保存在 app_settings.json 的 "chassis" 段（_load_chassis_cfg/_save_chassis_cfg）；
+预览与实测共用同一份 cfg，实测下发通过 FIRMWARE_CFG_MAP 映射到固件 chassis cfg key。
+固件告警位（CHS alarm=）与 _chassis_alerts() 中 bits 表对应：
+    0x01 过温 0x02 保持超时 0x04 负载差 0x08 进度差
+    0x10 卡住 0x20 阶段超时 0x40 小轮 0x80 单轴力矩饱和
 """
 from __future__ import annotations
 
@@ -72,6 +106,14 @@ FAULT_NAMES = {
     11: "MOS过温", 12: "线圈过温", 13: "通讯丢失", 14: "过载",
 }
 
+# 底盘默认配置（与固件 ch_cfg_t 默认值保持一致；section/key 对应 app_settings.json 的 chassis 段）：
+#   h_up/h_fstep  示教高度：H_UP 前后抬底盘圈数、H_FSTEP 前杆上台阶圈数（None=未示教）
+#   h_presets     手动保存的高度点列表；profiles 是“台阶/载荷方案”（含 H_FSTEP/H_UP/流程时长）
+#   lift.*        抬升回放/手动速度、最大圈数、前后差/负载差/进度差告警阈值、外环 P/I、MIT kd
+#   omni.*        全向轮半径、车体限速、单轮限速、方向符号 dir_signs、直线标定备注
+#   small.*       小轮半径、MIT kd（stair.speed 控制前进速度）
+#   stair.*       小轮前进速度/时长、前移 creep 时长/vx
+#   alarms.*      抬升温度、悬空保持超时、小轮速度差/电流、前后负载差、进度差阈值
 DEFAULT_CHASSIS_CFG = {
     "h_up": {"front": None, "rear": None, "source": ""},
     "h_fstep": None,      # 阶段1：前杆上台阶（只示教前抬升圈数）
@@ -198,6 +240,24 @@ def _fmt_turn(v):
 
 
 class ChassisWindow:
+    """底盘调试窗口控制器。
+
+    职责划分：
+      - _build_*   创建各页签控件，只做界面布局，不直接发命令；
+      - _on_* / 按钮回调  修改状态/调用 _send() 发固件命令，预览模式只改本地模拟变量；
+      - _tick()    每 100ms 的定时循环（预览模拟 / 实测同步+保活+测量），然后刷新 UI/曲线；
+      - _sim_*     预览模式的简化模型：全向轮逆解+一阶惯性、抬升速度限幅+惯性、小轮惯性；
+      - _tick_sequence() 预览的上台阶状态机；实测的上台阶阶段以固件 CHS 为准同步到 seq_state；
+      - _chassis_alerts() 汇总 APP 侧计算告警 + 固件告警位/暂停原因，只做显示不自动停机。
+
+    参数：
+      parent  Tk 父窗口；plot 主曲线窗口对象（实测时通过 plot.axis_data 读 TEL2 轴数据，
+              axis_data[axis] 为 dict，键: t/pos/vel/torque/t_mos/t_rotor/online/enabled/fb_err）；
+      reader  串口对象，需有 port_name/connected/send_cmd/get_recent_lines，可选 push_log。
+    注意：所有 _send() 都是异步串口命令，不等回执；需要确认状态的地方依赖下一次
+    chassis status/CHS 轮询或 TEL2 反馈。
+    """
+
     def __init__(self, parent, plot, reader):
         self.parent = parent
         self.plot = plot
@@ -1049,7 +1109,22 @@ class ChassisWindow:
         return st
 
     def _sync_from_firmware(self, dt):
-        """实测模式：每 0.5s 请求一次 `chassis status` 并同步界面状态。"""
+        """实测模式：每 0.5s 请求一次 `chassis status` 并同步界面状态。
+
+        流程：
+          1) 断开串口则直接返回（保留上次状态显示）；
+          2) 距上次请求 >=0.5s 就 send_cmd("chassis status")，不发日志避免刷屏；
+          3) 取最近串口行交给 _parse_chassis_status()（优先 CHS 结构化行）；
+          4) 用固件回显覆盖 APP 本地状态：seq_state（阶段）、paused、small_enabled、
+             lift_turns（当前圈数，避免 APP 自己积分漂移）、estop（锁存/清除跟随固件）；
+          5) 记录固件暂停原因 _fw_pause_reason、告警位图 _fw_alarm_mask，供告警横幅显示；
+          6) 新固件 CHS 还带目标圈数 tf/tr/target_f/target_r 和 NVS 里的 H_UP/H_FSTEP：
+             流程中/暂停时同步目标，H_UP/H_FSTEP 与本地配置不一致时写回 app_settings.json；
+          7) mode_text 显示“固件:模式/阶段（暂停:原因）”。
+
+        注意：这是轮询同步（最多约 0.5s 延迟），暂停/继续按钮会先乐观改本地状态，
+        下一次 CHS 到达后仍以固件为准；急停只跟随固件 CHS 的 estop 字段。
+        """
         if self.preview:
             return
         try:
@@ -1610,6 +1685,13 @@ class ChassisWindow:
         self._log_event("底盘曲线历史已清空")
 
     def _record_history(self, dt):
+        """追加一帧底盘曲线数据（4 张图共用 900 点滚动窗口，约 30 秒）。
+
+        预览模式：取模拟变量（lift_turns/lift_current/lift_temp/omni_actual/small_actual 等）；
+        实测模式：_update_real_measurements() 已把 TEL2 换算到这些同名变量，这里统一取值，
+        所以“固件保护告警”和“APP 告警”看的是同一套真实反馈。
+        stair_speed 只在 ADVANCING 且未暂停时非零，用于预览里累计爬楼前进里程 _stair_odom。
+        """
         self._chart_t += dt
         h = self.hist
         if self.preview:
@@ -2522,7 +2604,16 @@ class ChassisWindow:
         return out
 
     def _update_real_measurements(self):
-        """实测模式：把 TEL2 反馈换算到曲线/告警用的电流(等效)、温度、轮速。"""
+        """实测模式：把 TEL2 反馈换算到曲线/告警用的电流(等效)、温度、轮速。
+
+        数据来源：_axis_latest() 已按 axis_base(0 或 4) 找到实际轴并把速度换算成显示单位：
+          - 全向轮/小轮：vel 已乘半径，单位 m/s；omni_angle/small 相关量取 pos；
+          - 抬升：vel 仍是 rad/s，这里 /2π 变圈/s；圈数由 CHS 同步来的 lift_turns 提供；
+          - 电流没有直接遥测，用 |torque| 除以占位换算系数近似：
+              抬升 0.35 N·m/A，小轮 0.08 N·m/A（仅用于曲线/告警趋势，实车需按电机参数标定）；
+          - 抬升温度取 t_mos 与 t_rotor 较大值。
+        预览模式不用调用本函数（_sim_lift/_sim_small 已直接维护这些变量）。
+        """
         axes = self._axis_latest()
         self._axes_current = axes
         for i, axis in enumerate(OMNI_AXES):
@@ -2883,6 +2974,16 @@ class ChassisWindow:
             pass
 
     def _tick(self):
+        """100ms 定时循环：模拟/同步 → 推进流程和自测 → 安全计时 → 记录曲线 → 刷 UI。
+
+        预览分支：_sim_omni/_sim_lift/_sim_small 推进物理模拟，再 _tick_sequence 推进
+        上台阶状态机、_tick_lift_cycle_test 推进循环测试、_bench_override 模拟单轴点动。
+        实测分支：_sync_from_firmware() 同步固件状态、_update_real_measurements() 换算 TEL2
+        反馈、omni_cmd 非零时每 0.15s 重发 chassis drive 保活（不刷日志）。
+        两个分支共用：直线测试 2s 自动停车、台架自测队列 _tick_bench_auto、悬空保持计时、
+        _record_history() 写历史、_refresh_ui()/ _update_chart() 刷新界面。
+        异常捕获后只显示在 status 栏并继续调度下一次 tick，避免定时链断掉。
+        """
         if self.closed:
             return
         try:
