@@ -34,15 +34,23 @@
       "speed": 0.6,
       "jog_speed": 0.4,
       "max_turns": 8.0,
-      "sync_warn": 0.15
+      "sync_warn": 0.15,
+      "kp": 3.0,
+      "ki": 1.0,
+      "kd": 1.5
     },
     "omni": {
+      "radius": 0.076,
       "max_vx": 0.6,
       "max_vy": 0.6,
       "max_w": 1.2,
       "max_wheel": 1.0,
       "dir_signs": [1, 1, 1, 1],
       "calib_note": ""
+    },
+    "small": {
+      "radius": 0.03,
+      "kd": 1.0
     },
     "stair": {
       "speed": 0.15,

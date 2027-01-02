@@ -721,31 +721,40 @@ GUI 启动（`启动监测.bat` / `启动预览.bat` / 桌面快捷方式）时�
               “生成底盘测试报告”导出 HTML（参数、高度点、测试摘要、当前状态、曲线截图、事件日志）
 ```
 
-窗口顶部有**底盘专属告警横幅**（仅提示不自动停机）：前后抬升圈数差、抬升温度、
+窗口顶部有**底盘专属告警横幅**：前后抬升圈数差、抬升温度、
 悬空保持超时、小轮左右速度差、小轮电流、**前后抬升负载差**（预览 A / 实测力矩 N·m）、
-**前后抬升进度差**（LIFTING/LANDING 阶段）、急停锁存；首次出现写入日志/主界面事件。
-`app_settings.json` 的 `chassis` 段包含 `h_up/h_fstep/h_presets/profiles/lift/omni/stair/alarms`。
+**前后抬升进度差**（LIFTING/LANDING 阶段）、急停锁存，以及**固件保护告警/暂停原因**
+（固件主动暂停保持时显示 `固件暂停：xxx` 和 `固件告警：…`）；首次出现写入日志/主界面事件。
+`app_settings.json` 的 `chassis` 段包含 `h_up/h_fstep/h_presets/profiles/lift/omni/small/stair/alarms`。
 
 实测/标定增强：
-- **实测模式状态同步**：每 0.5s 发 `chassis status` 并解析固件回显（模式/台阶状态/暂停/全向轮/小轮/
-  急停/抬升前后圈数/H_FSTEP/伺服），以固件状态为准刷新界面。
+- **实测模式状态同步**：每 0.5s 发 `chassis status`，优先解析固件机器可读行 `CHS,key=value,...`
+  （模式/台阶/暂停/原因/目标圈数/H_UP/H_FSTEP/温度/力矩/告警位/bench），旧固件退回中文解析；
+  以固件状态为准刷新界面，并自动同步固件 NVS 中的 H_UP/H_FSTEP。
+- **实测曲线/告警接真反馈**：TEL2 的 0~7 或 4~11 轴反馈换算后填入曲线与告警：
+  全向轮/小轮速度 = 角速度 × 半径，抬升等效电流 = |torque|/0.35、小轮等效电流 = |torque|/0.08，
+  抬升温度取 MOS/线圈较大值；参数页新增轮半径、抬升 P/I/kd、小轮半径/kd。
+- **参数下发**：实测模式点“保存参数”会逐条发送 `chassis cfg set <key> <value>` + `chassis cfg save`
+  （需底盘停止/抬升未伺服时生效），方向符号也通过 `omni.dir` 在线下发并保存 NVS。
+- **行驶指令保活**：实测模式 APP 每 0.15s 重发 `chassis drive`（不刷日志）；固件超过
+  `drive.timeout`（默认 0.5s）没收到新指令会告警并自动减速停车，防止断线飞车。
 - **爬台阶前检查清单**：H_UP/H_FSTEP 已示教、抬升在 H0、8 轴在线、无故障码、急停未锁存、
   抬升温度、以及人工确认“机械臂已收起/找正台阶”；未通过会阻止一键上台阶并列出原因。
 - **台阶/载荷方案预设**：保存/载入/删除 `{H_FSTEP, H_UP, creep_time, creep_vx, advance_time, speed}`，
   适配不同台阶高度或不同机械臂重心姿态；保存进 `chassis.profiles`。
 - **“标定 / 单轴测试”页**：
-  - 全向轮方向标定：逐轮点动（按住），勾选取反、保存方向符号（预览生效，实测需同步改 `chassis.c` 的 `s_omni_dir[]`）；直线测试 2 秒 + 记录偏移备注；
+  - 全向轮方向标定：逐轮点动（按住），勾选取反、保存方向符号（预览生效；实测下发 `omni.dir` 存 NVS）；直线测试 2 秒 + 记录偏移备注；
   - 抬升引导示教：回 H0/设零 → 只动前组到前杆上台阶→记 H_FSTEP → 前后同时抬→记 H_UP；
-  - 单轴点动：8 台底盘电机任选（`chassis bench <motor 0..7> <rad_s>`，停止 `-1 0`），按住才动；
+  - 单轴点动：8 台底盘电机任选（`chassis bench <motor 0..7> <rad_s>`，停止 `-1 0` 会清零目标），按住才动；
   - 一键台架自测：8 轴依次小速度点动并记录 PASS/FAIL，结果写入报告；预览模式模拟通过。
-- 固件新增 `chassis bench <motor 0..7> <rad_s>` 命令（速度模式下全向轮给 v_des；抬升/小轮 MIT kp=0+kd 给 v_des），供 APP 单轴测试/标定使用。
+- 固件 `chassis bench <motor 0..7> <rad_s>` 命令（速度模式下全向轮给 v_des；抬升/小轮 MIT kp=0+kd 给 v_des），供 APP 单轴测试/标定使用。
 
 **预览模式（无主控）**：整个窗口的所有数据由本窗口模拟（全向轮运动学是占位示意，
 不是实车标定公式；抬升/小轮用一阶惯性模拟），可以在不接硬件时把界面、互锁、
 示教 H_UP、一键上台阶、暂停/落地整条流程完整点一遍，并生成事件记录。
 
-**串口实测模式**：底盘固件命令尚未实现，窗口按约定协议发送（只会出现在固件回显
-/日志里；`TEL2` 的 4~11 轴反馈会显示在总览卡片中）。约定命令：
+**串口实测模式**：窗口按下面约定命令发送给固件（`chassis status` 轮询解析状态，
+`TEL2` 的 0~7 或 4~11 轴反馈会显示在总览卡片、曲线和告警里）。约定命令：
 
 ```text
 chassis drive <vx> <vy> <w>        归一化 -1..1
@@ -762,9 +771,9 @@ chassis stair confirm|pause|resume|stop   （confirm=立即落地）
 estop                              全局急停
 ```
 
-底盘设置保存在 `app_settings.json` 的 `chassis` 段：`h_up`、`lift.speed/jog_speed/
-max_turns/sync_warn`、`omni.max_vx/max_vy/max_w/max_wheel`、`stair.speed`（均为
-预览/占位参数；多圈累计、闭环同步、到位检测等需固件配合，详见方案讨论）。
+底盘设置保存在 `app_settings.json` 的 `chassis` 段：`h_up`、`lift.*`、`omni.*`（含 `radius`、
+`dir_signs`）、`small.*`、`stair.*`、`alarms.*`、`profiles`；预览模式使用这些参数模拟，
+实测模式下可通过“保存参数”/方向标定下发到固件 `chassis cfg` 并保存 NVS。
 
 ### 发送目标（串口 / API 中转站 / 本机 DSH）
 
@@ -828,19 +837,24 @@ play [kp] [kd]
 `main.c` 在 `dm_link_start()` 后调用 `chassis_init()` 创建 100Hz 底盘任务；控制台新增 `chassis` 命令：
 
 ```text
-chassis status                         查看模式/台阶状态/全向轮/抬升/小轮
-chassis enable | disable               使能/失能底盘 8 轴 (4~11)
-chassis drive <vx> <vy> <w>            全向轮车体矢量（归一化 -1..1；0 0 0 停车）
-chassis stop                           全向轮零速，抬升保持当前
+chassis status                         查看模式/台阶状态/全向轮/抬升/小轮 + 末尾 CHS 机器可读行
+chassis enable | disable               使能/失能底盘 8 轴 (0~7 / 4~11 按 CHASSIS_ONLY)
+chassis drive <vx> <vy> <w>            全向轮车体矢量（归一化 -1..1；超过 drive.timeout 未刷新自动停车）
+chassis stop                           全向轮零速，抬升保持当前，清 bench
 chassis trim <left> <right>            小轮微调 m/s
+chassis bench <motor 0..7> <rad_s>     单轴台架点动（-1 0 停止并清零目标）
 chassis lift status                    抬升状态
 chassis lift zero                      当前设为零点（前后圈数归零）
 chassis lift teach <f> <r>             示教 H_UP（前/后圈数，存 NVS 命名空间 chassis）
-chassis lift jog <f> <r>               手动收放（圈/秒，正=抬升；0 0 停止并保持）
+chassis lift teachfront <f>            示教 H_FSTEP（阶段1前杆上台阶圈数，存 NVS）
+chassis lift jog <f> <r>               手动收放（圈/秒，正=抬升；0 0 停止并保持；JOG 带软限位）
 chassis lift goto <f> <r>              位置伺服到目标圈数（相对零点）
 chassis lift trim <front|rear> <d>     抬升单侧微调（圈）
-chassis stair start <advance_time>     全自动上台阶（小轮自动前进秒数）
+chassis stair start <creep_s> <creep_vx> <advance_s>  全自动上台阶新流程
 chassis stair pause|resume|stop|confirm 暂停/继续/停止保持/立即落地
+chassis cfg [list]                     查看运行时可配参数（回复 CFG,key,value 行）
+chassis cfg set <key> <value>          改参数（如 omni.max_vx 0.5 / omni.dir 1,1,-1,1）；输出中拒绝
+chassis cfg save | reset [save]        保存 NVS / 恢复默认（可同时保存）
 ```
 
 实现要点：
@@ -849,20 +863,40 @@ chassis stair pause|resume|stop|confirm 暂停/继续/停止保持/立即落地
   `kp=0 + kd` 速度型）。`dm_link_init_axes` 每次上电按轴写 `CTRL_MODE` 并读回确认
   （模式掉电不保存）；`dm_axis_cfg_t` 新增 `ctrl_mode` 字段。
 - **反馈位置回绕展开**：抬升轴按 `p_max` 展开单圈反馈为累计圈数；示教/回放全是“圈数”，不依赖卷筒半径。
-- **抬升位置伺服**：外环 P+I（`CH_LIFT_KP/KI`）算出 `v_des`，用 MIT（`kp=0, kd=CH_LIFT_KD`）执行；
-  软限位 `0..CH_LIFT_MAX_TURNS`，离线/失能/故障即中止流程。
-- **全向轮**：矢量指令经占位逆解 + 0.5 m/s² 斜坡 → 每轮速度模式 `v_des`；抬底盘阶段先失能全向轮（悬空互锁）。
+- **抬升位置伺服**：外环 P+I（`lift.kp/ki`，默认 `CH_LIFT_KP/KI`）算出 `v_des`，用 MIT（`kp=0, kd=lift.kd`）执行；
+  软限位 `0..lift.max_turns`（手动 jog 与 bench 抬升轴也钳位），离线/失能/故障即中止流程。
+- **全向轮**：矢量指令经逆解（`omni.radius/half_l/half_w/max_vx/max_vy/max_w/max_wheel/dir/accel` 可配）
+  + 斜坡 → 每轮速度模式 `v_des`；抬底盘阶段先失能全向轮（悬空互锁）。
 - **小轮**：平时失能自由随动；只在 `stair start` 使能（目标 0、kd=0 无力矩），进入 ADVANCING 后才给速度目标，停轮后立即失能。
-- **上台阶状态机**：`LIFTING(到 H_UP) → 稳定 0.5s → ADVANCING(advance_time 计时) → LANDING(抬升回 0) → DONE`；
+- **上台阶状态机**：`FRONT_STEP(前组到 H_FSTEP) → CREEP(全向轮前移 creep_s) → LIFTING(前后到 H_UP) →
+  稳定 lift.settle_s → ADVANCING(小轮 advance_s 计时) → LANDING(前后回 0) → DONE`；
   到 0 后抬升/小轮失能；支持暂停（保持抬升、停小轮）、继续、停止保持、提前落地、急停检测。
-- **互斥**：底盘活动（驱动/抬升伺服/小轮/上台阶）时机械臂 `arm calibrate/hold/move` 拒绝；机械臂组目标活动时底盘运动命令拒绝。
+- **固件安全保护（100Hz 主动处理）**：
+  - `stair start` 前置检查：H_UP/H_FSTEP 已示教、抬升实际在 H0(±0.15 圈)、8 轴在线、量程/模式已确认、
+    无 fb_err>=5 故障码、控制帧发送健康、抬升温度正常；任一不通过直接拒绝并说明原因；
+  - `LIFTING/LANDING` 期间监测：前后进度差(`alarms.progress_diff`)、前后力矩差(`alarms.lift_load_diff`)、
+    单轴力矩饱和(`lift.load_frac * t_max`)、抬升卡住无进展(`lift.stall_timeout`)、阶段超时(`lift.phase_timeout`)；
+    触发后自动**暂停并保持当前高度**，`CHS` 的 `paused/reason/alarm` 与中文回显给出原因，排查后 `stair resume/stop`；
+  - 抬升 MOS/线圈温度超过 `alarms.lift_temp` 时告警；流程中触发暂停保持；手动/暂停悬空保持超过
+    `alarms.hold_timeout` 只告警不自动落地；
+  - 行驶失联：`chassis drive` 超过 `drive.timeout`（默认 0.5s）没有新指令则自动把目标清 0 并告警减速停车；
+  - `chassis bench`：停止/切换轴/`stop`/`drive`/`lift`/`stair` 入口都会先把上一台目标清零；急停/disable 同步清状态。
+- **机器可读状态**：`chassis status` 末尾输出一行
+  `CHS,mode=…,stair=…,paused=…,reason=…,drive=…,small=…,estop=…,bench=…,servo=…,jog=…,alarm=…,front=…,rear=…,tf=…,tr=…,target_f=…,target_r=…,hup=…,hup_f=…,hup_r=…,fstep=…,fstep_v=…,hold_t=…,t0=…,t1=…,tq0=…,tq1=…`，
+  APP 直接解析；旧中文行保留（H_FSTEP 未示教时不再输出误导的 0.00 圈）。
+- **运行时可配参数**：`chassis cfg set` 修改 `omni.radius/half_l/half_w/max_vx/max_vy/max_w/max_wheel/accel/dir`、
+  `lift.max_turns/speed/jog_speed/kp/ki/kd/arrive_tol/settle_s/sync_warn/stall_timeout/phase_timeout/load_frac`、
+  `small.radius/max_rads/kd`、`stair.speed/creep_time/creep_vx/advance_time`、
+  `alarms.lift_temp/hold_timeout/small_diff/small_current/lift_load_diff/progress_diff`、`drive.timeout`；
+  `chassis cfg save` 存 NVS（键 `cfg`，带 magic/version/size 校验），上电加载并做范围钳位。
+- **互斥**：底盘活动（驱动/抬升伺服/小轮/上台阶/bench/暂停保持）时机械臂 `arm calibrate/hold/move` 拒绝；机械臂组目标活动时底盘运动命令拒绝。
 - **兼容/实现**：`DM_LINK_MAX_AXES` 从 8 改为 12；`dm_link_group_target_t.mask` 改为 `uint16_t`；
   `arm.c` 的轴数检查改为 `>=4`（`CHASSIS_ONLY=0` 时可用）；`config_store` 保留旧版 8 轴 `cfg_all` 迁移；
   新增 `dm_link_enable_mask()/dm_link_disable_mask()/dm_link_set_target_axis()`；
   `dm_link` 周期控制帧按轴支持 MIT（mode 1）与速度模式（mode 3，`0x200+ESC_ID`、float `v_des`）。
-- **限制**：所有几何/速度/增益/阈值均为 `chassis.c` 顶部宏的占位默认值，**上实车前必须标定**；
-  全向轮运动学按 X 型布局占位，轮子安装方向需改 `s_omni_dir[]`；未改协议校验/组预设（>8 轴预设仍按 8 位兼容）；
-  未在实机验证，编译通过（ESP-IDF v6.1.1，`CHASSIS_ONLY=1` 时 dm_mit_min.bin 约 0x62310）。
+- **限制**：所有几何/速度/增益/阈值默认值仍是占位值，**上实车前必须按台架/实车标定**（可先 `chassis cfg set` 试再 `save`）；
+  全向轮运动学按 X 型布局占位，轮子安装方向用 `omni.dir`/`s_omni_dir_default[]`；
+  未在实机验证，编译通过（ESP-IDF v6.1.1，`CHASSIS_ONLY=1` 时 dm_mit_min.bin 约 0x66500）。
 
 ## 测试数据与发布包
 
