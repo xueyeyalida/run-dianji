@@ -2669,7 +2669,8 @@ class ChassisWindow:
         for axis, name in CHASSIS_AXES:
             d = axes[axis]
             card = self.cards[axis]
-            actual_axis = axis if self.preview or self.axis_base == 4 else axis - 4
+            # 预览按纯底盘固件 CHASSIS_ONLY=1 的 0~7 轴号显示; 实测按 TEL2 自动识别 0~7 / 4~11
+            actual_axis = (axis - 4) if (self.preview or self.axis_base == 0) else axis
             box = self.card_boxes.get(axis)
             if box is not None:
                 try:
@@ -2701,7 +2702,7 @@ class ChassisWindow:
                 i = 0 if axis == 10 else 1
                 card["state"].set(state)
                 card["line1"].set(f"速度 {d['vel']:+.2f} m/s   目标 {self.small_target[i]:+.2f}")
-                card["line2"].set(f"电流 {self.small_current[i]:.1f} A")
+                card["line2"].set(f"电流 {self.small_current[i]:.1f} A  温度 {d['tmos']:.0f}°C")
         diff = self.lift_turns[0] - self.lift_turns[1]
         hold = self._hover_t if (self.lift_turns[0] > 0.2 or self.lift_turns[1] > 0.2) else 0.0
         self.lbl_overview_lift.configure(
